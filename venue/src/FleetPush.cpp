@@ -78,6 +78,22 @@ struct OutRec {
     string body;
 };
 
+// A restored copy still covers some older confirmations; a forgotten spool covers none.
+static bool forgottenSpool(const records::RangeSet& done, uint64_t from,
+                           const records::RangeSet& batch, const records::RangeSet& view) {
+    bool had = false;
+    for (auto [a, b] : done.r) {
+        a = max(a, from);
+        if (a > b || batch.countIn(a, b) == b - a + 1) continue;
+        had = true;
+        for (auto [c, d] : view.r) {
+            uint64_t lo = max(a, c), hi = min(b, d);
+            if (lo <= hi && batch.countIn(lo, hi) < hi - lo + 1) return false;
+        }
+    }
+    return had;
+}
+
 // Best-effort push to the fleet server. Failures never affect supervision;
 // reachability changes are logged once, not per attempt. Lives on the
 // PushSender thread only (no locking of its own).
@@ -242,6 +258,13 @@ public:
         }
     }
 
+    // The server has forgotten our records: another start sends for this app, or
+    // the server lost its data. Every batch of the rest of this run asks for a
+    // reset, which is right in both cases: two copies of one app can write
+    // equal lengths, and a batch that ends where the other's ended would count
+    // as one already stored.
+    void otherStart() { otherStart_ = true; }
+
     // A new cycle: allow up to kMaxBatchesPerCycle more batches (the pace a
     // big backlog drains at, as before the sender thread).
     void nudge() { budget_ = kMaxBatchesPerCycle; }
@@ -257,10 +280,10 @@ public:
         if (!inflight_) inflight_ = nextBatch(store, active);
         if (!inflight_) { budget_ = 0; return; }   // drained
         --budget_;
-        LogReply r = push.logs(src_, *inflight_, acked_, resetNext_);
+        LogReply r = push.logs(src_, *inflight_, acked_, resetNext_ || otherStart_);
         bool smallTaken = false;
         if (r.kind == LogReply::TooLarge && inflight_->lines.size() == 1 && (smallTaken = takesSmall(push)))
-            r = push.logs(src_, *inflight_, acked_, resetNext_);
+            r = push.logs(src_, *inflight_, acked_, resetNext_ || otherStart_);
         if (r.kind != LogReply::Refused && r.status > 0 && refused_) {
             refused_ = false;
             eventLog("[log] server accepts " + src_ + " log uploads again");
@@ -366,6 +389,7 @@ public:
 private:
     friend bool logPositionSelftest(const fs::path& root);
     void accepted(VenueStore& store) {
+        acceptedThisRun_ = true;
         saveNow_ |= resetNext_;
         offset_ = inflight_->end;
         acked_ = LogPos{inflight_->file, inflight_->end};
@@ -442,6 +466,15 @@ private:
     // the server to accept it as a reset. The cursor's file is what
     // pruneLogs protects, so files to be re-sent stay on disk.
     void moveTo(VenueStore& store, const string& active, const LogPos& pos) {
+        if (acceptedThisRun_ && acked_ &&
+            (pos > *acked_ || (pos < *acked_ && exchange(movedBack_, true)))) {
+            // A reset is always accepted, so this frozen batch cannot loop on Moved.
+            resetNext_ = saveNow_ = dirty_ = true;
+            if (!exchange(otherStart_, true))
+                eventLog("[log] the fleet server's position for the " + src_ + " log is another start's (" +
+                         pos.first + ":" + to_string(pos.second) + "); continuing at our own");
+            return;
+        }
         string was = file_ + ":" + to_string(offset_);
         inflight_.reset();
         maxLines_ = kMaxBatchLines;
@@ -566,6 +599,7 @@ private:
     optional<LogPos> acked_;       // the server's position as last confirmed (prev)
     bool saveNow_ = false;        // reset transitions are persisted immediately
     bool resetNext_ = false;       // next batch does not continue acked_
+    bool acceptedThisRun_ = false, movedBack_ = false, otherStart_ = false;   // see moveTo
     bool refused_ = false;         // 401/403 state (logged once per change)
     string rejectedSaid_;          // 400/415: the reply last logged ("" = none)
     size_t maxLines_ = kMaxBatchLines;  // lines per batch (smaller after a 413)
@@ -616,6 +650,8 @@ bool cursorSaveSelftest() {
     return !saved.needed(false, 3, state);
 }
 
+bool recordPositionSelftest(const fs::path& root);
+
 // Exercises persistence and reset transitions without a server or network.
 bool logPositionSelftest(const fs::path& root) {
     bool ok = true;
@@ -664,6 +700,75 @@ bool logPositionSelftest(const fs::path& root) {
           missing.offset_ == 6 && !missing.resetNext_);
     missing.moveTo(*store, store->activeLog("app-"), {oldest, 6});
     check("server corrects missing cursor", missing.file_ == oldest && missing.offset_ == 6 && !missing.resetNext_);
+
+    {
+        struct RestoreStore {
+            VenueStore* previous;
+            ~RestoreStore() { g_store = previous; }
+        } restore{exchange(g_store, store.get())};
+        const string active = store->activeLog("app-");
+        auto frozen = [](const LogShipper& s) {
+            return s.inflight_ ? Json{{"file", s.inflight_->file}, {"start", s.inflight_->start},
+                                     {"end", s.inflight_->end}, {"lines", s.inflight_->lines}} : Json();
+        };
+        LogShipper race("app", "app-");
+        race.init(saved["app"], *store);
+        race.inflight_ = LogBatch{oldest, 13, 20, {"own next line"}};
+        race.accepted(*store);
+        race.inflight_ = LogBatch{oldest, 20, 27, {"own pending line"}};
+        auto own = race.cursorJson();
+        own["reset"] = true;
+        auto batch = frozen(race);
+        race.clearDirty();
+        race.moveTo(*store, active, {oldest, 100});
+        check("ahead offset keeps cursor and frozen batch, adds reset", race.cursorJson() == own &&
+              frozen(race) == batch && race.dirty() && race.takeSaveNow());
+        race.moveTo(*store, active, {"app-2099-01-01.log", 1});
+        check("ahead file also keeps cursor and reset wish", race.cursorJson() == own && frozen(race) == batch);
+        store->saveCursor({{"app", race.cursorJson()}});
+        LogShipper retry("app", "app-");
+        retry.init(store->loadCursor()["app"], *store);
+        check("reset wish survives restart", retry.cursorJson() == own && !retry.acceptedThisRun_);
+        race.accepted(*store);
+        check("accepting reset advances own cursor and clears wish", race.offset_ == 27 &&
+              race.acked_ == LogPos(oldest, 27) && !race.resetNext_ && !race.inflight_ && race.takeSaveNow());
+
+        LogShipper back("sup", "anchorbolt-");
+        const string sup = "anchorbolt-2000-01-01.log";
+        fileutil::writeAtomic(folder / sup, "first\nsecond\n");
+        back.init({{"file", sup}, {"offset", 0}}, *store);
+        back.inflight_ = LogBatch{sup, 0, 13, {"first", "second"}};
+        back.accepted(*store);
+        back.inflight_ = LogBatch{sup, 13, 19, {"third"}};
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
+        check("first behind position moves", back.offset_ == 6 && back.acked_ == LogPos(sup, 6) &&
+              !back.inflight_ && !back.resetNext_);
+        back.inflight_ = LogBatch{sup, 6, 13, {"second"}};
+        back.accepted(*store);
+        back.inflight_ = LogBatch{sup, 13, 19, {"third"}};
+        own = back.cursorJson(); own["reset"] = true;
+        batch = frozen(back);
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 0});
+        check("second behind position keeps cursor, frozen batch and reset", back.cursorJson() == own &&
+              frozen(back) == batch && back.takeSaveNow());
+
+        LogShipper before("app", "app-");
+        before.init(saved["app"], *store);
+        before.moveTo(*store, active, {"app-2000-01-02.log", 6});
+        check("before acceptance ahead still moves", before.file_ == "app-2000-01-02.log" && before.offset_ == 6);
+        before.moveTo(*store, active, {oldest, 6});
+        before.moveTo(*store, active, {oldest, 0});
+        check("before acceptance repeated behind still moves", before.file_ == oldest && before.offset_ == 0 &&
+              !before.resetNext_ && !before.movedBack_);
+        int64_t at = 0;
+        string events = store->readLog(store->activeLog("anchorbolt-"), at, 65536);
+        for (const string src : {"app", "sup"}) {
+            string phrase = "[log] the fleet server's position for the " + src + " log is another start's (";
+            auto first = events.find(phrase);
+            check("one conflict event per source", first != string::npos && events.find(phrase, first + 1) == string::npos);
+        }
+    }
 
     // Both sources keep their own confirmed positions when another folder sent.
     saved["sup"] = {{"file", "anchorbolt-2000-01-01.log"}, {"offset", 7},
@@ -748,7 +853,7 @@ bool logPositionSelftest(const fs::path& root) {
     store->preparePush(saved);
     check("unreadable last folder adds no reset", !saved["app"].contains("reset"));
     store->records().closeClean();
-    return ok;
+    return recordPositionSelftest(root / "records") && ok;
 }
 
 struct PushSender::Core {
@@ -1054,7 +1159,7 @@ struct PushSender::Core {
                 }
             }
             if (live && r.kind == RecReply::Partial) order.skipLive = true;
-            applyServerView(r, id, gone, batch);
+            applyServerView(r, id, from, gone, batch);
             oversizeEvent(imageEvent);
             updateCovered();
             return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
@@ -1181,10 +1286,10 @@ struct PushSender::Core {
         return false;
     }
 
-    // Take the server's position as the truth: it may be ahead of what we
-    // saved (our position is saved lazily) or behind it (its data folder
-    // was restored from an older copy: what we still have goes again).
-    void applyServerView(const RecReply& r, const string& id, const records::RangeSet& gone,
+    // Follow the server after a restore, but keep this run's confirmations
+    // once it has forgotten this spool twice: competing starts otherwise
+    // keep replacing the server's view and resending their whole spools.
+    void applyServerView(const RecReply& r, const string& id, uint64_t from, const records::RangeSet& gone,
                          const vector<SpoolRec>& batch) {
         if (*r.spool != id) return;   // answer for an identity we no longer use
         uint64_t last = spool.lastSeq();
@@ -1209,8 +1314,20 @@ struct PushSender::Core {
             updateCovered();
             return;
         }
-        if (r.seq < acked) {
-            uint64_t from = spool.from();
+        records::RangeSet view = r.ahead, sent;
+        if (r.seq > 0) view.add(1, r.seq);
+        for (const auto& rec : batch) sent.add(rec.seq);
+        if (forgotten < 2 && forgottenSpool(done, from, sent, view)) {
+            appShip.otherStart();
+            supShip.otherStart();
+            if (++forgotten == 2) {
+                string msg = "another start sends for this app with the same token: the fleet server follows only one of them at a time, so some of what they send can be stored twice or be missing there. Give every app a token of its own";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+                spool.add("event", {{"event", "note"}, {"text", msg}});
+            }
+        }
+        if (forgotten < 2 && r.seq < acked) {
             string msg = "[records] the fleet server holds records only up to " + to_string(r.seq) +
                          " (it had confirmed " + to_string(acked) + "); " +
                          (from <= r.seq + 1
@@ -1227,9 +1344,10 @@ struct PushSender::Core {
             eventLog("[records] the fleet server refused " + to_string(refused) +
                              " record(s) (see its log); not sent again");
         }
-        done = r.ahead;
-        if (r.seq > 0) done.add(1, r.seq);
-        acked = r.seq;
+        if (forgotten < 2) done.clear();
+        for (auto [a, b] : view.r) done.add(a, b);
+        acked = forgotten < 2 ? r.seq : done.contiguous();
+        if (forgotten == 2) spool.resumeAfterAck(acked);
         ackedSnap = acked;
         spool.settleSkipped(done, gone, r.kind == RecReply::Stored);
         spool.settle(acked);
@@ -1379,7 +1497,8 @@ struct PushSender::Core {
     int backlogBudget = 0;         // backlog requests left this cycle
     RecordOrder order;
     chrono::steady_clock::time_point retryAt{};   // no record request before this
-    records::RangeSet done;        // seqs the server holds (its last reply)
+    records::RangeSet done;        // confirmed seqs; kept across replies after repeated forgetting
+    int forgotten = 0;            // after two forgettings, keep every confirmation this run
     uint64_t acked = 0;            // ...every seq up to this one
     bool refusedWarned = false;
     string rejectedSaid;           // 400/413/415: the reply last logged ("" = none)
@@ -1405,6 +1524,88 @@ struct PushSender::Core {
         coveredSnap = c.contiguous();
     }
 };
+
+bool recordPositionSelftest(const fs::path& root) {
+    bool ok = true;
+    auto check = [&](const char* name, bool value) {
+        if (!value) { cerr << "FAIL record-position: " << name << endl; ok = false; }
+    };
+    auto ranges = [](initializer_list<pair<uint64_t, uint64_t>> values) {
+        records::RangeSet out;
+        for (auto [a, b] : values) out.add(a, b);
+        return out;
+    };
+    auto done = ranges({{1, 8}, {12, 16}});
+    auto batch = ranges({{9, 11}});
+    check("forgotten spool", forgottenSpool(done, 1, batch, batch));
+    check("restored older copy", !forgottenSpool(done, 1, batch, ranges({{1, 3}, {9, 11}})));
+    check("nothing confirmed", !forgottenSpool({}, 1, batch, batch));
+    check("only this batch confirmed", !forgottenSpool(batch, 1, batch, {}));
+    check("confirmations below request floor ignored", !forgottenSpool(done, 17, batch, {}));
+    check("batch overlap excluded from old confirmations", forgottenSpool(done, 5, ranges({{5, 8}}), ranges({{1, 8}})));
+    check("batch covers all eligible confirmations", !forgottenSpool(done, 5, ranges({{5, 8}, {12, 16}}), {}));
+    check("ahead range still covers older confirmations", !forgottenSpool(done, 5, batch, ranges({{15, 20}})));
+    check("disjoint ahead ranges mean forgotten", forgottenSpool(done, 5, batch, ranges({{9, 11}, {17, 20}})));
+    check("only overlap with this batch does not count", forgottenSpool(done, 5, ranges({{12, 14}}), ranges({{12, 14}})));
+
+    unique_ptr<VenueStore> store(newDiskStore(root, 3, 1048576, "record-position-test"));
+    struct RestoreStore {
+        VenueStore* previous;
+        ~RestoreStore() { g_store = previous; }
+    } restore{exchange(g_store, store.get())};
+    auto& spool = store->records();
+    for (int i = 1; i <= 12; ++i) spool.add("event", {{"event", "test"}, {"text", to_string(i)}});
+    StartOptions options;
+    PushSender::Core core(options, *store);
+    RecReply r;
+    r.kind = RecReply::Stored;
+    r.spool = spool.id();
+    auto reply = [&](uint64_t seq, records::RangeSet ahead, initializer_list<uint64_t> sent) {
+        vector<SpoolRec> records;
+        for (auto s : sent) { SpoolRec rec; rec.seq = s; records.push_back(rec); }
+        r.seq = seq;
+        r.ahead = ahead;
+        core.applyServerView(r, spool.id(), spool.from(), {}, records);
+    };
+    reply(4, ranges({{10, 10}}), {1, 2, 3, 4, 10});
+    check("initial confirmations", core.acked == 4 && core.done.r == ranges({{1, 4}, {10, 10}}).r);
+    reply(0, ranges({{5, 5}}), {5});
+    check("first forgetting follows server", core.forgotten == 1 && core.acked == 0 &&
+          core.done.r == ranges({{5, 5}}).r && spool.from() == 1 && spool.lastSeq() == 12);
+    reply(5, ranges({{10, 10}}), {1, 2, 3, 4, 10});
+    reply(0, ranges({{6, 6}}), {6});
+    check("second forgetting keeps done and contiguous ack", core.forgotten == 2 && core.acked == 6 &&
+          core.ackedSnap == 6 && core.done.r == ranges({{1, 6}, {10, 10}}).r);
+    check("floor uses current ack instead of saved ack", spool.savedAcked() == 0 && spool.from() == 7);
+    reply(0, ranges({{7, 7}}), {7});
+    r.kind = RecReply::Partial;
+    reply(3, ranges({{8, 8}}), {8, 9});
+    check("later replies never shrink done or ack", core.acked == 8 && spool.from() == 9 &&
+          core.done.r == ranges({{1, 8}, {10, 10}}).r);
+    reply(0, ranges({{9, 9}}), {9});
+    check("contiguous ack absorbs ahead range", core.acked == 10 && spool.from() == 11);
+    auto remaining = spool.backlog(core.done, 100);
+    check("confirmed records are not selected again", remaining.size() == 3 && remaining[0].seq == 11);
+    const string warning = "another start sends for this app with the same token: the fleet server follows only one of them at a time, so some of what they send can be stored twice or be missing there. Give every app a token of its own";
+    int notes = 0;
+    for (const auto& rec : spool.backlog({}, 100)) {
+        Json data = jsafe::object(jsafe::parse(rec.line), "data");
+        if (jsafe::str(data, "event") == "note") {
+            ++notes;
+            check("note uses exact path-free text", jsafe::str(data, "text") == warning);
+        }
+    }
+    check("exactly one note per run", notes == 1 && spool.lastSeq() == 13);
+    int64_t at = 0;
+    string events = store->readLog(store->activeLog("anchorbolt-"), at, 65536);
+    auto first = events.find(warning);
+    check("exactly one supervisor warning", first != string::npos && events.find(warning, first + 1) == string::npos);
+    check("save current ack", spool.save(core.acked));
+    PushSender::Core restarted(options, *store);
+    check("new run starts with saved ack and fresh counter", restarted.acked == 10 && restarted.forgotten == 0);
+    spool.closeClean();
+    return ok;
+}
 
 PushSender::PushSender(const StartOptions& opt, VenueStore& store)
     : core_(make_shared<Core>(opt, store)) {

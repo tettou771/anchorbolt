@@ -51,6 +51,7 @@ public:
     bool shutdown();
 
 private:
+    friend bool recordPositionSelftest(const fs::path& root);
     static constexpr int kDrainSec = 3;
     static constexpr size_t kMaxImageBytes = 4 * 1024 * 1024;   // serve's limit
 

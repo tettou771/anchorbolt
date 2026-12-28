@@ -112,9 +112,9 @@ public:
         return fromLocked();
     }
     uint64_t savedAcked() const override { return savedAcked_; }
-    void resumeAfterAck() override {
+    void resumeAfterAck(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
-        resumeFrom_ = savedAcked_ + 1;
+        resumeFrom_ = max(resumeFrom_, acked + 1);
     }
 
     bool blob(uint64_t seq, string& out) override {
@@ -1124,7 +1124,7 @@ public:
         if (fileutil::readSecretFile(lastLogFolder_, 4096, data) == fileutil::ReadResult::Ok)
             if (Json j = jsafe::parse(data); j.is_object()) lastSent_ = std::move(j);
         auto logs = jsafe::str(lastSent_, "logs"), recs = jsafe::str(lastSent_, "records");
-        if (!recs.empty() && recs != self) records().resumeAfterAck();
+        if (!recs.empty() && recs != self) records().resumeAfterAck(records().savedAcked());
         if (!logs.empty() && logs != self) {
             bool confirmed = false;
             for (const char* source : {"app", "sup"}) {

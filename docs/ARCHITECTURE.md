@@ -478,6 +478,13 @@ share one `--log-dir`.
   start that comes back to a folder after another one has sent in between with the same
   token, also one of another binary (`last-log-folder-….json` tells): both logs continue
   at that folder's own position, and records the server has confirmed are not sent again.
+- Give every app a token of its own. When two starts send with one token at the same
+  time, the server follows one spool and one log position, so each start finds that its
+  own were replaced. The first time a start sends again what the server no longer knows,
+  as after a restored backup. The second time in one run it keeps what was confirmed,
+  says so in a `note` event, and its log batches are all resets. Then nothing is sent
+  over and over, but a few records can be stored twice, and log lines of the first
+  seconds can be missing on the server when both logs have the same length.
 - When no folder can be made below `--log-dir` (for example because the disk is full),
   the logs of this run go to the state directory. So they do when `<binary>-<hash>/` or
   its `logs*` folder there is a link, or is less protected than `<dir>` itself: made by

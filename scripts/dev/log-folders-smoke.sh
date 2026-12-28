@@ -525,4 +525,47 @@ settle_hook 'l. A returns after offline backlog'
 stop_server
 check 'l. offline webhooks after server drain' py verify-webhooks "$CASE"
 stop_hook
+
+log 'm. two binaries with one token at the same time'
+new_case m
+FA=$(ab_log_folder "$STATE" "$A") FB=$(ab_log_folder "$STATE" "$B")
+start_hook
+start_server
+start_app a "$A" a-together 40 '' "$MCP_A" 1; beat
+PID_A=$START_PID RUN_A=$RUN
+start_app a "$B" b-same-time 40 '' "$MCP_B" 1; beat
+PID_B=$START_PID RUN_B=$RUN
+CHILD_A=$(jq -r .pid "$RUN_A/current.json")
+CHILD_B=$(jq -r .pid "$RUN_B/current.json")
+# Keep both files growing across the conflicts and each child's restart.
+for second in {1..20}; do
+    target=$((40 + second * 5))
+    printf '%s\n' "$target" > "$RUN_A/target.next"; mv "$RUN_A/target.next" "$RUN_A/target"
+    printf '%s\n' "$target" > "$RUN_B/target.next"; mv "$RUN_B/target.next" "$RUN_B/target"
+    if [ "$second" -eq 5 ]; then
+        require 'm. capture before child restarts' py capture "$CASE"
+        ab_kill_pid KILL "$CHILD_A"
+        ab_kill_pid KILL "$CHILD_B"
+    fi
+    sleep 1
+done
+require 'm. A restarted and wrote lines' ab_wait_until 40 py ready "$RUN_A" "$target" "$CHILD_A"
+require 'm. B restarted and wrote lines' ab_wait_until 40 py ready "$RUN_B" "$target" "$CHILD_B"
+require 'm. A replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbeat "$FA" "$RUN_A"
+require 'm. B replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbeat "$FB" "$RUN_B"
+require 'm. A restart and up spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN_A"
+require 'm. B restart and up spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN_B"
+stop_app "$PID_A" "$RUN_A"
+stop_app "$PID_B" "$RUN_B"
+check 'm. both own folders retained' py shared-folders "$CASE" a "$FA" "$FB"
+check 'm. all lines and records, at most three copies of each record' py verify "$CASE" concurrent
+check 'm. each restart/up/stop webhook delivered at most three times' ab_wait_until 45 py verify-webhooks "$CASE" concurrent
+check 'm. one note per start and bounded resending' py concurrent-notices "$CASE"
+start_app a "$A" a-return 40 '' "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+check 'm. A returns without losing either earlier run' py verify "$CASE" concurrent
+check 'm. returning A adds no conflict note' py concurrent-notices "$CASE"
+stop_server
+check 'm. webhook bounds after server drain' py verify-webhooks "$CASE" concurrent
+stop_hook
 [ "$FAILS" -eq 0 ]

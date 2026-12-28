@@ -129,7 +129,7 @@ def webhook(port, output):
     http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
 
 
-def verify_webhooks(case):
+def verify_webhooks(case, max_copies=1):
     events = ('restart', 'up', 'stop')
     expected = collections.Counter(
         (r['owner'], r['data']['event'], r['data']['text'])
@@ -143,8 +143,10 @@ def verify_webhooks(case):
     # The default Sink body calls the spool's text field "msg".
     actual = collections.Counter((r['app'], r['event'], r['msg'])
                                  for r in rows([case / 'notify.jsonl']) if r['event'] in events)
-    require(expected and actual == expected, 'restart/up/stop webhook calls missing, duplicated or foreign')
-    print('restart, up and stop webhook calls match venue spools exactly')
+    require(expected and actual.keys() == expected.keys() and
+            all(n <= actual[key] <= n * max_copies for key, n in expected.items()),
+            'restart/up/stop webhook calls missing, excessive or foreign')
+    print('restart, up and stop webhook calls match venue spools within delivery bounds')
 
 
 def tag(spool):
@@ -181,7 +183,7 @@ def expected_records(case):
     return saved
 
 
-def verify(case, exact):
+def verify(case, exact, max_copies=1):
     folders = read(case / 'folders.json')
     expected = expected_records(case)
     manifests = [read(p) for p in case.glob('runs/*/emitted-*.json')]
@@ -194,7 +196,10 @@ def verify(case, exact):
         app_expected = collections.Counter(l for m in manifests if m['owner'] == owner for l in m['lines'])
         app_expected.update(r['text'] for r in old['log'] if r['src'] == 'app')
         app_actual = collections.Counter(r['text'] for r in actual['log'] if r['src'] == 'app')
-        require(app_expected and app_actual == app_expected, owner + ': app lines missing, duplicated or foreign')
+        require(app_expected and not (app_expected - app_actual) and app_actual.keys() == app_expected.keys(),
+                owner + ': app lines missing or foreign')
+        if max_copies == 1:
+            require(app_actual == app_expected, owner + ': duplicate app lines')
         sup_expected = collections.Counter(r['text'] for r in old['log'] if r['src'] == 'sup')
         for directory, app_id in folders.items():
             if app_id != owner:
@@ -216,9 +221,9 @@ def verify(case, exact):
         require(sup_expected and not (sup_expected - sup_actual), owner + ': supervisor lines missing')
         # Memory fallback has no local supervisor file; its console/notes are
         # checked separately. All disk-only cases compare the whole multiset.
-        if exact and not (case / 'memory').exists():
+        if exact and max_copies == 1 and not (case / 'memory').exists():
             require(sup_actual == sup_expected, owner + ': duplicated or foreign supervisor lines')
-        elif exact:
+        elif exact and (case / 'memory').exists():
             extra = sup_actual - sup_expected
             console = (case / 'runs/memory/console.log').read_text()
             require(extra and all(n == 1 for n in extra.values()), 'duplicate memory supervisor lines')
@@ -228,9 +233,9 @@ def verify(case, exact):
             require(any('anchorbolt stopped' in text for text in extra), 'memory stop line missing')
         own_records = {k: v for k, v in expected.items() if v['owner'] == owner}
         counts = collections.Counter(r['sp'] + ':' + str(r['seq']) for r in actual['records'] if 'sp' in r)
-        require(counts and all(n == 1 for n in counts.values()), owner + ': duplicate records')
+        require(counts and all(n <= max_copies for n in counts.values()), owner + ': excessive record copies')
         for key, value in own_records.items():
-            require(counts[key] == 1, owner + ': missing record ' + key)
+            require(counts[key] >= 1, owner + ': missing record ' + key)
             stored = next(r for r in actual['records'] if r.get('sp', '') + ':' + str(r.get('seq')) == key)
             if value['kind'] == 'event':
                 require(all(stored.get(k) == value['data'].get(k) for k in ('event', 'text')), owner + ': event changed')
@@ -249,6 +254,26 @@ def verify(case, exact):
                 require(not any(r.get('health', {}).get('app', {}).get('pid') == manifest['pid']
                                 for r in actual['records']), owner + ': another app pid in heartbeat')
     print('app lines, supervisor lines, events and heartbeat identities match')
+
+
+def concurrent_notices(case):
+    text = ('another start sends for this app with the same token: the fleet server follows only one of them at a time, '
+            'so some of what they send can be stored twice or be missing there. Give every app a token of its own')
+    for name in ('a-together', 'b-same-time'):
+        console = (case / 'runs' / name / 'console.log').read_text()
+        require(console.count(text) == 1, name + ': console note missing or repeated')
+        require(console.count('sending again from') <= 2, name + ': spool repeatedly resent')
+    for directory, owner in read(case / 'folders.json').items():
+        folder = Path(directory)
+        require(sum(text in line for line in lines(folder.glob('anchorbolt-*.log'))) == 1,
+                'supervisor note missing or repeated')
+        sp = tag(read(folder / 'spool/spool.json')['id'])
+        notes = [r for r in server_rows(case, owner)['records']
+                 if r.get('sp') == sp and r.get('event') == 'note' and r.get('text') == text]
+        require(len(notes) == 1, 'server note missing or repeated')
+    notes = [r for r in expected_records(case).values()
+             if r['kind'] == 'event' and r['data'].get('event') == 'note' and r['data'].get('text') == text]
+    require(len(notes) == 2, 'expected exactly one spooled note for each concurrent start')
 
 
 def inventory(root, excluded):
@@ -286,11 +311,13 @@ def main(args):
     elif mode == 'capture':
         expected_records(Path(args[0]))
     elif mode == 'verify':
-        verify(Path(args[0]), args[1] == 'exact')
+        verify(Path(args[0]), args[1] in ('exact', 'concurrent'), 3 if args[1] == 'concurrent' else 1)
     elif mode == 'webhook':
         webhook(int(args[0]), Path(args[1]))
     elif mode == 'verify-webhooks':
-        verify_webhooks(Path(args[0]))
+        verify_webhooks(Path(args[0]), 3 if args[1:] == ['concurrent'] else 1)
+    elif mode == 'concurrent-notices':
+        concurrent_notices(Path(args[0]))
     elif mode == 'shared-folders':
         case, owner = Path(args[0]), args[1]
         wanted = {str(Path(p)): owner for p in args[2:]}
