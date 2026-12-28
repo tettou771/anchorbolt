@@ -22,7 +22,7 @@ namespace datadir {
 
 // Platform state base: ~/.local/state/anchorbolt (Linux, XDG-aware),
 // ~/Library/Logs/anchorbolt (macOS), %LOCALAPPDATA%\anchorbolt (Windows).
-// Also the base under which `start` keeps per-app log dirs and pair tokens.
+// Also the base under which `start` keeps per-install state folders, log folders and pair tokens.
 std::filesystem::path stateBase();
 
 std::filesystem::path servePointerPath();

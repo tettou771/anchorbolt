@@ -97,6 +97,7 @@ public:
         if (!token.empty()) cli_.setBearerToken(token);
     }
 
+    const string& appId() const { return appId_; }
     static constexpr long kTimeoutSec = 10;
 
     // Per-request timeout for the following requests (the exit drain shortens it).
@@ -210,19 +211,19 @@ class LogShipper {
 public:
     LogShipper(string src, string prefix) : src_(std::move(src)), prefix_(std::move(prefix)) {}
 
-    // No saved cursor: anchor at the current end of the active file — history
-    // from before anchorbolt ever pushed is not uploaded (a server that
-    // already holds a position moves us back to it). A saved cursor
-    // resumes exactly, including a previous session's unsent tail. A store
-    // whose logs begin with this process (--no-disk) sends from the start,
-    // and the first batch asks the server for a reset: it continues nothing.
+    // A missing cursor starts at the oldest file and asks for a reset. A
+    // saved cursor resumes its own offset and pending reset. An unreadable
+    // cursor keeps the current tail until the server supplies its position.
     void init(const Json& saved, VenueStore& store) {
         const string active = store.activeLog(prefix_);
+        resetNext_ = jsafe::boolean(saved, "reset");
         if (store.logsStartFresh()) {
             file_ = active;
-            auto span = store.logSpan(active);
+            auto names = store.logNames(prefix_);
+            if (!names.empty()) file_ = *min_element(names.begin(), names.end());
+            auto span = store.logSpan(file_);
             offset_ = span ? span->base : 0;
-            resetNext_ = true;
+            resetNext_ = saveNow_ = true;
             dirty_ = true;
         } else if (!jsafe::str(saved, "file").empty()) {
             file_ = jsafe::str(saved, "file");
@@ -267,14 +268,10 @@ public:
         switch (r.kind) {
         case LogReply::Accepted:                   // confirmed — advance the cursor
             noteServerTakesUs();
+            store.acceptedId(push.appId());
             maxAccepted_ = max(maxAccepted_, r.sent);
             maxLines_ = min(kMaxBatchLines, maxLines_ * 2);   // back up after a 413
-            offset_ = inflight_->end;
-            acked_ = LogPos{inflight_->file, inflight_->end};
-            resetNext_ = false;
-            dirty_ = true;
-            store.logDelivered(inflight_->file, inflight_->end);
-            inflight_.reset();
+            accepted(store);
             break;
         case LogReply::Moved:
             moveTo(store, active, *r.pos);
@@ -336,7 +333,7 @@ public:
             // lines: each note would be a new line to ship and drop.
             if (src_ != "sup") eventLog(msg);
             offset_ = inflight_->end;
-            resetNext_ = true;
+            resetNext_ = saveNow_ = true;
             dirty_ = true;
             store.logDelivered(inflight_->file, inflight_->end);
             inflight_.reset();
@@ -351,14 +348,27 @@ public:
     }
 
     Json cursorJson() const {
-        return {{"file", file_}, {"offset", offset_},
-                {"acked", acked_ ? Json{{"file", acked_->first}, {"end", acked_->second}} : Json()}};
+        Json j = {{"file", file_}, {"offset", offset_},
+                  {"acked", acked_ ? Json{{"file", acked_->first}, {"end", acked_->second}} : Json()}};
+        if (resetNext_) j["reset"] = true;
+        return j;
     }
     const string& file() const { return file_; }
     bool dirty() const { return dirty_; }
-    void clearDirty() { dirty_ = false; }
+    bool takeSaveNow() { return exchange(saveNow_, false); }
+    void clearDirty() { dirty_ = saveNow_ = false; }
 
 private:
+    friend bool logPositionSelftest(const fs::path& root);
+    void accepted(VenueStore& store) {
+        saveNow_ |= resetNext_;
+        offset_ = inflight_->end;
+        acked_ = LogPos{inflight_->file, inflight_->end};
+        resetNext_ = false;
+        dirty_ = true;
+        store.logDelivered(inflight_->file, inflight_->end);
+        inflight_.reset();
+    }
     static constexpr int     kMaxBatchesPerCycle = 20;
     static constexpr int64_t kMaxBatchBytes      = 256 * 1024;
     static constexpr size_t  kMaxBatchLines      = 500;
@@ -426,7 +436,6 @@ private:
             file_ = pf;
             offset_ = pos.second;
             acked_ = pos;
-            resetNext_ = false;
             eventLog("[log] server holds the " + src_ + " log up to " + pf + ":" +
                      to_string(pos.second) + " (cursor was " + was + "); resuming from there");
             return;
@@ -443,7 +452,7 @@ private:
         file_ = best;
         offset_ = bspan ? bspan->base : 0;
         acked_.reset();
-        resetNext_ = true;
+        resetNext_ = saveNow_ = true;
         eventLog("[log] server holds the " + src_ + " log up to " + pf + ":" +
                  to_string(pos.second) + ", which this machine no longer has (cursor was " +
                  was + "); resending from the start of " + best + " as a reset");
@@ -538,6 +547,7 @@ private:
     bool dirty_ = false;   // cursor changed since the last save
     optional<LogBatch> inflight_;  // frozen until confirmed (exact resend)
     optional<LogPos> acked_;       // the server's position as last confirmed (prev)
+    bool saveNow_ = false;        // reset transitions are persisted immediately
     bool resetNext_ = false;       // next batch does not continue acked_
     bool refused_ = false;         // 401/403 state (logged once per change)
     string rejectedSaid_;          // 400/415: the reply last logged ("" = none)
@@ -589,15 +599,99 @@ bool cursorSaveSelftest() {
     return !saved.needed(false, 3, state);
 }
 
+// Exercises persistence and reset transitions without a server or network.
+bool logPositionSelftest(const fs::path& root) {
+    bool ok = true;
+    auto check = [&](const char* name, bool value) {
+        if (!value) { cerr << "FAIL log-position: " << name << endl; ok = false; }
+    };
+    fs::create_directories(root);
+    auto folder = root / "logs";
+    auto last = root / "last-log-folder.json";
+    auto makeStore = [&] { return unique_ptr<VenueStore>(newDiskStore(folder, 3, 1048576, "position-test", last)); };
+    auto store = makeStore();
+    const string oldest = "app-2000-01-01.log";
+    fileutil::writeAtomic(folder / oldest, "first\nsecond\n");
+    fileutil::writeAtomic(folder / "app-2000-01-02.log", "later\n");
+    fileutil::writeAtomic(folder / store->activeLog("app-"), "today\n");
+    LogShipper ship("app", "app-");
+    ship.init({}, *store);
+    check("no cursor starts at oldest with reset", ship.file_ == oldest && ship.offset_ == 0 && ship.resetNext_);
+    check("save pending reset", store->saveCursor({{"app", ship.cursorJson()}}));
+    LogShipper restarted("app", "app-");
+    restarted.init(store->loadCursor()["app"], *store);
+    check("restart keeps pending reset", restarted.file_ == oldest && restarted.offset_ == 0 && restarted.resetNext_);
+    restarted.inflight_ = restarted.nextBatch(*store, store->activeLog("app-"));
+    check("oldest file is shipped", restarted.inflight_ && restarted.inflight_->start == 0);
+    if (!restarted.inflight_) return false;
+    restarted.accepted(*store);
+    check("accepted reset needs immediate save", restarted.takeSaveNow() && !restarted.resetNext_);
+    check("immediate save request taken once, cursor stays dirty", !restarted.takeSaveNow() && restarted.dirty());
+    store->saveCursor({{"app", restarted.cursorJson()}});
+    auto saved = store->loadCursor();
+    check("accepted reset gone from disk", !saved["app"].contains("reset"));
+    LogShipper continued("app", "app-");
+    continued.init(saved["app"], *store);
+    check("confirmed cursor continues", continued.offset_ == 13 && !continued.resetNext_);
+    fileutil::writeAtomic(folder / "push-cursor.json", "{");
+    LogShipper unreadable("app", "app-");
+    unreadable.init(store->loadCursor(), *store);
+    check("unreadable cursor keeps active tail", unreadable.file_ == store->activeLog("app-") &&
+          unreadable.offset_ == 6 && !unreadable.resetNext_);
+
+    // Both sources keep their own confirmed positions when another folder sent.
+    saved["sup"] = {{"file", "anchorbolt-2000-01-01.log"}, {"offset", 7},
+                    {"acked", {{"file", "anchorbolt-2000-01-01.log"}, {"end", 7}}}};
+    store->saveCursor(saved);
+    store->records().add("event", {{"text", "confirmed"}});
+    store->records().add("event", {{"text", "pending"}});
+    store->records().save(1);
+    fileutil::writeAtomic(last, Json{{"spool", "other"}}.dump());
+    store->preparePush(saved);
+    check("returning spool starts above saved ack", store->records().from() == 2);
+    records::RangeSet done;
+    done.add(1, store->records().savedAcked());
+    auto pending = store->records().backlog(done, 10);
+    check("returning spool sends only pending records", pending.size() == 1 && pending[0].seq == 2);
+    auto switched = store->loadCursor();
+    check("switch persists both reset wishes", jsafe::boolean(switched["app"], "reset") && jsafe::boolean(switched["sup"], "reset"));
+    LogShipper returned("app", "app-");
+    returned.init(switched["app"], *store);
+    check("switch keeps own offset", returned.offset_ == 13 && returned.resetNext_);
+    LogShipper returnedSup("sup", "anchorbolt-");
+    returnedSup.init(switched["sup"], *store);
+    check("switch keeps supervisor offset", returnedSup.offset_ == 7 && returnedSup.resetNext_);
+    store->records().closeClean();
+    store.reset();
+    store = makeStore();
+    saved = store->loadCursor();
+    store->preparePush(saved);
+    LogShipper stopped("app", "app-");
+    stopped.init(saved["app"], *store);
+    check("stop after switch preserves reset", stopped.offset_ == 13 && stopped.resetNext_);
+    saved["app"].erase("reset"); saved["sup"].erase("reset");
+    store->saveCursor(saved);
+    store->preparePush(saved);
+    check("same folder needs neither reset nor spool floor", !saved["app"].contains("reset") &&
+          !saved["sup"].contains("reset") && store->records().from() == 1);
+    fs::remove(last);
+    store->preparePush(saved);
+    check("missing last folder adds no reset", !saved["app"].contains("reset"));
+    fileutil::writeAtomic(last, "{");
+    store->preparePush(saved);
+    check("unreadable last folder adds no reset", !saved["app"].contains("reset"));
+    store->records().closeClean();
+    return ok;
+}
+
 struct PushSender::Core {
     Core(const StartOptions& opt, VenueStore& st)
         : store(st), options(opt), noScreenshots(opt.noScreenshots), spool(st.records()),
           push(opt.serverUrl, opt.appId, opt.token),
           appShip("app", "app-"), supShip("sup", "anchorbolt-") {
-        // Resume from the persisted cursor; first contact anchors both tails
-        // at the current end, BEFORE this session writes anything — the app's
-        // own startup lines (written between spawn and the first poll) must flow.
+        // Restore each folder's own position before writing this run's logs.
         Json saved = store.loadCursor();
+        store.preparePush(saved);
         appShip.init(jsafe::object(saved, "app"), store);
         supShip.init(jsafe::object(saved, "sup"), store);
         int hour = 3600;
@@ -610,6 +704,11 @@ struct PushSender::Core {
         oversize = OversizeImages(hour);
         oversize.load(jsafe::object(saved, "oversize"), unixMs());
         cursorSnap = cursorJson();
+        // A stop before the first reply must preserve reset wishes.
+        if ((appShip.dirty() || supShip.dirty()) && store.saveCursor(cursorSnap)) {
+            appShip.clearDirty();
+            supShip.clearDirty();
+        }
         if (saved.contains("oversize")) cursorSaved.oversize = jsafe::object(saved, "oversize");
         lastCursorSave = chrono::steady_clock::now();
         // Until the server says otherwise, it holds what it last confirmed.
@@ -872,6 +971,7 @@ struct PushSender::Core {
         case RecReply::Stored:
         case RecReply::Partial: {
             noteServerTakesUs();
+            store.acceptedId(options.appId);
             batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
             maxAccepted = max(maxAccepted, r.sent);
             oversize.takenRequest((int64_t)r.sent);
@@ -1085,7 +1185,12 @@ struct PushSender::Core {
             lock_guard<mutex> lock(mu);
             cursorSnap = std::move(snap);
         }
-        maybeSave();
+        bool saveNow = appShip.takeSaveNow();
+        saveNow |= supShip.takeSaveNow();
+        if (saveNow) {
+            lastCursorSave = chrono::steady_clock::now();
+            saveCursor(false);
+        } else maybeSave();
     }
 
     // The lazy save of the log cursor and the spool's confirmed position.

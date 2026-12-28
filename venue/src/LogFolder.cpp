@@ -1,5 +1,6 @@
 #include "LogFolder.h"
 #include "StartInternal.h"
+#include "common/E2E.h"
 
 namespace startimpl {
 // Not inherited by the app or update steps, like the supervisor lock. Only "would
@@ -9,7 +10,14 @@ FolderLock lockLogFolder(const fs::path& folder, PortLock& lock) {
     auto file = folder / "in-use.lock";
 #ifdef _WIN32
     lock.h = CreateFileW(file.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (lock.h != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(lock.h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            releaseLogFolder(lock);
+            return FolderLock::Unknown;
+        }
+    }
     if (lock.h == INVALID_HANDLE_VALUE) return FolderLock::Unknown;
 #else
     lock.fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -40,27 +48,148 @@ FolderLock lockLogFolder(const fs::path& folder, PortLock& lock) {
     return result;
 }
 
-// "" when nobody else is known to use the folder. A name that does not have the
-// form of a state folder is not known, and never printed.
-string logFolderWarning(const fs::path& folder, const string& self, bool ownLogDir, PortLock& lock) {
-    auto state = lockLogFolder(folder, lock);
-    auto file = folder / "last-user.json";
-    string data, user;
-    if (fileutil::readSecretFile(file, 4096, data) == fileutil::ReadResult::Ok)
-        user = jsafe::str(jsafe::parse(data), "user");
-    if (user.size() < 17 || user.size() > 255 ||
-        user.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != string::npos ||
-        user[user.size() - 17] != '-' ||
-        user.find_first_not_of("0123456789abcdef", user.size() - 16) != string::npos) user.clear();
-    bool other = !user.empty() && user != self;
-    string text;
-    if (other || state == FolderLock::Busy) text = "this log folder is also used by another app" + (other ? " (" + user + ")" : string()) +
-        "; the records and logs of the two are mixed in it and on the fleet server they are sent to. " +
-        (ownLogDir ? "Give every app a --log-dir of its own" :
-         "Without --log-dir the folder is named after the app id, or after the binary when no fleet server is set: give one of the two a --log-dir of its own");
+void releaseLogFolder(PortLock& lock) {
+#ifdef _WIN32
+    if (lock.h != INVALID_HANDLE_VALUE) CloseHandle(lock.h);
+#else
+    if (lock.fd >= 0) ::close(lock.fd);
+#endif
+    lock = {};
+}
+
+namespace {
+bool validHash(const Json& j, const char* key) {
+    auto s = jsafe::str(j, key);
+    return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == string::npos;
+}
+bool validMark(const Json& j) {
+    if (!j.is_object()) return false;
+    if (j.contains("local")) return j.size() == 1 && j["local"].is_boolean() && j["local"] == true;
+    return validHash(j, "server") && validHash(j, "token") &&
+        (!j.contains("id") || (j["id"].is_string() && proto::validId(jsafe::str(j, "id"))));
+}
+bool step(detail::LogFolderStep at, const fs::path& path) {
+    return !detail::logFolderForTest || detail::logFolderForTest(at, path);
+}
+bool writeMark(const fs::path& folder, const Json& mark) {
+    if (!fileutil::writeAtomic(folder / "mark.json", mark.dump() + "\n")) return false;
+    fileutil::syncPath(folder, true);
+    fileutil::syncPath(folder.parent_path(), true);
+    return true;
+}
+}
+
+Json logFolderMark(const string& server, const string& token) {
+    if (server.empty()) return {{"local", true}};
+    auto hash = [](const string& s) {
+        e2e::Key32 bytes{};
+        if (!e2e::sha256((const uint8_t*)s.data(), s.size(), bytes)) return string();
+        string out;
+        for (auto c : bytes) { out += "0123456789abcdef"[c >> 4]; out += "0123456789abcdef"[c & 15]; }
+        return out;
+    };
+    return {{"server", hash(urlForDisplay(server))}, {"token", hash(token)}};
+}
+
+Json readLogFolderMark(const fs::path& folder) {
+    string data;
+    if (fileutil::readSecretFile(folder / "mark.json", 4096, data) != fileutil::ReadResult::Ok) return Json();
+    auto j = jsafe::parse(data);
+    return validMark(j) ? j : Json();
+}
+
+int logFolderNumber(const string& name, bool local) {
+    string base = local ? "logs-local" : "logs";
+    if (name == base) return 1;
+    base += '-';
+    if (name.compare(0, base.size(), base) != 0) return 0;
+    string n = name.substr(base.size());
+    if (n.empty() || n.size() > 9 || n[0] == '0' || n.find_first_not_of("0123456789") != string::npos) return 0;
+    int v = 0;
+    for (char c : n) v = v * 10 + c - '0';
+    return v >= 2 ? v : 0;
+}
+
+LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLock& lock, bool belowLogDir) noexcept {
+    using Step = detail::LogFolderStep;
     try {
-        if (user != self) fileutil::writeAtomic(file, Json{{"user", self}}.dump());
-    } catch (...) {} // A failed write must not lose the text.
-    return text;
+        if (!validMark(wanted)) return {{}, "invalid log folder identity"};
+        error_code ec;
+        bool made = fs::create_directories(parent, ec);
+        if (ec) return {{}, ec.message()};
+#ifndef _WIN32
+        if (made && belowLogDir && ::chmod(parent.c_str(), 0755) != 0)
+            return {{}, error_code(errno, generic_category()).message()};
+#endif
+        bool local = jsafe::boolean(wanted, "local");
+        map<int, fs::path, greater<int>> folders;
+        int highest = 0;
+        fs::directory_iterator it(parent, ec), end;
+        if (ec) return {{}, ec.message()};
+        for (; it != end; it.increment(ec)) {
+            if (ec) return {{}, ec.message()};
+            int n = logFolderNumber(it->path().filename().string(), local);
+            if (!n) continue;
+            highest = max(highest, n); // Files and abandoned folders also take a number.
+            auto status = it->symlink_status(ec);
+            if (ec) { ec.clear(); continue; }
+            if (fs::is_directory(status)) folders.emplace(n, it->path());
+        }
+        if (ec) return {{}, ec.message()};
+        for (const auto& [n, folder] : folders) {
+            if (!fs::exists(folder / "mark.json", ec)) { ec.clear(); continue; }
+            if (lockLogFolder(folder, lock) == FolderLock::Busy) continue;
+            if (!step(Step::BeforeRead, folder)) { releaseLogFolder(lock); return {{}, "log folder open interrupted"}; }
+            auto mark = readLogFolderMark(folder);
+            bool matches = !mark.is_null() && (local ? jsafe::boolean(mark, "local") :
+                !mark.contains("local") && mark["server"] == wanted["server"] && mark["token"] == wanted["token"]);
+            if (matches) return {folder, {}};
+            releaseLogFolder(lock);
+        }
+        for (int attempt = 0, n = highest + 1; attempt < 1000 && n <= 999999999; ++attempt, ++n) {
+            string name = local ? "logs-local" : "logs";
+            if (n > 1) name += "-" + to_string(n);
+            auto folder = parent / name;
+            if (!step(Step::BeforeCreate, folder)) return {{}, "log folder open interrupted"};
+            if (!fs::create_directory(folder, ec)) {
+                if (ec) return {{}, ec.message()};
+                continue;
+            }
+#ifndef _WIN32
+            if (belowLogDir && ::chmod(folder.c_str(), 0755) != 0) {
+                string reason = error_code(errno, generic_category()).message();
+                fs::remove(folder, ec);
+                return {{}, reason};
+            }
+#endif
+            if (!step(Step::Created, folder)) return {{}, "log folder open interrupted"};
+            if (lockLogFolder(folder, lock) == FolderLock::Busy) continue;
+            if (!step(Step::Locked, folder)) { releaseLogFolder(lock); return {{}, "log folder open interrupted"}; }
+            if (!step(Step::BeforeMark, folder) || !writeMark(folder, wanted)) {
+                releaseLogFolder(lock);
+                fs::remove(folder / "in-use.lock", ec);
+                fs::remove(folder, ec);
+                return {{}, "cannot write log folder mark"};
+            }
+            if (!step(Step::Marked, folder)) { releaseLogFolder(lock); return {{}, "log folder open interrupted"}; }
+            return {folder, {}};
+        }
+        return {{}, "log folder numbers exhausted"};
+    } catch (const system_error& e) {
+        releaseLogFolder(lock);
+        return {{}, e.code().message()};
+    } catch (...) {
+        releaseLogFolder(lock);
+        return {{}, "cannot open log folder"};
+    }
+}
+
+bool setLogFolderId(const fs::path& folder, const string& id) {
+    if (!proto::validId(id)) return false;
+    auto mark = readLogFolderMark(folder);
+    if (mark.is_null() || mark.contains("local")) return false;
+    if (jsafe::str(mark, "id") == id) return true;
+    mark["id"] = id;
+    return writeMark(folder, mark);
 }
 } // namespace startimpl

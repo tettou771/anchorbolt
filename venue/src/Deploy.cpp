@@ -10,6 +10,7 @@
 #include "Autostart.h"
 #include "RefusalRecord.h"
 #include "Kiosk.h"
+#include "LogFolder.h"
 
 #include <TrussC.h>
 
@@ -522,6 +523,7 @@ int cmdWhere(const vector<string>& args) {
     cout << "anchorbolt state directory:\n  " << base.string() << "\n";
     if (!fs::exists(base, ec)) {
         cout << "  (does not exist: anchorbolt has written nothing there for this user)\n";
+        cout << "  Log folders below a --log-dir are not listed.\n";
         startimpl::refusalRecordsForWhere(cout, base);
         // Autostart entries live outside the state dir, so they can exist anyway.
         autostartListForWhere(cout);
@@ -541,7 +543,9 @@ int cmdWhere(const vector<string>& args) {
         bool hasLogs = false;
         for (auto& f : fs::directory_iterator(e.path(), ec)) {
             string n = f.path().filename().string();
-            if (n.size() > 4 && n.compare(n.size() - 4, 4, ".log") == 0) { hasLogs = true; break; }
+            if (n.size() > 4 && n.compare(n.size() - 4, 4, ".log") == 0) hasLogs = true;
+            if ((startimpl::logFolderNumber(n, false) || startimpl::logFolderNumber(n, true)) && f.is_directory(ec))
+                logDirs.push_back(f.path());
         }
         if (hasLogs) logDirs.push_back(e.path());
     }
@@ -564,8 +568,16 @@ int cmdWhere(const vector<string>& args) {
     startimpl::refusalRecordsForWhere(cout, base);
 
     cout << "\nLogs:\n";
+    sort(logDirs.begin(), logDirs.end());
     if (logDirs.empty()) cout << "  (none)\n";
-    for (auto& d : logDirs) cout << "  " << d.string() << "\n";
+    for (auto& d : logDirs) {
+        cout << "  " << d.string();
+        auto mark = startimpl::readLogFolderMark(d);
+        if (jsafe::boolean(mark, "local")) cout << " (no fleet server)";
+        else if (!jsafe::str(mark, "id").empty()) cout << " (app id: " << jsafe::str(mark, "id") << ")";
+        cout << "\n";
+    }
+    cout << "  Log folders below a --log-dir are not listed.\n";
 
     cout << "\nDeploy keys (private key + .pub; remove the public half from the repository too):\n";
     if (keys.empty()) cout << "  (none)\n";

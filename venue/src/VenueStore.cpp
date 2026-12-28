@@ -1,6 +1,7 @@
 // anchorbolt start: the venue store backends (DiskStore, MemoryStore) and the spool.
 #include "common/JsonSafe.h"
 #include "VenueStore.h"
+#include "LogFolder.h"
 
 using namespace std;
 using namespace tc;
@@ -108,9 +109,13 @@ public:
     // The oldest record still here (the server settles everything below it).
     uint64_t from() const override {
         lock_guard<mutex> lock(mu_);
-        return segs_.empty() ? nextSeq_ : segs_.front().first;
+        return fromLocked();
     }
     uint64_t savedAcked() const override { return savedAcked_; }
+    void resumeAfterAck() override {
+        lock_guard<mutex> lock(mu_);
+        resumeFrom_ = savedAcked_ + 1;
+    }
 
     bool blob(uint64_t seq, string& out) override {
         ifstream in(blobPath(seq), ios::binary);
@@ -653,7 +658,7 @@ private:
         recent_.push_back(r);
     }
 
-    uint64_t fromLocked() const { return segs_.empty() ? nextSeq_ : segs_.front().first; }
+    uint64_t fromLocked() const { return max(resumeFrom_, segs_.empty() ? nextSeq_ : segs_.front().first); }
 
     bool skippedSettledLocked(uint64_t a, uint64_t b) const {
         return skippedDone_.countIn(a, b) == b - a + 1 ||
@@ -998,6 +1003,7 @@ private:
     mutable mutex mu_;
     string id_;
     uint64_t nextSeq_ = 1;
+    uint64_t resumeFrom_ = 0;
     uint64_t reserved_ = 0;     // durable bound; adds may pass it while writes fail
     uint64_t written_ = 0;      // highest bound attempted since open or clean stop
     records::RangeSet skipped_, skippedDone_, skippedGivenUp_;
@@ -1029,8 +1035,9 @@ private:
 // The log files are the offline spool of the log channel.
 class DiskStore final : public VenueStore {
 public:
-    DiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId)
-        : dir_(logDir), cursorPath_(logDir / "push-cursor.json"),
+    DiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId,
+              const fs::path& lastLogFolder = {})
+        : dir_(logDir), cursorPath_(logDir / "push-cursor.json"), lastLogFolder_(lastLogFolder),
           spoolKeepDays_(spoolKeepDays), spoolMaxBytes_(spoolMaxBytes), initialId_(initialId) {
         fs::create_directories(dir_);
         appActive_ = dayFile("app-");
@@ -1092,7 +1099,37 @@ public:
         return chunk;
     }
 
-    bool logsStartFresh() const override { return false; }
+    bool logsStartFresh() const override {
+        error_code ec;
+        return !fs::exists(cursorPath_, ec) && !ec;
+    }
+
+    void acceptedId(const string& id) override {
+        if (!idSaved_) idSaved_ = setLogFolderId(dir_, id);
+    }
+
+    void preparePush(Json& saved) override {
+        if (lastLogFolder_.empty()) return;
+        // A folder is named by its spool's id: no path that JSON might not hold.
+        const string self = records().id();
+        string data, previous;
+        if (fileutil::readSecretFile(lastLogFolder_, 4096, data) == fileutil::ReadResult::Ok)
+            previous = jsafe::str(jsafe::parse(data), "spool");
+        if (previous == self) return;
+        if (!previous.empty()) {
+            records().resumeAfterAck();
+            bool confirmed = false;
+            for (const char* source : {"app", "sup"}) {
+                const auto& c = jsafe::object(saved, source);
+                if (!jsafe::str(jsafe::object(c, "acked"), "file").empty()) {
+                    saved[source]["reset"] = true;
+                    confirmed = true;
+                }
+            }
+            if (confirmed && !saveCursor(saved)) return; // Keep the switch detectable until the wish is durable.
+        }
+        fileutil::writeAtomic(lastLogFolder_, Json{{"spool", self}}.dump() + "\n");
+    }
 
     // Delete our own daily files older than keepDays. Only touches names we
     // create (app-*.log / anchorbolt-*.log) — never anything else in the dir.
@@ -1160,7 +1197,8 @@ private:
         return prefix + localStamp("%Y-%m-%d") + ".log";
     }
 
-    const fs::path dir_, cursorPath_;
+    const fs::path dir_, cursorPath_, lastLogFolder_;
+    bool idSaved_ = false;
     const int spoolKeepDays_;
     const int64_t spoolMaxBytes_;
     const string initialId_;
@@ -1708,8 +1746,9 @@ VenueStore* newMemoryStore(int64_t budgetBytes, int keepDays, bool retain, const
     return new MemoryStore(budgetBytes, keepDays, retain, boot);
 }
 
-VenueStore* newDiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId) {
-    return new DiskStore(logDir, spoolKeepDays, spoolMaxBytes, initialId);
+VenueStore* newDiskStore(const fs::path& logDir, int spoolKeepDays, int64_t spoolMaxBytes, const string& initialId,
+                         const fs::path& lastLogFolder) {
+    return new DiskStore(logDir, spoolKeepDays, spoolMaxBytes, initialId, lastLogFolder);
 }
 
 } // namespace startimpl
