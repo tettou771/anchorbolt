@@ -89,11 +89,19 @@ stop_server() {
     ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null
     SERVE_PID=
 }
+port_free() {
+    python3 -I -c 'import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))' "$1" 2>/dev/null
+}
 # owner, executable, run name, line target, --log-dir (empty = default), port,
 # folder suffix (local, 1, 2), optional older venue. Globals describe this run.
 start_app() {
     OWNER=$1 APP=$2 RUN=$CASE/runs/$3 COUNT=$4 LOG_DIR=$5 MCP=$6 SUFFIX=$7
     local venue=${8:-$BIN}
+    # The ports were picked minutes ago and are idle between two starts.
+    if ! port_free "$MCP"; then log "port $MCP was taken by another program"; pick_port MCP; fi
     mkdir -p "$RUN"
     printf '%s\n' "$COUNT" > "$RUN/target"
     if [ "$venue" = "$BIN" ]; then
@@ -109,7 +117,11 @@ start_app() {
         python3 -I "$HELPER" exec "$venue" "${args[@]}" > "$RUN/console.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
     printf '%s\n' "$START_PID" > "$RUN/venue.pid"
-    require "$3: app wrote numbered lines (see $RUN/console.log)" ab_wait_until 40 py ready "$RUN" "$COUNT"
+    if ! ab_wait_until 40 py ready "$RUN" "$COUNT"; then
+        tail -5 "$RUN/console.log" | sed 's/^/  venue: /'   # e.g. a port somebody else took
+        result FAIL "$3: app wrote numbered lines (see $RUN/console.log)"
+        exit 1
+    fi
     if [ "$SUFFIX" != local ] && [ "$FOLDER" != memory ]; then
         require "$3: heartbeat spooled" ab_wait_until 30 py spooled-heartbeat "$FOLDER" "$RUN"
         if [ "$venue" = "$BIN" ]; then py register "$CASE" "$FOLDER" "$OWNER" || exit 1; fi
@@ -209,6 +221,9 @@ for relation in shorter longer; do
     stop_app "$START_PID" "$RUN"
     settle "d. D2 $relation"
     stop_server
+    # Back in D1, but stopped before the server has taken anything from it.
+    start_app a "$A" return-offline 5 "$D1" "$MCP_A" 1
+    if [ "$relation" = shorter ]; then stop_app "$START_PID" "$RUN"; else crash_app "$START_PID"; fi
     start_app a "$A" return 5 "$D1" "$MCP_A" 1
     if [ "$relation" = shorter ]; then inverse=longer; else inverse=shorter; fi
     check "d. returning D1 $inverse than the server position" py position "$FOLDER" "$DATA" a "$inverse"
@@ -338,7 +353,7 @@ for layout in explicit default; do
 done
 
 log 'i. unusable --log-dir falls back to state, then memory, then recovers'
-for obstruction in file mode; do
+for obstruction in file mode link writable; do
     if [ "$obstruction" = mode ] && [ "$(id -u)" = 0 ]; then
         result SKIP 'i. mode 0500 fallback (root ignores directory write modes)'
         continue
@@ -348,15 +363,29 @@ for obstruction in file mode; do
     PUBLIC=$(ab_log_folder "$D" "$A")
     FALLBACK=$(ab_log_folder "$STATE" "$A")
     mkdir -p "$D"
-    if [ "$obstruction" = file ]; then : > "$(dirname "$PUBLIC")"
-    else mkdir -p "$(dirname "$PUBLIC")"; chmod 500 "$(dirname "$PUBLIC")"; fi
+    case $obstruction in
+        file) : > "$(dirname "$PUBLIC")" ;;
+        mode) mkdir "$(dirname "$PUBLIC")"; chmod 500 "$(dirname "$PUBLIC")" ;;
+        link) mkdir -m 700 "$CASE/elsewhere"; ln -s "$CASE/elsewhere" "$(dirname "$PUBLIC")" ;;
+        writable) mkdir "$(dirname "$PUBLIC")"; chmod 777 "$(dirname "$PUBLIC")" ;;
+    esac
     start_server
     EFFECTIVE_FOLDER=$FALLBACK start_app a "$A" fallback 30 "$D" "$MCP_A" 1
     beat
     check "i. $obstruction: state notice and path-free note" ab_wait_until 30 py fallback "$CASE" a "$RUN/console.log" "$FALLBACK" state
     stop_app "$START_PID" "$RUN"
-    if [ "$obstruction" = file ]; then rm "$(dirname "$PUBLIC")"
-    else chmod 755 "$(dirname "$PUBLIC")"; fi
+    case $obstruction in
+        link)
+            check 'i. link: nothing in the folder it leads to, its mode unchanged' \
+                eval '[ -z "$(ls -A "$CASE/elsewhere")" ] && [ "$(ab_stat "$CASE/elsewhere" mode)" = 700 ]'
+            rm "$(dirname "$PUBLIC")" ;;
+        writable)
+            check 'i. writable: folder left as it was' \
+                eval '[ -z "$(ls -A "$(dirname "$PUBLIC")")" ] && [ "$(ab_stat "$(dirname "$PUBLIC")" mode)" = 777 ]'
+            chmod 755 "$(dirname "$PUBLIC")" ;;
+        file) rm "$(dirname "$PUBLIC")" ;;
+        mode) chmod 755 "$(dirname "$PUBLIC")" ;;
+    esac
     start_app a "$A" recovered 30 "$D" "$MCP_A" 1; beat
     stop_app "$START_PID" "$RUN"
     settle "i. $obstruction recovered"
