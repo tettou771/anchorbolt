@@ -110,6 +110,43 @@ def server_rows(case, owner):
                 records=rows(root.glob('heartbeat-*.jsonl')) + rows(root.glob('alert-*.jsonl')))
 
 
+def webhook(port, output):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            with output.open('a') as f:
+                f.write(json.dumps(body) + '\n')
+            self.do_GET()
+
+    http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+
+
+def verify_webhooks(case):
+    events = ('restart', 'up', 'stop')
+    expected = collections.Counter(
+        (r['owner'], r['data']['event'], r['data']['text'])
+        for r in expected_records(case).values()
+        if r['kind'] == 'event' and r['data']['event'] in events)
+    runs = list((case / 'runs').iterdir())
+    restarts = sum(len(list(p.glob('emitted-*.json'))) - 1 for p in runs)
+    for event, count in (('restart', restarts), ('up', restarts), ('stop', len(runs))):
+        require(sum(n for (_, kind, _), n in expected.items() if kind == event) == count,
+                event + ': spooled event count does not match runs')
+    # The default Sink body calls the spool's text field "msg".
+    actual = collections.Counter((r['app'], r['event'], r['msg'])
+                                 for r in rows([case / 'notify.jsonl']) if r['event'] in events)
+    require(expected and actual == expected, 'restart/up/stop webhook calls missing, duplicated or foreign')
+    print('restart, up and stop webhook calls match venue spools exactly')
+
+
 def tag(spool):
     h = 2166136261
     for byte in spool.encode():
@@ -250,6 +287,24 @@ def main(args):
         expected_records(Path(args[0]))
     elif mode == 'verify':
         verify(Path(args[0]), args[1] == 'exact')
+    elif mode == 'webhook':
+        webhook(int(args[0]), Path(args[1]))
+    elif mode == 'verify-webhooks':
+        verify_webhooks(Path(args[0]))
+    elif mode == 'shared-folders':
+        case, owner = Path(args[0]), args[1]
+        wanted = {str(Path(p)): owner for p in args[2:]}
+        require(len(wanted) == 2 and read(case / 'folders.json') == wanted,
+                'two binaries must retain their own registered folders for one app id')
+    elif mode == 'restarted-events':
+        case, run = Path(args[0]), Path(args[1])
+        pid = read(run / 'current.json')['pid']
+        events = [r['data'] for r in expected_records(case).values() if r['kind'] == 'event']
+        require(any(r['event'] == 'up' and 'pid %d,' % pid in r['text'] for r in events),
+                'replacement up event not spooled')
+        restarts = sum(len(list(p.glob('emitted-*.json'))) - 1 for p in (case / 'runs').iterdir())
+        require(restarts > 0 and sum(r['event'] == 'restart' for r in events) == restarts,
+                'restart events do not match child restarts')
     elif mode == 'heartbeat':
         case, owner, run = Path(args[0]), args[1], Path(args[2])
         pid = read(run / 'current.json')['pid']

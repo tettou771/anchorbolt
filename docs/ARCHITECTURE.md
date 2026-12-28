@@ -451,8 +451,9 @@ protected from the local pruner regardless of age.
 server it is started with:
 
 ```
+<state dir>/last-log-folder-<token hash>.json   which log folder the server follows, per token
 <state dir>/<binary>-<hash>/      the binary's name and a hash of its path
-    anchorbolt.token.json  supervisor.lock  inbox/  mcp-token  last-log-folder.json
+    anchorbolt.token.json  supervisor.lock  inbox/  mcp-token
     logs/                         the first token and server
         mark.json                 whose content this is: hashes of the server and the token, and the app id
         in-use.lock               held while `start` runs
@@ -474,8 +475,9 @@ share one `--log-dir`.
   mark is never used, and its number is not used again.
 - The first log batch from a new folder is a reset (see below): the server's position
   is one in another folder's file, which can have the same name. The same goes for a
-  start that comes back to a folder after another one has sent in between
-  (`last-log-folder.json` tells): both logs continue at that folder's own position.
+  start that comes back to a folder after another one has sent in between with the same
+  token, also one of another binary (`last-log-folder-….json` tells): both logs continue
+  at that folder's own position, and records the server has confirmed are not sent again.
 - When no folder can be made below `--log-dir` (for example because the disk is full),
   the logs of this run go to the state directory. So they do when `<binary>-<hash>/` or
   its `logs*` folder there is a link, or is less protected than `<dir>` itself: made by

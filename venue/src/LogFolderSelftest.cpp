@@ -1,6 +1,7 @@
 #include "LogFolder.h"
 #include "StartInternal.h"
 #include "VenueStore.h"
+#include <regex>
 
 using namespace std;
 using namespace tc;
@@ -498,6 +499,59 @@ int cmdLogFolderSelftest(const vector<string>&) {
         store->records().closeClean();
         holder.release();
 #endif
+        for (bool sharedToken : {true, false}) {
+            auto state = root / (sharedToken ? "shared-token" : "separate-tokens");
+            auto pathA = lastLogFolderPath(state, a);
+            auto pathB = lastLogFolderPath(state, sharedToken ? a : b);
+            expect("last folder belongs to state base", pathA.parent_path() == state);
+            expect("last folder filename contains only token hash", regex_match(pathA.filename().string(),
+                regex("last-log-folder-[0-9a-f]{16}\\.json")) && pathA.filename().string().find("Ta") == string::npos &&
+                pathA.filename() == "last-log-folder-" + jsafe::str(a, "token").substr(0, 16) + ".json");
+            expect("token determines shared path", (pathA == pathB) == sharedToken);
+            expect("local start has no last folder path", lastLogFolderPath(state, local).empty());
+            auto makeStore = [&](bool second) {
+                auto folder = state / (second ? "binary-b-hash" : "binary-a-hash") / "logs";
+                return unique_ptr<VenueStore>(newDiskStore(folder, 3, 1048576,
+                    second ? "binary-b-spool" : "binary-a-spool", second ? pathB : pathA));
+            };
+            Json confirmed = Json::object();
+            for (const char* source : {"app", "sup"})
+                confirmed[source] = {{"file", "day.log"}, {"offset", 20},
+                                     {"acked", {{"file", "day.log"}, {"end", 20}}}};
+            for (bool second : {false, true}) {
+                auto store = makeStore(second);
+                store->records().add("event", {{"text", "accepted"}});
+                store->records().add("event", {{"text", "pending"}});
+                expect("shared path fixture ack saved", store->records().save(1));
+                Json saved = Json::object();
+                store->preparePush(saved);
+                store->acceptedId("app-one", PushKind::Logs);
+                store->acceptedId("app-one", PushKind::Records);
+                expect("shared path fixture cursor saved", store->saveCursor(confirmed));
+                store->records().closeClean();
+            }
+#ifndef _WIN32
+            expect("last folder file is owner-only", mode(pathA) == 0600 && mode(pathB) == 0600);
+#endif
+            // Each returning binary reads the last acceptance made by the other.
+            // Distinct tokens keep both their log cursors and record floors independent.
+            for (bool second : {false, true}) {
+                auto store = makeStore(second);
+                auto saved = store->loadCursor();
+                expect("return starts without a record floor", store->records().from() == 1);
+                store->preparePush(saved);
+                expect("return sets floor only for shared token", store->records().from() == (sharedToken ? 2 : 1));
+                for (const char* source : {"app", "sup"}) {
+                    expect("return sets reset only for shared token", jsafe::boolean(saved[source], "reset") == sharedToken);
+                    expect("return keeps confirmed log position", saved[source]["acked"] == confirmed[source]["acked"] &&
+                        saved[source]["offset"] == 20);
+                }
+                expect("return persists reset wishes", store->loadCursor() == saved);
+                store->acceptedId("app-one", PushKind::Logs);
+                store->acceptedId("app-one", PushKind::Records);
+                store->records().closeClean();
+            }
+        }
         expect("log positions", logPositionSelftest(root / "positions"));
     } catch (const exception& e) {
         expect(string("exception: ") + e.what(), false);

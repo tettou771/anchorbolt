@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Log folder ownership, resets, crashes and old-layout isolation (Linux/macOS).
+# Log folder ownership, resets, crashes, old-layout isolation, and two binaries
+# sharing one token, including exact webhook delivery (Linux/macOS).
 # Usage: log-folders-smoke.sh VENUE [VENUE_0_16_0_OR_OLDER]
 # KEEP=1 retains fixtures and diagnostics. Tokens are never printed.
 set +x
@@ -19,7 +20,7 @@ SBIN=${ANCHORBOLT_SERVER:-$(ab_bin "$HERE/../../server" anchorbolt-server)}
 [ -x "$SBIN" ] || { echo "build server/ or set ANCHORBOLT_SERVER" >&2; exit 2; }
 SBIN=$(cd "$(dirname "$SBIN")" && pwd)/$(basename "$SBIN")
 for tool in python3 curl jq; do command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 2; }; done
-pick_port PORT MCP_A MCP_B
+pick_port PORT MCP_A MCP_B HOOK_PORT
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-log-folders.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P)
 export AB_CHILDREN=$T/children.pids
@@ -152,6 +153,30 @@ settle() {
     fi
 }
 beat() { require "$OWNER: heartbeat reaches server" ab_wait_until 40 py heartbeat "$CASE" "$OWNER" "$RUN"; }
+hook_ready() { kill -0 "$HOOK_PID" 2>/dev/null && curl -sf --max-time 2 -o /dev/null "http://127.0.0.1:$HOOK_PORT/"; }
+start_hook() {
+    if ! port_free "$HOOK_PORT"; then log "port $HOOK_PORT was taken by another program"; pick_port HOOK_PORT; fi
+    mkdir -p "$DATA/config"
+    printf '[{"url":"http://127.0.0.1:%s/hook"}]\n' "$HOOK_PORT" > "$DATA/config/notify.json"
+    : > "$CASE/notify.jsonl"
+    python3 -I "$HELPER" webhook "$HOOK_PORT" "$CASE/notify.jsonl" > "$CASE/hook.log" 2>&1 &
+    HOOK_PID=$!; ab_track_pid "$HOOK_PID"
+    require 'webhook receiver ready' ab_wait_until 30 hook_ready
+}
+settle_hook() {
+    local label=$1
+    if ab_wait_until 45 py verify-webhooks "$CASE"; then
+        result PASS "$label: restart, up and stop webhooks exactly once"
+    else
+        py verify-webhooks "$CASE"
+        result FAIL "$label: webhook delivery (see $CASE/notify.jsonl)"
+    fi
+}
+stop_hook() {
+    kill -TERM "$HOOK_PID"
+    ab_wait_or_fail "$HOOK_PID" 10; wait "$HOOK_PID" 2>/dev/null
+    HOOK_PID=
+}
 
 log "temp dir $T"
 log 'a. sequential apps sharing one --log-dir, including unsent A content'
@@ -452,4 +477,52 @@ check 'j. directory/file modes and umask 022' py modes "$PRIVATE" "$PUBLIC"
 check 'k. where lists state logs with the accepted app id once' py where "$CASE/where.out" "$PRIVATE" a
 check 'k. all marks contain hashes, no token and no URL' py marks "$T" "$URL"
 stop_server
+
+log 'l. two binaries with one token, one after the other'
+new_case l-online
+FA=$(ab_log_folder "$STATE" "$A") FB=$(ab_log_folder "$STATE" "$B")
+start_hook
+start_server
+for turn in a-first b-first a-return b-return; do
+    case $turn in a-*) app=$A; port=$MCP_A ;; b-*) app=$B; port=$MCP_B ;; esac
+    start_app a "$app" "$turn" 40 '' "$port" 1; beat
+    require 'l. capture before child restart' py capture "$CASE"
+    pid=$(jq -r .pid "$RUN/current.json")
+    ab_kill_pid KILL "$pid"
+    require "l. $turn: child restarted and wrote lines" ab_wait_until 40 py ready "$RUN" 40 "$pid"
+    require "l. $turn: replacement heartbeat spooled" ab_wait_until 30 py spooled-heartbeat "$FOLDER" "$RUN"
+    require "l. $turn: restart and up spooled" ab_wait_until 30 py restarted-events "$CASE" "$RUN"
+    beat
+    stop_app "$START_PID" "$RUN"
+    settle "l. $turn"
+    settle_hook "l. $turn"
+done
+check 'l. both binaries retain their own folders' py shared-folders "$CASE" a "$FA" "$FB"
+stop_server
+check 'l. online webhooks after server drain' py verify-webhooks "$CASE"
+stop_hook
+
+new_case l-offline
+FA=$(ab_log_folder "$STATE" "$A") FB=$(ab_log_folder "$STATE" "$B")
+start_hook
+start_server
+start_app a "$A" a-first 40 '' "$MCP_A" 1; beat
+stop_app "$START_PID" "$RUN"
+settle 'l. short A'
+settle_hook 'l. short A'
+start_app a "$B" b-long 300 '' "$MCP_B" 1; beat
+stop_app "$START_PID" "$RUN"
+settle 'l. longer B'
+settle_hook 'l. longer B'
+stop_server
+start_app a "$A" a-offline 600 '' "$MCP_A" 1
+check 'l. returning A is longer than B server position' py position "$FOLDER" "$DATA" a longer
+check 'l. both binaries retain their own folders offline' py shared-folders "$CASE" a "$FA" "$FB"
+start_server; beat
+stop_app "$START_PID" "$RUN"
+settle 'l. A returns after offline backlog'
+settle_hook 'l. A returns after offline backlog'
+stop_server
+check 'l. offline webhooks after server drain' py verify-webhooks "$CASE"
+stop_hook
 [ "$FAILS" -eq 0 ]

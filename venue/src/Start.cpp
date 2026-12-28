@@ -525,7 +525,7 @@ int cmdStart(const vector<string>& args) {
         }
         if (!opened.folder.empty()) {
             g_store = newDiskStore(opened.folder, opt.spoolKeepDays,
-                (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId, stateFolder / "last-log-folder.json");
+                (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId, lastLogFolderPath(datadir::stateBase(), mark));
         } else {
             g_store = newMemoryStore((int64_t)kNoDiskDefaultMB * 1048576, opt.spoolKeepDays,
                                     !opt.serverUrl.empty(), initialSpoolId);

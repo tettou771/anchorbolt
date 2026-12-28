@@ -168,6 +168,11 @@ Json logFolderMark(const string& server, const string& token) {
     return {{"server", hash(shown)}, {"token", hash(token)}};
 }
 
+fs::path lastLogFolderPath(const fs::path& stateBase, const Json& mark) {
+    if (jsafe::boolean(mark, "local")) return {};
+    return stateBase / ("last-log-folder-" + jsafe::str(mark, "token").substr(0, 16) + ".json");
+}
+
 Json readLogFolderMark(const fs::path& folder) {
     string data;
     if (fileutil::readSecretFile(folder / "mark.json", 4096, data) != fileutil::ReadResult::Ok) return Json();

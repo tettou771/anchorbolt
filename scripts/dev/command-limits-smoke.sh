@@ -199,10 +199,11 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     ) >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
     echo "$START_PID" > "$T/start.pid"
-    wait_app >/dev/null || { echo "app never started; see $T/start.log" >&2; exit 1; }
+    # The pid as wait_app saw it: the rollback app writes the file twice, so a
+    # second look can find it empty.
+    local pid; pid=$(wait_app) || { echo "app never started; see $T/start.log" >&2; exit 1; }
     # The command channel is up once the server lists the agent as live, and
     # the health shown is this run's (its heartbeat carries the new app pid).
-    local pid; pid=$(app_pid)
     local deadline=$((SECONDS + 60))
     while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$START_PID" 2>/dev/null || break
