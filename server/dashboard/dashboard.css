@@ -119,6 +119,8 @@
   .atime { font: 12px/1 var(--mono); color: var(--subtle); white-space: nowrap; }
   .arow > .atime { align-self: start; margin-top: 4px; }
   .aact { display: flex; align-items: center; gap: 8px; }
+  /* as tall as its buttons also without them: a row that stopped waiting keeps its height */
+  .arow.ap .aact { min-height: 23px; }
   .arow .err { grid-column: 1 / -1; color: var(--bad); font-size: 12px; }
   .past { display: flex; align-items: baseline; gap: 6px 22px; padding: 0 2px; }
   .pastRule { flex: none; font: 500 11px/16px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--subtle); }

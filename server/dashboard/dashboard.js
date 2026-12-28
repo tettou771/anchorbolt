@@ -139,11 +139,48 @@ const apprArgsOpen = new Set();   // approval ids whose arguments are unfolded
 // The pending ids in the order they are shown: oldest first, and a row that is
 // shown keeps its place. A new request goes below, wherever the server lists it.
 let apprOrder = [];
+// Requests that stopped waiting (decided by someone, or run out) while the pointer
+// was over their list: the row stays where it is and says how it ended, so the
+// next row does not come up under the pointer. They go when the pointer has left.
+const apprGone = new Map();   // approval id -> the request as last seen
+// No more than this many are kept: a pointer left over a list (or a tab in the
+// background) must not collect a row for every request that comes and goes.
+const APPR_KEPT_MAX = 20;
 // Approve and Deny do nothing before this time (performance.now()): a row was
 // just added or is not where it was, and the press may have been aimed at another.
 let apprHoldUntil = 0;
 const APPR_HOLD_MS = 500;
-function pendingApprovals() { return apprOrder.map(id => apprList.find(a => a.id === id)).filter(Boolean); }
+// The rows of what waits, in order: pending ones, and those of apprGone in their place.
+function waitingRows() {
+  return apprOrder.map(id => apprList.find(a => a.id === id) ||
+                             Object.assign({}, apprGone.get(id), { status: 'no longer waiting' }));
+}
+function apprPointerOver() {
+  return ['attnApprovals', 'apprPanel'].some(id => document.getElementById(id).matches(':hover'));
+}
+// Called with a new list, and when the pointer leaves a list.
+function orderApprovals() {
+  const pending = apprList.filter(a => a.status === 'pending');
+  const over = apprPointerOver();
+  if (!over) apprGone.clear();
+  for (const id of apprOrder)
+    if (over && !apprGone.has(id) && !pending.some(a => a.id === id)) apprGone.set(id, apprSeen.get(id));
+  while (apprGone.size > APPR_KEPT_MAX) apprGone.delete(apprGone.keys().next().value);   // the oldest first
+  const fresh = pending.filter(a => !apprOrder.includes(a.id))
+                       .sort((a, b) => b.ageSec - a.ageSec || (a.id < b.id ? -1 : 1));
+  apprOrder = apprOrder.filter(id => apprGone.has(id) || pending.some(a => a.id === id)).concat(fresh.map(a => a.id));
+  apprSeen.clear();
+  for (const a of pending) apprSeen.set(a.id, a);
+  for (const [id, a] of apprGone) apprSeen.set(id, a);
+}
+const apprSeen = new Map();   // approval id -> the pending request, from the last list
+for (const id of ['attnApprovals', 'apprPanel'])
+  document.getElementById(id).addEventListener('pointerleave', () => {
+    if (!apprGone.size) return;
+    orderApprovals();
+    if (apprOpen) renderApprovals();
+    renderAttention();
+  });
 async function pollApprovals() {
   if (myRole === 'viewer') return;
   let list = [];
@@ -153,11 +190,8 @@ async function pollApprovals() {
     list = await r.json();
   } catch { return; }
   apprList = list;
-  const pending = list.filter(a => a.status === 'pending');
-  const fresh = pending.filter(a => !apprOrder.includes(a.id))
-                       .sort((a, b) => b.ageSec - a.ageSec || (a.id < b.id ? -1 : 1));
-  apprOrder = apprOrder.filter(id => pending.some(a => a.id === id)).concat(fresh.map(a => a.id));
-  const n = pending.length;
+  orderApprovals();
+  const n = list.filter(a => a.status === 'pending').length;
   const btn = document.getElementById('apprBtn');
   document.getElementById('apprN').textContent = n ? String(n) : '';
   btn.classList.toggle('pri', n > 0);
@@ -205,7 +239,7 @@ function holdIfMoved(box, kept, inPage) {
 }
 
 // A name for a word from the server, or the word itself (never a property every object has).
-function named(table, key) { return Object.hasOwn(table, key) ? table[key] : key; }
+function named(table, key) { return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key; }
 const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
 const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
 
@@ -254,8 +288,8 @@ function approvalItems(list) { return list.map(a => Object.assign({}, a, { sig: 
 const apprPanelRows = new Map();
 function renderApprovals() {
   const box = document.getElementById('apprPanel');
-  const decided = apprList.filter(a => a.status !== 'pending').sort((a, b) => a.ageSec - b.ageSec);
-  const list = pendingApprovals().concat(decided);
+  const decided = apprList.filter(a => a.status !== 'pending' && !apprGone.has(a.id)).sort((a, b) => a.ageSec - b.ageSec);
+  const list = waitingRows().concat(decided);
   if (!list.length) {
     apprPanelRows.clear();
     if (!box.querySelector('.empty')) box.replaceChildren(el('div', 'empty arow', 'No approvals.'));
@@ -2339,7 +2373,8 @@ function pastItem({ app, p }) {
 const attnRows = { ask: new Map(), now: new Map(), past: new Map() };
 function renderAttention() {
   const shown = lastApps.filter(a => !a.hidden).sort(wallOrder);
-  const pending = pendingApprovals();
+  const asks = waitingRows();
+  const pending = asks.filter(a => a.status === 'pending');
   const now = [], past = [];
   for (const app of shown) {
     const v = views.get(app.id);
@@ -2354,13 +2389,14 @@ function renderAttention() {
   id('attn').hidden = shown.length === 0;
   setText(id('attnAskRule'), 'Waiting for you / ' + pending.length);
   setText(id('attnRule'), 'Not ok / ' + now.length);
-  id('attnAsk').hidden = !pending.length;
+  // (A request that stopped waiting under the pointer still has its row: asks, not pending.)
+  id('attnAsk').hidden = !asks.length;
   id('attnBad').hidden = !now.length;
-  id('attnPair').hidden = !pending.length && !now.length;
-  id('attnPair').classList.toggle('one', !pending.length || !now.length);
-  keepRows(id('attnApprovals'), attnRows.ask, approvalItems(pending), approvalRow);
+  id('attnPair').hidden = !asks.length && !now.length;
+  id('attnPair').classList.toggle('one', !asks.length || !now.length);
+  keepRows(id('attnApprovals'), attnRows.ask, approvalItems(asks), approvalRow);
   keepRows(id('attnNow'), attnRows.now, now, attnRow);
-  id('attnEmpty').hidden = pending.length + now.length > 0;
+  id('attnEmpty').hidden = asks.length + now.length > 0;
   id('attnPast').hidden = past.length === 0;
   setText(id('attnPastRule'), 'Since last clear / ' + past.length);
   keepRows(id('attnPastRows'), attnRows.past, past, pastItem);
