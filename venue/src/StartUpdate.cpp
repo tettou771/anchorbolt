@@ -547,6 +547,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
     chrono::steady_clock::time_point waitBegan;
     {
         lock_guard<mutex> lock(g_updateMutex);
+        if (g_rebootPending) return {false, "a reboot is in progress; try again after it"};
         if (g_updateRunning.exchange(true)) return {false, "an update is already running"};
         waiting = g_updateWaiting = g_updateCheckOpen && !g_updateRestoreFailed;
         g_updateWaitRestarts = 0;

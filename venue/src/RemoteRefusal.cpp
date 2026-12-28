@@ -191,6 +191,11 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
     for (int grace : {0, 20, 120, 299, 300, 301, 600, 2147483647})
         expect("update wait seconds for grace " + to_string(grace),
             updateWaitSec(grace) == (grace <= 300 ? 600 : 2 * int64_t(grace)));
+    g_rebootPending = true;
+    auto refused = startUpdateJob(StartOptions{});
+    expect("update rechecks pending reboot without starting", !refused.ok &&
+        refused.text == "a reboot is in progress; try again after it" && !g_updateRunning && !g_updateWaiting);
+    g_rebootPending = false;
     auto skip = [&](int count, const string& why) {
         skipped += count;
         cout << "SKIP " << count << " update backup " << why << endl;

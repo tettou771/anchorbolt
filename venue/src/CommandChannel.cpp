@@ -543,7 +543,9 @@ struct CommandChannel::Core {
                     g_updateRestoreFailed = false;
                     g_restartRequested = true;
                     reply["ok"] = true;
-                    reply["result"] = {{"message", "previous binary restored; restarting"}};
+                    reply["result"] = {{"message", g_updateWaiting
+                        ? "previous binary restored; restarting. An update is waiting and runs next."
+                        : "previous binary restored; restarting"}};
                 }
             }
         } else if (action == "list_tools" || action == "call") {

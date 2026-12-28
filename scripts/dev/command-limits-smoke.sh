@@ -1995,7 +1995,7 @@ except (StopIteration, AssertionError):
     second_during_check
     r=$(cmd '{"action":"rollback"}')
     check "6h2. manual rollback during wait accepted" jq -e \
-        '.ok == true and .result.message == "previous binary restored; restarting"' <<<"$r"
+        '.ok == true and .result.message == "previous binary restored; restarting. An update is waiting and runs next."' <<<"$r"
     second_finished "$ROLL_OLD_SUM" 1
     check "6h2. manual rollback, wait ends, second steps in order" second_order '[update] manual rollback:'
     check "6h2. manual rollback restores binary before second update" [ "$(cat "$ROLL_PROJECT/second-base-sum")" = "$ROLL_OLD_SUM" ]
