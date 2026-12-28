@@ -457,7 +457,7 @@ server it is started with:
         mark.json                 whose content this is: hashes of the server and the token, and the app id
         in-use.lock               held while `start` runs
         app-<day>.log  anchorbolt-<day>.log
-        push-cursor.json          the position of what has been sent
+        push-cursor.json          the position of what has been sent; without it the server's position counts
         spool/                    records not yet sent
     logs-2/                       the same, for another token or another server
     logs-local/                   starts without a fleet server
@@ -476,13 +476,16 @@ share one `--log-dir`.
   is one in another folder's file, which can have the same name. The same goes for a
   start that comes back to a folder after another one has sent in between
   (`last-log-folder.json` tells): both logs continue at that folder's own position.
-- When no folder can be made below `--log-dir` (it belongs to another user, the disk
-  is full), the logs of this run go to the state directory; when that is not possible
-  either, they are kept in memory as with `--no-disk`. `start` says so on the console
-  and in the supervisor log, and in a `note` event.
+- When no folder can be made below `--log-dir` (for example because the disk is full),
+  the logs of this run go to the state directory. So they do when `<binary>-<hash>/` or
+  its `logs*` folder there is a link, belongs to another user, or can be written by
+  others (Linux and macOS; on Windows only a link counts). When the state directory is
+  not possible either, they are kept in memory as with `--no-disk`. `start` says so on
+  the console and in the supervisor log, and in a `note` event.
 - In the state directory the folders are readable by their owner only. Below a
-  `--log-dir` who may enter `<dir>` can read the app's log files; `spool/`, `mark.json`,
-  `push-cursor.json` and `in-use.lock` are the owner's alone.
+  `--log-dir` the umask `start` was run with decides who can read the app's log files,
+  but only the owner can write there; `spool/`, `mark.json`, `push-cursor.json` and
+  `in-use.lock` are the owner's alone.
 - The log folders of version 0.16.0 and older (`<state dir>/<app id>/`, or the files
   directly in `<dir>`) are left as they are: not read, not sent, not deleted.
 
