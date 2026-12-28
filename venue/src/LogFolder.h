@@ -16,6 +16,8 @@ void releaseLogFolder(PortLock& lock);
 
 // Identity is independent of the app id, which is added only after acceptance.
 tc::Json logFolderMark(const std::string& server, const std::string& token);
+// All binaries using one token share the server's last accepted spool ids.
+std::filesystem::path lastLogFolderPath(const std::filesystem::path& stateBase, const tc::Json& mark);
 tc::Json readLogFolderMark(const std::filesystem::path& folder);
 int logFolderNumber(const std::string& name, bool local);
 struct LogFolderResult {

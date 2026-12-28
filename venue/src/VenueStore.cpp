@@ -1206,7 +1206,7 @@ private:
 
     const fs::path dir_, cursorPath_, lastLogFolder_;
     bool idSaved_ = false;
-    Json lastSent_ = Json::object();   // last-log-folder.json: whose logs and records the server follows
+    Json lastSent_ = Json::object();   // The token's last accepted log and record spool ids.
     const int spoolKeepDays_;
     const int64_t spoolMaxBytes_;
     const string initialId_;
