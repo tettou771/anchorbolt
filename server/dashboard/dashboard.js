@@ -204,6 +204,8 @@ function holdIfMoved(box, kept, inPage) {
   apprAt.set(box.id, at);
 }
 
+// A name for a word from the server, or the word itself (never a property every object has).
+function named(table, key) { return Object.hasOwn(table, key) ? table[key] : key; }
 const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
 const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
 
@@ -214,10 +216,10 @@ function approvalRow(a) {
   const row = el('div', 'arow ap');
   const line = el('span', 'aline');
   const name = el('span', 'aname');
-  name.append(el('span', 'verb', APPR_VERB[a.action] || a.action), a.app);
+  name.append(el('span', 'verb', named(APPR_VERB, a.action)), a.app);
   let what = 'asked by ' + a.requestedBy + (a.requestedVia ? ' (' + a.requestedVia + ')' : '');
   if (!pending) what += ' · ' + a.status + (a.decidedBy ? ' by ' + a.decidedBy : '');
-  if (!pending && a.outcome) what += ' · ' + (APPR_DONE[a.outcome] || a.outcome);
+  if (!pending && a.outcome) what += ' · ' + named(APPR_DONE, a.outcome);
   const whatEl = el('span', 'awhat');
   line.append(name, whatEl);
   // The tool's arguments (operator+ only; a call's args over 16 KB come as their size).
@@ -2423,7 +2425,7 @@ function rdSpan(cls, text) {
 function rdRow(t) {
   const row = document.createElement('div');
   row.className = 'rdRow'; row.dataset.tool = t.tool;
-  row.append(rdSpan('rdName', RD_NAMES[t.tool] || t.tool));
+  row.append(rdSpan('rdName', named(RD_NAMES, t.tool)));
   const id = rdIdOk(t.tool, t.id) ? t.id : '';
   const alias = t.tool === 'anydesk' && RD_ANYDESK_ALIAS.test(t.alias || '') ? t.alias : '';
   if (t.tool === 'chrome-remote-desktop') {
