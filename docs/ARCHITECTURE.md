@@ -621,7 +621,7 @@ as is `--spool-max-mb 0`. What `start` still writes:
 | `<state dir>/<binary>-<hash>/refusals.json` (a few hundred bytes) | once per start |
 | `<temp dir>/anchorbolt-port-<port>.lock` (empty) | once per start, per MCP port tried |
 | `<state dir>/<binary>-<hash>/anchorbolt.token.json` (~300 bytes) | only when the paired identity changes; on an image that forgets everything at power-off, a start with `--token` / `tokenFile` writes it at each boot |
-| `<binary>.prev`, the build in the project dir (`git pull`, `trusscli build`); a rollback copies `<binary>.prev` back (Windows: `<binary>.old`) | only when an operator runs a remote update or rollback (unchanged by this mode; `--deny-update` turns them off) |
+| `<binary>.prev`, the build in the project dir (`git pull`, `trusscli build`); a rollback copies `<binary>.prev` back (Windows: renames it back, and the replaced binary stays as `<binary>.old`) | only when an operator runs a remote update or rollback (unchanged by this mode; `--deny-update` turns them off) |
 
 `start`'s own stdout and stderr go wherever its service manager puts them:
 the systemd journal keeps them on disk if `/var/log/journal` exists
@@ -1093,6 +1093,13 @@ it. Before the first step runs, `start` makes this backup of the current binary;
 not possible, the update is not started, and the command's answer and an `alert` event say why
 (only the event when the backup took longer than the answer could wait, 10 s).
 
+The older backup is replaced only when a build is about to run: for a custom `update`
+before its first step, for the default pipeline after `git pull` brought something new.
+If the backup fails at that point, the build does not run, an `alert` event says why,
+and the next Update builds that commit. On Windows the backup is a rename and happens
+only then, so in the default pipeline its failure always comes as the event. Roll back
+is a rename there too and uses the backup up: a second one in a row has nothing to restore.
+
 The new binary has to pass the first-run check: a healthy reply, or surviving the boot
 grace without one. If it exits before that, or cannot be started at all, the
 backup is restored and started. A remote restart in that time does not count
@@ -1100,12 +1107,21 @@ against it: the new binary is started again and the first-run check goes on. Onl
 the backup made by the same update is restored this way; without one (there was
 no binary to back up) an `alert` event says so. If restoring fails, one `update` event
 says so, the reason is in the log, and `start` tries again after each failed run.
+An app without a health endpoint that ends by itself sooner than the boot grace
+(120 s) fails the first-run check, whatever its exit code: set `--grace` (`grace` in
+`anchorbolt.json`) shorter than its running time.
+
+An update asked for while a first-run check is open waits for its result before it
+makes a backup; the command's answer says so. Roll back and reboot work during the
+wait. After a restore that failed it does not wait: the backup stays as it is, and
+the update runs.
 
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
 (Windows) are temporary names beside the binary; do not keep files of these names there.
 
 Two conveniences: if `git pull` brings nothing new, the default pipeline stops
-there and doesn't touch the app (pressing Update "just in case" is free); and a
+there and doesn't touch the app, its binary or the backup (pressing Update
+"just in case" is free, and Roll back still goes to the older binary); and a
 failed attempt remembers the commit it failed at, so a retry on the same commit
 runs fully instead of being skipped. The agent reports the project's git commit
 under `venue.git` on every heartbeat, so the wall shows which app runs which version.

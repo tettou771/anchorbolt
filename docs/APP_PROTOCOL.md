@@ -297,9 +297,11 @@ The watchdog arms only after a run's first healthy reply (even if it arrives
 after the grace). Until then, no hang restart occurs. When the grace ends
 without a reply, AnchorBolt logs once:
 `no health endpoint: supervising by process exit only`.
-An update passes its audition on the first healthy reply or by surviving the
+An update passes the first-run check on the first healthy reply or by surviving the
 boot grace without health. Exiting before either rolls back to the previous
-binary; a remote restart does not, the first-run check goes on with the next run. `--watchdog-timeout 0` disables hang restarts even after health replies.
+binary; a remote restart does not, the first-run check goes on with the next run.
+An app without health that ends by itself sooner than `--grace` needs a shorter one.
+`--watchdog-timeout 0` disables hang restarts even after health replies.
 
 ---
 

@@ -206,13 +206,13 @@ extern atomic<bool> g_rebootPending;
 extern mutex g_rebootMutex;
 extern string g_rebootCmdId;
 extern string g_rebootBy;
-// Lock binary operations before state when both are needed. Health checks use
-// only state, so a slow backup does not block supervision of the running app.
+// Lock order: BackupResult, binary, state, reboot. Health checks use only state.
 extern mutex g_updateBinaryMutex;
 extern mutex g_updateMutex;
 extern atomic<bool> g_updateVerify;
 extern uint64_t g_updateGeneration;
 extern bool g_updateBackupMade;
+extern bool g_updateCheckOpen, g_updateWaiting, g_updateRestoreFailed;
 extern atomic<uint64_t> g_appLaunch;
 extern atomic<int> g_appWinW, g_appWinH;
 extern atomic<int> g_appFps;
@@ -341,7 +341,9 @@ void queueSuperviseAlert(const string& text);
 vector<string> takeSuperviseAlerts();
 enum class BackupStatus { Kept, NothingToKeep, Failed };
 struct BinaryBackup { BackupStatus status; string reason; };
-BinaryBackup keepCurrentBinary(const fs::path& binary);
+BinaryBackup stageCurrentBinary(const fs::path& binary);
+BinaryBackup commitCurrentBinary(const fs::path& binary);
+void dropCurrentBinary(const fs::path& binary);
 enum class FirstRunEnd { Exited, Signaled, CannotStart, Restarted, RebootFailed };
 enum class FirstRunDecision { Nothing, Pending, Rollback, NoBackup };
 FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, bool backupMade);

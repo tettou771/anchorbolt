@@ -276,15 +276,16 @@ operator ロールが必要）。慣例のセット:
 |---|---|---|
 | health ポーリング | `--watchdog-timeout` / 3 ≈ 3 秒ごと | 毎回、速く安価に応答する |
 | ハング watchdog | 最初の healthy 応答後、次の応答なしが実時間 10 秒 → 再起動 | 一度も healthy でない実行はプロセス終了のみで監視 |
-| 起動猶予 | 120 秒（`--grace`） | 応答がなければ Notice を1回。health なしの更新は生存していれば合格 |
+| 起動猶予 | 120 秒（`--grace`） | 応答がなければ Notice を1回。health なしの更新は生存していれば first-run check に通る |
 | サムネイルポーリング | 30 秒ごと | ライブビュー中は 1–15 fps のバーストが加わる |
 | 終了 | SIGTERM / WM_CLOSE → 5 秒 → 強制終了 | 5 秒以内にクリーンに終了 |
 
 ハング監視は実行ごとの最初の healthy 応答で有効になります（猶予後の応答も含む）。
 それまではハングによる再起動は行いません。応答なしで猶予が終了すると、1回だけ
 `no health endpoint: supervising by process exit only` をログに出します。
-更新後の試運転は最初の healthy 応答、または health なしで起動猶予を生き延びれば合格です。
+更新後の first-run check は、最初の healthy 応答、または health なしで起動猶予を生き延びれば通ります。
 どちらよりも前に終了すれば旧バイナリにロールバックします。リモート再起動は数えず、次の実行で first-run check を続けます。
+health が無く、`--grace` より早く自分で終了するアプリには、より短い `--grace` が要ります。
 `--watchdog-timeout 0` は health 応答後もハングによる再起動を無効にします。
 
 ---

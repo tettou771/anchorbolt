@@ -206,8 +206,8 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     local deadline=$((SECONDS + 60))
     while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$START_PID" 2>/dev/null || break
-        [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .live')" = true ] &&
-            [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "smoke") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
+        [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "'"$APP_ID"'") | .live')" = true ] &&
+            [ "$(curl -s --max-time 2 "$URL/api/apps" | jq -r '.[] | select(.id == "'"$APP_ID"'") | .health.app.pid // .health.venue.pid // empty')" = "$pid" ] &&
             return 0
         sleep 0.2
     done
@@ -232,8 +232,18 @@ wait_app() {  # wait for an app pid other than $1; prints it
     return 1
 }
 
+# The server keeps one spool per app, so another binary needs an agent of its
+# own: with a shared one the records of the first come again as new when it
+# returns. use_app <id> mints one; use_app <id> <token> goes back to one.
+APP_ID=smoke
+use_app() {
+    APP_ID=$1
+    TOKEN=${2:-$("$SBIN" token agent new "$1" --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)}
+    [ -n "$TOKEN" ] || { echo "token minting for $1 failed" >&2; exit 1; }
+}
+
 cmd() {  # $1 = JSON body; prints the reply
-    curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke"
+    curl -s --max-time 60 -X POST -H 'Content-Type: application/json' -d "$1" "$URL/api/command/$APP_ID"
 }
 mcp_call() {  # $1 = tool, $2 = arguments JSON
     curl -s --max-time "${MCP_TIMEOUT:-60}" -X POST -H 'Content-Type: application/json' \
@@ -750,7 +760,7 @@ TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | 
 autostart_on
 start_serve
 
-app_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e '.[] | select(.id == "smoke")'; }
+app_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e --arg id "$APP_ID" '.[] | select(.id == $id)'; }
 caps_match() { app_state | jq -e ".health.venue.caps | $1" >/dev/null; }
 approvals() { curl -sf --max-time 2 "$URL/api/approvals"; }
 no_pending() { approvals | jq -e '[.[] | select(.status == "pending")] | length == 0' >/dev/null; }
@@ -992,7 +1002,7 @@ mistake_notes() {
 }
 mistake_notes_equal() { [ "$(mistake_notes)" = "$1" ]; }
 start_event_cursor() {
-    curl -sf --max-time 2 "$URL/api/alert/smoke" | jq -er '.next'
+    curl -sf --max-time 2 "$URL/api/alert/$APP_ID" | jq -er '.next'
 }
 MISTAKE_AFTER=$(start_event_cursor)
 MISTAKE_BEFORE=$(venue_log | grep -Fc "$MISTAKE_NOTE")
@@ -1378,14 +1388,17 @@ chmod +x bin/mcpapp
 HOOK
 chmod +x "$T/update-project/drop-key"
 jq -n --arg step "$T/update-project/drop-key" '{denyCall:true, update:[$step]}' > "$T/update-project/anchorbolt.json"
+SMOKE_TOKEN=$TOKEN
+use_app smoke-update
 VENUE_APP=$T/update-project/bin/mcpapp
 VENUE_START_DIR=$T/update-project
 : > "$T/start.log"
 start_venue "$T/reboot-ok"
 r=$(cmd '{"action":"update"}')
 check "6e. update starts" jq -e '.ok == true' <<<"$r"
+UPDATE_LOG_FROM=$(($(venue_log | wc -l) + 1))
 unstartable_rolled_back() {
-    venue_log | grep -Fq 'rolling back: the new binary could not be started; previous binary restored'
+    venue_log | tail -n "+$UPDATE_LOG_FROM" | grep -Fq 'rolling back: the new binary could not be started; previous binary restored'
 }
 check "6e. exit 127 rolls back" ab_wait_until 20 unstartable_rolled_back
 check "6e. start stays up" kill -0 "$START_PID"
@@ -1396,8 +1409,17 @@ start_venue "$T/reboot-ok"
 check "6e. new start reports the lost config refusal" grep -Fq \
     'call is not refused any more (was set by config "denyCall": true)' "$T/start.log"
 stop_venue
+# Lines of a venue that sends records again because the server holds fewer.
+resend_count() { venue_log | grep -Fc 'the fleet server holds records only up to'; }
+RESENDS_BEFORE=$(resend_count)
 # Unlike the script fixtures above, this app holds the executable inode open.
 log "6h. update and rollback while a real executable is running"
+# Events from here on: after this place in the list, and made after this time.
+mark_events() { ROLL_AFTER=$(start_event_cursor); ROLL_SINCE=$(date +%Y-%m-%dT%H:%M:%S); }
+rollback_events() {
+    curl -sf --max-time 2 "$URL/api/alert/$APP_ID?after=$ROLL_AFTER" |
+        jq --arg since "$ROLL_SINCE" '.alerts |= map(select(.at >= $since))'
+}
 ROLL_PROJECT=$T/rollback-project
 mkdir -p "$ROLL_PROJECT/bin"
 ROLL_BASH=$(command -v bash)
@@ -1476,15 +1498,16 @@ INSTALL
     ROLL_OLD_SUM=$(rollback_sum "$VENUE_APP")
     ROLL_NEW_SUM=$(rollback_sum "$ROLL_PROJECT/next-app")
     check "6h. old and updated binaries differ" [ "$ROLL_OLD_SUM" != "$ROLL_NEW_SUM" ]
-    ROLL_AFTER=$(start_event_cursor)
-    ROLL_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next')
-    rollback_events() { curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER"; }
+    use_app smoke-rollback
+    ROLL_TOKEN=$TOKEN
+    mark_events
+    ROLL_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
     rollback_event() {  # event type, text prefix, minimum count
         rollback_events | jq -e --arg event "$1" --arg text "$2" --argjson count "$3" \
             '[.alerts[] | select(.event == $event and (.text | startswith($text)))] | length >= $count' >/dev/null
     }
     rollback_log() {  # text, minimum count
-        curl -sf --max-time 2 "$URL/api/log/smoke?after=$ROLL_LOG_AFTER" |
+        curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$ROLL_LOG_AFTER" |
             jq -e --arg text "$1" --argjson count "$2" \
                 '[.lines[] | select(.text | contains($text))] | length >= $count' >/dev/null
     }
@@ -1583,6 +1606,7 @@ mode=$(cat "$2/health-mode")
 if [ "$(tail -c 16 "$2/bin/app")" = AB_ROLLBACK_NEW ]; then
     case "$mode" in
         delayed) export AB_HEALTH_DELAY=6 ;;
+        exit-after-3) sleep 3; exit 1 ;;
         none) export AB_NO_HEALTH=1 ;;
         exit-after-restart)
             if [ -e "$2/new-ran" ]; then exit 1; fi
@@ -1611,7 +1635,7 @@ INSTALLFIRST
             '{args:["--noprofile","--norc",$wrapper,$fake,$project],update:["./install-first"]}' \
             > "$ROLL_PROJECT/anchorbolt.json"
     }
-    first_reset() {  # new binary health mode
+    first_reset() {  # new binary health mode, optional reboot hook
         cp "$ROLL_PROJECT/old-app" "$VENUE_APP"
         cp "$ROLL_PROJECT/good-app" "$ROLL_PROJECT/next-app"
         rm -f "$VENUE_APP.prev" "$ROLL_PROJECT/new-ran" "$ROLL_PROJECT/step-ran"
@@ -1620,9 +1644,9 @@ INSTALLFIRST
         first_config
         FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
         : > "$T/start.log"
-        ROLL_AFTER=$(start_event_cursor)
-        if [ "$1" = delayed ]; then start_venue "$T/reboot-ok" --grace 12
-        else start_venue "$T/reboot-ok" --grace 4; fi
+        mark_events
+        if [ "$1" = delayed ]; then start_venue "${2:-$T/reboot-ok}" --grace 12
+        else start_venue "${2:-$T/reboot-ok}" --grace 4; fi
     }
     first_log_count() {  # lines with this text in the supervisor log since first_reset
         venue_log | tail -n "+$FIRST_LOG_FROM" | grep -Fc "$1"
@@ -1808,7 +1832,7 @@ WEBHOOK
             '.sinks=[{url:$url,body:"{\"event\":\"{{event}}\",\"text\":\"{{msg}}\"}"}]' \
             "$ROLL_PROJECT/anchorbolt.json" > "$ROLL_PROJECT/config-next"
         mv "$ROLL_PROJECT/config-next" "$ROLL_PROJECT/anchorbolt.json"
-        ROLL_AFTER=$(start_event_cursor)
+        mark_events
         : > "$T/start.log"
         start_venue "$T/reboot-ok" --grace 4
         cp "$ROLL_PROJECT/bad-app" "$VENUE_APP.prev"
@@ -1863,7 +1887,8 @@ cat > "$T/plain-exit127/app" <<'EXIT127'
 exit 127
 EXIT127
 chmod +x "$T/plain-exit127/app"
-ROLL_AFTER=$(start_event_cursor)
+use_app smoke-exit127
+mark_events
 FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
 (
     cd "$T/plain-exit127" || exit 1
@@ -1879,7 +1904,286 @@ check "6h2. plain exit 127 logs giving up" grep -Fq 'app failed to exec (bad pat
     <<<"$(venue_log | tail -n "+$FIRST_LOG_FROM")"
 check "6h2. plain exit 127 sends down" jq -e \
     '[.alerts[] | select(.event == "down" and (.text | contains("giving up")))] | length == 1' \
-    <<<"$(curl -sf --max-time 2 "$URL/api/alert/smoke?after=$ROLL_AFTER")"
+    <<<"$(rollback_events)"
+
+if [ "$ROLL_PROBE" = 0 ]; then
+    log "6h2. an update waits for the last update's first-run check"
+    use_app smoke-rollback "$ROLL_TOKEN"
+    rollback_copy "$ROLL_PROJECT/second-app" '\nAB_WAIT_SECOND\n'
+    ROLL_SECOND_SUM=$(rollback_sum "$ROLL_PROJECT/second-app")
+    check "6h2. the two updates install different files" [ "$ROLL_SECOND_SUM" != "$ROLL_NEW_SUM" ]
+    mv "$ROLL_PROJECT/install-first" "$ROLL_PROJECT/install-first-once"
+    cat > "$ROLL_PROJECT/install-first" <<'INSTALLSECOND'
+#!/bin/sh
+set -eu
+if [ ! -e step-ran ]; then exec ./install-first-once; fi
+touch second-step
+echo second-update-step
+cksum < bin/app > second-base-sum
+chmod u+w bin
+rm -f bin/app
+cp second-app bin/app
+chmod +x bin/app
+INSTALLSECOND
+    chmod +x "$ROLL_PROJECT/install-first"
+    WAIT_BEGIN='[update] waiting for the first-run check of the last update'
+    WAIT_END='[update] the check of the last update is over; going on'
+    WAIT_STOP='[update] stopped while waiting for the first-run check of the last update'
+    KEEP_PREV='[update] the previous binary is kept as it is: the current one did not pass its first run'
+    second_reset() {
+        rm -f "$ROLL_PROJECT/second-step" "$ROLL_PROJECT/second-base-sum"
+        first_reset "$@"
+    }
+    second_ask() {
+        local before=$SECONDS r
+        r=$(cmd '{"action":"update"}')
+        check "6h2. waiting update answered within 3 s" [ "$((SECONDS - before))" -lt 3 ]
+        check "6h2. waiting update answer" jq -e \
+            '.ok == true and .result.message == "update started: it waits for the first-run check of the last update - progress streams into the log"' <<<"$r"
+        check "6h2. waiting update has run no step" test ! -e "$ROLL_PROJECT/second-step"
+    }
+    second_during_check() {
+        local old r
+        old=$(app_pid)
+        r=$(cmd '{"action":"update"}')
+        check "6h2. first update accepted" jq -e '.ok == true' <<<"$r"
+        check "6h2. first new binary starts" ab_wait_until 8 first_pid_changed "$old"
+        second_ask
+    }
+    second_order() {  # result text precedes wait end, then the second pipeline and its step
+        venue_log | tail -n "+$FIRST_LOG_FROM" | python3 -I -c '
+import sys
+lines = sys.stdin.read().splitlines()
+def at(text):
+    return next(i for i, line in enumerate(lines) if text in line)
+try:
+    result, begin, end = (at(s) for s in sys.argv[1:])
+    starts = [i for i, line in enumerate(lines) if "[update] started (" in line]
+    assert len(starts) == 2 and begin < result < end < starts[1] < at("[update] second-update-step")
+except (StopIteration, AssertionError):
+    sys.exit(1)
+' "$1" "$WAIT_BEGIN" "$WAIT_END"
+    }
+    second_finished() {  # expected previous checksum, verified event count
+        check "6h2. second update verified" ab_wait_until 15 rollback_event update 'update verified:' "$2"
+        check "6h2. second binary runs healthy" ab_wait_until 8 rollback_healthy
+        check "6h2. second binary checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_SECOND_SUM" ]
+        check "6h2. previous binary checksum" [ "$(rollback_sum "$VENUE_APP.prev")" = "$1" ]
+        first_exe "6h2. process runs second binary"
+    }
+
+    second_reset delayed
+    second_during_check
+    r=$(cmd '{"action":"update"}')
+    check "6h2. another update while waiting reports running" jq -e \
+        '.ok == false and .error == "an update is already running"' <<<"$r"
+    second_finished "$ROLL_NEW_SUM" 2
+    check "6h2. verified, wait ends, second steps in order" second_order 'update verified:'
+    check "6h2. one wait begins" [ "$(first_log_count "$WAIT_BEGIN")" = 1 ]
+    check "6h2. one wait ends" [ "$(first_log_count "$WAIT_END")" = 1 ]
+    stop_venue
+
+    second_reset exit-after-3
+    second_during_check
+    second_finished "$ROLL_OLD_SUM" 1
+    check "6h2. automatic rollback, wait ends, second steps in order" second_order "$EXITED_EARLY"
+    check "6h2. second update starts from restored binary" [ "$(cat "$ROLL_PROJECT/second-base-sum")" = "$ROLL_OLD_SUM" ]
+    stop_venue
+
+    second_reset delayed
+    second_during_check
+    r=$(cmd '{"action":"rollback"}')
+    check "6h2. manual rollback during wait accepted" jq -e \
+        '.ok == true and .result.message == "previous binary restored; restarting"' <<<"$r"
+    second_finished "$ROLL_OLD_SUM" 1
+    check "6h2. manual rollback, wait ends, second steps in order" second_order '[update] manual rollback:'
+    check "6h2. manual rollback restores binary before second update" [ "$(cat "$ROLL_PROJECT/second-base-sum")" = "$ROLL_OLD_SUM" ]
+    stop_venue
+
+    second_reset delayed
+    second_during_check
+    rm -f "$MARK"
+    r=$(cmd '{"action":"reboot"}')
+    check "6h2. reboot during wait accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. reboot hook ran" test -e "$MARK"
+    check "6h2. reboot ends start promptly" ab_wait_pid "$START_PID" 6
+    ab_wait_or_fail "$START_PID" 6; wait "$START_PID" 2>/dev/null; START_PID=
+    check "6h2. reboot runs no second step" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. reboot leaves previous binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+
+    second_reset delayed "$T/reboot-fail"
+    second_during_check
+    old=$(app_pid)
+    r=$(cmd '{"action":"reboot"}')
+    check "6h2. reboot during wait reaches failing command" jq -e \
+        '.ok == false and (.error | startswith("reboot failed:"))' <<<"$r"
+    check "6h2. failed reboot runs no second step yet" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. failed reboot starts app again" ab_wait_until 8 first_pid_changed "$old"
+    second_finished "$ROLL_NEW_SUM" 2
+    check "6h2. failed reboot preserves check before second steps" second_order 'update verified:'
+    stop_venue
+
+    second_reset delayed
+    second_during_check
+    kill -TERM "$START_PID"
+    check "6h2. SIGTERM during wait ends start promptly" ab_wait_pid "$START_PID" 6
+    ab_wait_or_fail "$START_PID" 6; wait "$START_PID" 2>/dev/null; START_PID=
+    check "6h2. SIGTERM runs no second step" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. SIGTERM logs wait stopped once" [ "$(first_log_count "$WAIT_STOP")" = 1 ]
+    check "6h2. SIGTERM leaves previous binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+
+    if [ "$(id -u)" = 0 ]; then
+        result SKIP "6h2. backup after wait and update after failed restore (root bypasses directory permissions)"
+    else
+        second_reset delayed
+        second_during_check
+        chmod a-w "$ROLL_PROJECT/bin"
+        check "6h2. backup failure after wait is an alert" ab_wait_until 12 rollback_event alert 'update not started:' 1
+        chmod u+w "$ROLL_PROJECT/bin"
+        check "6h2. backup failure after wait runs no second step" test ! -e "$ROLL_PROJECT/second-step"
+        check "6h2. backup failure after wait keeps previous binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+        stop_venue
+        check "6h2. backup failure after wait sends no note" jq -e \
+            '[.alerts[] | select(.event == "note" and (.text | startswith("update not started:")))] | length == 0' \
+            <<<"$(rollback_events)"
+
+        second_reset immediate
+        echo readonly > "$ROLL_PROJECT/install-mode"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. read-only update accepted" jq -e '.ok == true' <<<"$r"
+        check "6h2. restore fails before next update" ab_wait_until 12 rollback_event update 'rollback FAILED:' 1
+        r=$(cmd '{"action":"update"}')
+        check "6h2. update after failed restore accepted without waiting" jq -e \
+            '.ok == true and (.result.message | contains("it waits") | not)' <<<"$r"
+        second_finished "$ROLL_OLD_SUM" 1
+        check "6h2. failed restore keeps previous binary once" [ "$(first_log_count "$KEEP_PREV")" = 1 ]
+        check "6h2. failed restore does not wait" [ "$(first_log_count "$WAIT_BEGIN")" = 0 ]
+        chmod u+w "$ROLL_PROJECT/bin"
+        stop_venue
+    fi
+fi
+
+log "6h2. default pipeline keeps the older backup when the pull changes nothing"
+if ! command -v git >/dev/null; then
+    result SKIP "6h2. default pipeline (git is not installed)"
+elif [ "$ROLL_PROBE" != 0 ]; then
+    result SKIP "6h2. default pipeline (a copied bash does not run here, exit $ROLL_PROBE)"
+else
+    DEFAULT_SOURCE=$ROLL_PROJECT
+    ROLL_PROJECT=$T/default-project
+    DEFAULT_REMOTE=$T/default-remote.git
+    DEFAULT_SEED=$T/default-seed
+    default_git() {
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file \
+            git -c user.name=Smoke -c user.email=smoke@example.invalid -c commit.gpgSign=false "$@"
+    }
+    default_setup() {
+        default_git init "$DEFAULT_SEED" &&
+        echo initial > "$DEFAULT_SEED/revision" &&
+        default_git -C "$DEFAULT_SEED" add revision &&
+        default_git -C "$DEFAULT_SEED" commit -m initial &&
+        default_git clone --bare "$DEFAULT_SEED" "$DEFAULT_REMOTE" &&
+        default_git -C "$DEFAULT_SEED" remote add origin "$DEFAULT_REMOTE" &&
+        default_git clone "$DEFAULT_REMOTE" "$ROLL_PROJECT"
+    }
+    if ! default_setup > "$T/default-git.log" 2>&1; then
+        result FAIL "6h2. default pipeline local git setup; see default-git.log"
+        exit 1
+    fi
+    default_advance() {  # a new commit in the local bare remote
+        echo "$1" > "$DEFAULT_SEED/revision" &&
+        default_git -C "$DEFAULT_SEED" commit -am "$1" >> "$T/default-git.log" 2>&1 &&
+        default_git -C "$DEFAULT_SEED" push origin HEAD >> "$T/default-git.log" 2>&1
+    }
+    mkdir -p "$ROLL_PROJECT/bin" "$T/default-tools"
+    cp "$DEFAULT_SOURCE/good-app" "$ROLL_PROJECT/bin/app"
+    cp "$DEFAULT_SOURCE/old-app" "$ROLL_PROJECT/bin/app.prev"
+    cp "$DEFAULT_SOURCE/good-app" "$ROLL_PROJECT/next-app"
+    cp "$DEFAULT_SOURCE/run-child" "$ROLL_PROJECT/run-child"
+    cat > "$T/default-tools/trusscli" <<'DEFAULTCLI'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> trusscli-ran
+if [ "$1" = build ]; then
+    rm -f bin/app
+    cp next-app bin/app
+    chmod +x bin/app
+    touch build-ran
+fi
+DEFAULTCLI
+    chmod +x "$T/default-tools/trusscli"
+    jq -n --arg wrapper "$ROLL_PROJECT/run-child" --arg fake "$T/app/mcpapp" \
+        --arg project "$ROLL_PROJECT" \
+        '{args:["--noprofile","--norc",$wrapper,$fake,$project]}' > "$ROLL_PROJECT/anchorbolt.json"
+    use_app smoke-default
+    VENUE_APP=$ROLL_PROJECT/bin/app
+    VENUE_START_DIR=$ROLL_PROJECT
+    FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
+    mark_events
+    : > "$T/start.log"
+    PATH="$T/default-tools:$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file \
+        start_venue "$T/reboot-ok" --grace 4
+    default_skipped() { [ "$(first_log_count '[update] already up to date (')" = 1 ]; }
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    check "6h2. unchanged default update accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. unchanged default logs already up to date" ab_wait_until 8 default_skipped
+    check "6h2. unchanged default drops stage" ab_wait_until 3 test ! -e "$VENUE_APP.prev.new"
+    check "6h2. unchanged default keeps binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    check "6h2. unchanged default keeps older prev" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+    check "6h2. unchanged default keeps pid" [ "$(app_pid)" = "$old" ]
+    check "6h2. unchanged default runs no trusscli step" test ! -e "$ROLL_PROJECT/trusscli-ran"
+    r=$(cmd '{"action":"rollback"}')
+    check "6h2. rollback after unchanged default accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. rollback after unchanged default restarts" ab_wait_until 8 first_pid_changed "$old"
+    check "6h2. rollback after unchanged default restores older binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h2. rollback after unchanged default healthy" ab_wait_until 8 rollback_healthy
+
+    check "6h2. default remote advances" default_advance newer
+    r=$(cmd '{"action":"update"}')
+    check "6h2. changed default update accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. changed default runs build" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. changed default verified" ab_wait_until 15 rollback_event update 'update verified:' 1
+    check "6h2. changed default installs binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    check "6h2. changed default keeps preceding binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+    check "6h2. changed default leaves no stage" test ! -e "$VENUE_APP.prev.new"
+    check "6h2. changed default healthy" ab_wait_until 8 rollback_healthy
+
+    rm -f "$ROLL_PROJECT/build-ran" "$ROLL_PROJECT/trusscli-ran" "$VENUE_APP.prev"
+    mkdir "$VENUE_APP.prev"
+    cp "$DEFAULT_SOURCE/old-app" "$VENUE_APP.prev/older"
+    cp "$DEFAULT_SOURCE/old-app" "$ROLL_PROJECT/next-app"
+    check "6h2. default remote advances before backup failure" default_advance newest
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    check "6h2. default commit failure follows accepted answer" jq -e '.ok == true' <<<"$r"
+    check "6h2. default commit failure alert delivered" ab_wait_until 8 rollback_event alert 'update stopped:' 1
+    failure=$(rollback_events | jq -r '.alerts[] | select(.event == "alert" and (.text | startswith("update stopped:"))) | .text')
+    check "6h2. default commit failure text and exactly one alert, no note" jq -e \
+        '([.alerts[] | select(.text | startswith("update stopped:"))]) as $events |
+         ($events | length) == 1 and $events[0].event == "alert" and
+         ($events[0].text | test("^update stopped: the current binary could not be kept \\(.+\\)\\. The build did not run\\.$"))' \
+        <<<"$(rollback_events)"
+    check "6h2. default commit failure logged once" [ "$(first_log_count "$failure")" = 1 ]
+    check "6h2. default commit failure pulled new commit" \
+        [ "$(default_git -C "$ROLL_PROJECT" rev-parse HEAD)" = "$(default_git -C "$DEFAULT_SEED" rev-parse HEAD)" ]
+    check "6h2. default commit failure runs no trusscli step" test ! -e "$ROLL_PROJECT/trusscli-ran"
+    check "6h2. default commit failure keeps binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    check "6h2. default commit failure keeps older prev" [ "$(rollback_sum "$VENUE_APP.prev/older")" = "$ROLL_OLD_SUM" ]
+    check "6h2. default commit failure keeps pid" [ "$(app_pid)" = "$old" ]
+    check "6h2. default commit failure drops stage" ab_wait_until 3 test ! -e "$VENUE_APP.prev.new"
+    rm "$VENUE_APP.prev/older"
+    rmdir "$VENUE_APP.prev"
+    r=$(cmd '{"action":"update"}')
+    check "6h2. default retry on same commit accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. default retry on same commit builds" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. default retry on same commit verified" ab_wait_until 15 rollback_event update 'update verified:' 2
+    check "6h2. default retry installs binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h2. default retry keeps preceding binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_NEW_SUM" ]
+    check "6h2. default retry leaves no stage" test ! -e "$VENUE_APP.prev.new"
+    stop_venue
+    ROLL_PROJECT=$DEFAULT_SOURCE
+fi
 
 log "6i. tokens reach only the app, including during failed updates"
 ENV_PROJECT=$T/environment-project
@@ -1899,6 +2203,7 @@ env > "$T/reboot-environment"
 exec "$T/reboot-ok"
 EOF
 chmod +x "$T/reboot-environment-hook"
+use_app smoke-env
 VENUE_APP=$ENV_PROJECT/bin/mcpapp
 VENUE_START_DIR=$ENV_PROJECT
 export APP_ENV_REPORT=$T/app-environment.json APP_AUTH_REPORT=$T/app-authentication
@@ -1943,14 +2248,14 @@ environment_reboot_clean() {
 }
 environment_update_finished() {
     # Wait for the failed step to finish before asking for a reboot.
-    curl -sf --max-time 2 "$URL/api/log/smoke?after=$ENV_LOG_AFTER" |
+    curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$ENV_LOG_AFTER" |
         jq -e '[.lines[] | select(.text | contains("update FAILED (exit 1)"))] | length > 0' >/dev/null
 }
 for env_mode in disk no-disk; do
     ENV_MARKER=environment-step-$env_mode
     jq -n --arg step "./check-environment $env_mode" '{update:[$step]}' > "$ENV_PROJECT/anchorbolt.json"
     rm -f "$APP_ENV_REPORT" "$APP_AUTH_REPORT" "$T/reboot-environment"
-    ENV_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/smoke" | jq -er '.next')
+    ENV_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
     ENV_NO_DISK=0
     [ "$env_mode" != no-disk ] || ENV_NO_DISK=1
     ANCHORBOLT_TOKEN=smoke-environment-dummy-A TRUSSC_MCP_TOKEN=smoke-environment-dummy-B \
@@ -1981,6 +2286,7 @@ done
 # A fresh executable path has no saved identity to mask a lost environment token.
 mkdir -p "$ENV_PROJECT/env-only"
 cp "$T/app/mcpapp" "$ENV_PROJECT/env-only/mcpapp"
+use_app smoke-env-only
 VENUE_APP=$ENV_PROJECT/env-only/mcpapp
 rm -f "$APP_ENV_REPORT" "$APP_AUTH_REPORT"
 ANCHORBOLT_TOKEN=$TOKEN TRUSSC_MCP_TOKEN=smoke-environment-dummy-B \
@@ -1996,6 +2302,7 @@ log "6j. an empty ANCHORBOLT_TOKEN counts as not set"
 EMPTY_DIR=$ENV_PROJECT/empty-token
 mkdir -p "$EMPTY_DIR"
 cp "$T/app/mcpapp" "$EMPTY_DIR/mcpapp"
+use_app smoke-empty
 VENUE_APP=$EMPTY_DIR/mcpapp
 VENUE_START_DIR=$EMPTY_DIR
 printf '%s\n' '{}' > "$EMPTY_DIR/anchorbolt.json"
@@ -2028,6 +2335,7 @@ check "6j. saved identity: its token is used" token_venue_live
 stop_venue
 
 log "7. a reboot command that hangs or is not permitted"
+use_app smoke "$SMOKE_TOKEN"
 VENUE_APP=$T/app/mcpapp
 VENUE_START_DIR=$T/app
 ENTRY_CONFIG=$T/app/anchorbolt.json
@@ -2053,6 +2361,8 @@ r=$(cmd '{"action":"reboot"}')
 check "7b. Access denied uses the platform's failure text" jq -e --arg text "$reboot_failure_expected" '.ok == false and .error == $text' <<<"$r"
 check "7b. app returns after permission failure" wait_app "$old"
 stop_venue
+# An event sent again could pass for a new one in the checks above.
+check "no venue sent its records again since 6h" [ "$(resend_count)" = "$RESENDS_BEFORE" ]
 stop_serve
 
 

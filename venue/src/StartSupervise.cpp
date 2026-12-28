@@ -553,12 +553,7 @@ struct AppRun {
                                 to_string(proc.pid) + ", restart #" +
                                 to_string(state.restarts) + ")");
             }
-            if (finishAudit()) {
-                string vmsg = "update verified: app healthy on the new binary" +
-                              (appGit.empty() ? "" : " (" + appGit + ")");
-                eventLog("[update] " + vmsg);
-                state.fireEvent("update", vmsg);
-            }
+            finishAudit("update verified: app healthy on the new binary");
         }
         discoverTools(pollLink);
         // New TrussC reports its grant directly; older apps expose tools.
@@ -652,12 +647,7 @@ struct AppRun {
             string msg = "no health endpoint: supervising by process exit only";
             logNotice("anchorbolt") << msg;
             eventLog(msg);
-            if (finishAudit()) {
-                string vmsg = "update verified: app survived the boot grace without a health endpoint" +
-                              (appGit.empty() ? "" : " (" + appGit + ")");
-                eventLog("[update] " + vmsg);
-                state.fireEvent("update", vmsg);
-            }
+            finishAudit("update verified: app survived the boot grace without a health endpoint");
         }
         return nullopt;
     }
@@ -746,15 +736,30 @@ struct AppRun {
         eventLog("reboot failed: " + fail + "; restarting the app");
         state.fireEvent("alert", "reboot failed: " + fail);
         restartReason = makeRestartReason(RestartCause::RebootFailed);
+        lock_guard<mutex> lock(g_updateMutex);
         g_rebootPending = false;
         return false;
     }
 
-    bool finishAudit() {
+    void closeCheck() {
         lock_guard<mutex> lock(g_updateMutex);
-        bool pending = audit && generation == g_updateGeneration;
-        audit = false;
-        return pending;
+        if (generation == g_updateGeneration) {
+            g_updateCheckOpen = false;
+            g_updateRestoreFailed = false;
+        }
+    }
+
+    void finishAudit(string text) {
+        {
+            lock_guard<mutex> lock(g_updateMutex);
+            bool pending = audit && generation == g_updateGeneration;
+            audit = false;
+            if (!pending) return;
+        }
+        text += appGit.empty() ? "" : " (" + appGit + ")";
+        eventLog("[update] " + text);
+        state.fireEvent("update", text);
+        closeCheck();
     }
 
     void rollbackUpdate() {
@@ -780,6 +785,10 @@ struct AppRun {
             {
                 lock_guard<mutex> lock(g_updateMutex);
                 if (g_stop || generation != g_updateGeneration) return;
+                if (g_updateRunning && !g_updateWaiting) {
+                    g_updateVerify = true;
+                    return;
+                }
                 if (!g_updateBackupMade) decision = FirstRunDecision::NoBackup;
             }
             if (decision == FirstRunDecision::Rollback) {
@@ -801,6 +810,7 @@ struct AppRun {
                     lock_guard<mutex> lock(g_updateMutex);
                     g_updateBackupMade = !restored;
                     g_updateVerify = !restored;
+                    g_updateRestoreFailed = !restored;
                 }
                 if (!restored) {
                     eventLog("[update] " + text);
@@ -817,6 +827,7 @@ struct AppRun {
         if (!text.empty()) {
             eventLog("[update] " + text);
             state.fireEvent(decision == FirstRunDecision::NoBackup ? "alert" : "update", text);
+            closeCheck();
         }
     }
 };

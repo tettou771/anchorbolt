@@ -47,10 +47,10 @@ string rebootCommand(string* error) {
 #endif
 }
 
-// Platform support and an in-progress update/reboot are checked before stopping the app.
+// Called under g_updateMutex, before stopping the app.
 string rebootRefusal() {
     if (!rebootSupported()) return "reboot is not supported on this platform (macOS)";
-    if (g_updateRunning) return "an update is running; wait for it to finish";
+    if (g_updateRunning && !g_updateWaiting) return "an update is running; wait for it to finish";
     if (g_rebootPending) return "a reboot is already in progress";
     return "";
 }
@@ -469,6 +469,7 @@ struct CommandChannel::Core {
                 reply["result"] = {{"message", "restart initiated"}};
             }
         } else if (action == "reboot") {
+            lock_guard<mutex> stateLock(g_updateMutex);
             string why = rebootRefusal();
             if (!why.empty()) {
                 reply["ok"] = false;
@@ -504,20 +505,30 @@ struct CommandChannel::Core {
         } else if (action == "rollback") {
             fs::path prev = opt.runPath + ".prev";
             error_code ec;
+            unique_lock<mutex> stateLock(g_updateMutex);
             if (g_rebootPending) {
                 reply["ok"] = false;
                 reply["error"] = "a reboot is in progress; try again after it";
-            } else if (g_updateRunning) {
+            } else if (g_updateRunning && !g_updateWaiting) {
                 reply["ok"] = false;
                 reply["error"] = "an update is running; wait for it to finish";
             } else {
+                stateLock.unlock();
+                lock_guard<mutex> binaryLock(g_updateBinaryMutex);
+                {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    if (g_updateRunning && !g_updateWaiting) {
+                        reply["ok"] = false;
+                        reply["error"] = "an update is running; wait for it to finish";
+                        return reply;
+                    }
+                }
                 bool kept = fs::exists(prev, ec);
                 if (!kept && !ec) {
                     reply["ok"] = false;
                     reply["error"] = "no previous binary kept (no update has run here)";
                     return reply;
                 }
-                lock_guard<mutex> binaryLock(g_updateBinaryMutex);
                 string reason;
                 if (!restorePreviousBinary(opt.runPath, reason)) {
                     reply["ok"] = false;
@@ -528,6 +539,8 @@ struct CommandChannel::Core {
                     ++g_updateGeneration;
                     g_updateVerify = false;
                     g_updateBackupMade = false;
+                    g_updateCheckOpen = false;
+                    g_updateRestoreFailed = false;
                     g_restartRequested = true;
                     reply["ok"] = true;
                     reply["result"] = {{"message", "previous binary restored; restarting"}};
