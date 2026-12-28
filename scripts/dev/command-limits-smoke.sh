@@ -2038,6 +2038,127 @@ except (StopIteration, AssertionError):
     fi
 fi
 
+log "6h2. default pipeline keeps the older backup when the pull changes nothing"
+if ! command -v git >/dev/null; then
+    result SKIP "6h2. default pipeline (git is not installed)"
+elif [ "$ROLL_PROBE" != 0 ]; then
+    result SKIP "6h2. default pipeline (a copied bash does not run here, exit $ROLL_PROBE)"
+else
+    DEFAULT_SOURCE=$ROLL_PROJECT
+    ROLL_PROJECT=$T/default-project
+    DEFAULT_REMOTE=$T/default-remote.git
+    DEFAULT_SEED=$T/default-seed
+    default_git() {
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file \
+            git -c user.name=Smoke -c user.email=smoke@example.invalid -c commit.gpgSign=false "$@"
+    }
+    default_setup() {
+        default_git init "$DEFAULT_SEED" &&
+        echo initial > "$DEFAULT_SEED/revision" &&
+        default_git -C "$DEFAULT_SEED" add revision &&
+        default_git -C "$DEFAULT_SEED" commit -m initial &&
+        default_git clone --bare "$DEFAULT_SEED" "$DEFAULT_REMOTE" &&
+        default_git -C "$DEFAULT_SEED" remote add origin "$DEFAULT_REMOTE" &&
+        default_git clone "$DEFAULT_REMOTE" "$ROLL_PROJECT"
+    }
+    if ! default_setup > "$T/default-git.log" 2>&1; then
+        result FAIL "6h2. default pipeline local git setup; see default-git.log"
+        exit 1
+    fi
+    default_advance() {  # a new commit in the local bare remote
+        echo "$1" > "$DEFAULT_SEED/revision" &&
+        default_git -C "$DEFAULT_SEED" commit -am "$1" >> "$T/default-git.log" 2>&1 &&
+        default_git -C "$DEFAULT_SEED" push origin HEAD >> "$T/default-git.log" 2>&1
+    }
+    mkdir -p "$ROLL_PROJECT/bin" "$T/default-tools"
+    cp "$DEFAULT_SOURCE/good-app" "$ROLL_PROJECT/bin/app"
+    cp "$DEFAULT_SOURCE/old-app" "$ROLL_PROJECT/bin/app.prev"
+    cp "$DEFAULT_SOURCE/good-app" "$ROLL_PROJECT/next-app"
+    cp "$DEFAULT_SOURCE/run-child" "$ROLL_PROJECT/run-child"
+    cat > "$T/default-tools/trusscli" <<'DEFAULTCLI'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> trusscli-ran
+if [ "$1" = build ]; then
+    rm -f bin/app
+    cp next-app bin/app
+    chmod +x bin/app
+    touch build-ran
+fi
+DEFAULTCLI
+    chmod +x "$T/default-tools/trusscli"
+    jq -n --arg wrapper "$ROLL_PROJECT/run-child" --arg fake "$T/app/mcpapp" \
+        --arg project "$ROLL_PROJECT" \
+        '{args:["--noprofile","--norc",$wrapper,$fake,$project]}' > "$ROLL_PROJECT/anchorbolt.json"
+    VENUE_APP=$ROLL_PROJECT/bin/app
+    VENUE_START_DIR=$ROLL_PROJECT
+    FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
+    ROLL_AFTER=$(start_event_cursor)
+    : > "$T/start.log"
+    PATH="$T/default-tools:$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file \
+        start_venue "$T/reboot-ok" --grace 4
+    default_skipped() { [ "$(first_log_count '[update] already up to date (')" = 1 ]; }
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    check "6h2. unchanged default update accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. unchanged default logs already up to date" ab_wait_until 8 default_skipped
+    check "6h2. unchanged default drops stage" ab_wait_until 3 test ! -e "$VENUE_APP.prev.new"
+    check "6h2. unchanged default keeps binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    check "6h2. unchanged default keeps older prev" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+    check "6h2. unchanged default keeps pid" [ "$(app_pid)" = "$old" ]
+    check "6h2. unchanged default runs no trusscli step" test ! -e "$ROLL_PROJECT/trusscli-ran"
+    r=$(cmd '{"action":"rollback"}')
+    check "6h2. rollback after unchanged default accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. rollback after unchanged default restarts" ab_wait_until 8 first_pid_changed "$old"
+    check "6h2. rollback after unchanged default restores older binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h2. rollback after unchanged default healthy" ab_wait_until 8 rollback_healthy
+
+    check "6h2. default remote advances" default_advance newer
+    r=$(cmd '{"action":"update"}')
+    check "6h2. changed default update accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. changed default runs build" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. changed default verified" ab_wait_until 15 rollback_event update 'update verified:' 1
+    check "6h2. changed default installs binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    check "6h2. changed default keeps preceding binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
+    check "6h2. changed default leaves no stage" test ! -e "$VENUE_APP.prev.new"
+    check "6h2. changed default healthy" ab_wait_until 8 rollback_healthy
+
+    rm -f "$ROLL_PROJECT/build-ran" "$ROLL_PROJECT/trusscli-ran" "$VENUE_APP.prev"
+    mkdir "$VENUE_APP.prev"
+    cp "$DEFAULT_SOURCE/old-app" "$VENUE_APP.prev/older"
+    cp "$DEFAULT_SOURCE/old-app" "$ROLL_PROJECT/next-app"
+    check "6h2. default remote advances before backup failure" default_advance newest
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    check "6h2. default commit failure follows accepted answer" jq -e '.ok == true' <<<"$r"
+    check "6h2. default commit failure alert delivered" ab_wait_until 8 rollback_event alert 'update stopped:' 1
+    failure=$(rollback_events | jq -r '.alerts[] | select(.event == "alert" and (.text | startswith("update stopped:"))) | .text')
+    check "6h2. default commit failure text and exactly one alert, no note" jq -e \
+        '([.alerts[] | select(.text | startswith("update stopped:"))]) as $events |
+         ($events | length) == 1 and $events[0].event == "alert" and
+         ($events[0].text | test("^update stopped: the current binary could not be kept \\(.+\\)\\. The build did not run\\.$"))' \
+        <<<"$(rollback_events)"
+    check "6h2. default commit failure logged once" [ "$(first_log_count "$failure")" = 1 ]
+    check "6h2. default commit failure pulled new commit" \
+        [ "$(default_git -C "$ROLL_PROJECT" rev-parse HEAD)" = "$(default_git -C "$DEFAULT_SEED" rev-parse HEAD)" ]
+    check "6h2. default commit failure runs no trusscli step" test ! -e "$ROLL_PROJECT/trusscli-ran"
+    check "6h2. default commit failure keeps binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+    check "6h2. default commit failure keeps older prev" [ "$(rollback_sum "$VENUE_APP.prev/older")" = "$ROLL_OLD_SUM" ]
+    check "6h2. default commit failure keeps pid" [ "$(app_pid)" = "$old" ]
+    check "6h2. default commit failure drops stage" ab_wait_until 3 test ! -e "$VENUE_APP.prev.new"
+    rm "$VENUE_APP.prev/older"
+    rmdir "$VENUE_APP.prev"
+    r=$(cmd '{"action":"update"}')
+    check "6h2. default retry on same commit accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. default retry on same commit builds" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. default retry on same commit verified" ab_wait_until 15 rollback_event update 'update verified:' 2
+    check "6h2. default retry installs binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+    check "6h2. default retry keeps preceding binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_NEW_SUM" ]
+    check "6h2. default retry leaves no stage" test ! -e "$VENUE_APP.prev.new"
+    stop_venue
+    ROLL_PROJECT=$DEFAULT_SOURCE
+fi
+
 log "6i. tokens reach only the app, including during failed updates"
 ENV_PROJECT=$T/environment-project
 mkdir -p "$ENV_PROJECT/bin"

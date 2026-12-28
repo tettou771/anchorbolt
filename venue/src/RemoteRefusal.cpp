@@ -223,6 +223,12 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
         fs::create_directory(dir);
         write(binary, "current");
     };
+    auto keepCurrentBinary = [](const fs::path& path) {
+        auto backup = stageCurrentBinary(path);
+        if (backup.status == BackupStatus::Kept) backup = commitCurrentBinary(path);
+        dropCurrentBinary(path);
+        return backup;
+    };
     const string denied = make_error_code(errc::permission_denied).message();
     for (bool havePrev : {false, true}) for (bool haveOld : {false, true})
         for (int failure : {0, 1, 2, 3}) {
@@ -265,10 +271,29 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
     for (bool havePrev : {false, true}) {
         reset();
         if (havePrev) write(prev, "previous");
-        expect("backup normal / older prev replaced " + to_string(havePrev),
-            keepCurrentBinary(binary).status == BackupStatus::Kept && read(prev) == "current" && !fs::exists(tmp));
+        const auto mode = fs::status(binary).permissions();
+        auto staged = stageCurrentBinary(binary);
+        expect("backup stage leaves binary and older prev " + to_string(havePrev),
+            staged.status == BackupStatus::Kept && staged.reason.empty() && read(binary) == "current" &&
+            (havePrev ? read(prev) == "previous" : !fs::exists(prev)));
+#ifdef _WIN32
+        expect("backup Windows stage touches no file", !fs::exists(tmp));
+#else
+        expect("backup stage has finished copy and mode", read(tmp) == "current" && fs::status(tmp).permissions() == mode);
+#endif
+        dropCurrentBinary(binary);
+        expect("backup drop leaves binary and older prev " + to_string(havePrev),
+            read(binary) == "current" && fs::status(binary).permissions() == mode && !fs::exists(tmp) &&
+            (havePrev ? read(prev) == "previous" : !fs::exists(prev)));
+        staged = stageCurrentBinary(binary);
+        expect("backup restages " + to_string(havePrev), staged.status == BackupStatus::Kept);
+        expect("backup commit replaces older prev and keeps mode " + to_string(havePrev),
+            commitCurrentBinary(binary).status == BackupStatus::Kept && read(prev) == "current" &&
+            fs::status(prev).permissions() == mode && !fs::exists(tmp));
 #ifndef _WIN32
         expect("backup leaves running path", read(binary) == "current");
+#else
+        expect("backup Windows commit moves binary", !fs::exists(binary));
 #endif
         reset();
         if (havePrev) write(prev, "previous");
@@ -298,18 +323,32 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
     expect("failed launch has no process or job to close", !neverStarted.valid() &&
         neverStarted.job == nullptr && neverStarted.pid == 0);
     reset(); write(prev, "previous");
+    expect("backup Windows stages before sharing failure", stageCurrentBinary(binary).status == BackupStatus::Kept);
     HANDLE held = CreateFileW(binary.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (held == INVALID_HANDLE_VALUE) throw runtime_error("cannot hold backup fixture open");
-    auto kept = keepCurrentBinary(binary);
+    auto kept = commitCurrentBinary(binary);
+    dropCurrentBinary(binary);
     CloseHandle(held);
     expect("backup Windows open without sharing", kept.status == BackupStatus::Failed && read(binary) == "current" &&
         read(prev) == "previous" && !fs::exists(prev.string() + ".old") && !fs::exists(tmp) &&
         kept.reason.find(dir.string()) == string::npos);
-    skip(9, "POSIX mode, link, and directory flush cases");
+    skip(13, "POSIX mode, link, and directory flush cases");
 #else
     const auto mode = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
     reset(); fs::permissions(binary, mode);
-    expect("backup keeps mode", keepCurrentBinary(binary).status == BackupStatus::Kept && fs::status(prev).permissions() == mode);
+    expect("backup stage keeps executable mode", stageCurrentBinary(binary).status == BackupStatus::Kept &&
+        fs::status(tmp).permissions() == mode);
+    expect("backup commit keeps executable mode", commitCurrentBinary(binary).status == BackupStatus::Kept &&
+        fs::status(prev).permissions() == mode);
+    reset(); fs::create_directory(prev); write(prev / "older", "previous");
+    expect("backup stages before commit failure", stageCurrentBinary(binary).status == BackupStatus::Kept);
+    auto failedCommit = commitCurrentBinary(binary);
+    expect("backup failed commit preserves binary and prev", failedCommit.status == BackupStatus::Failed &&
+        !failedCommit.reason.empty() && failedCommit.reason.find(dir.string()) == string::npos &&
+        read(binary) == "current" && read(prev / "older") == "previous");
+    dropCurrentBinary(binary);
+    expect("backup failed commit drops staged copy", !fs::exists(tmp) && read(binary) == "current" &&
+        read(prev / "older") == "previous");
     reset(); write(tmp, "leftover");
     expect("backup replaces leftover staging file", keepCurrentBinary(binary).status == BackupStatus::Kept &&
         read(binary) == "current" && read(prev) == "current" && !fs::exists(tmp));

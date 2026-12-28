@@ -69,16 +69,16 @@ BinaryBackup keepCurrentBinaryWindows(const fs::path& binary, const RollbackRena
     return {BackupStatus::Kept, ""};
 }
 
-BinaryBackup keepCurrentBinary(const fs::path& binary) {
+void dropCurrentBinary(const fs::path& binary) {
 #ifdef _WIN32
-    return keepCurrentBinaryWindows(binary,
-        [](const fs::path& from, const fs::path& to, error_code& ec) {
-            if (MoveFileW(from.c_str(), to.c_str())) ec.clear();
-            else ec = error_code(GetLastError(), system_category());
-        });
+    (void)binary;   // its stage made no file
 #else
-    fs::path prev = binary.string() + ".prev", tmp = prev.string() + ".new";
-    fs::path directory = binary.parent_path().empty() ? fs::path(".") : binary.parent_path();
+    error_code ec;
+    fs::remove(binary.string() + ".prev.new", ec);
+#endif
+}
+
+BinaryBackup stageCurrentBinary(const fs::path& binary) {
     error_code ec;
     auto current = fs::status(binary, ec); // follows links, including a missing target
     if (ec == errc::no_such_file_or_directory || (!ec && !fs::exists(current)))
@@ -86,6 +86,8 @@ BinaryBackup keepCurrentBinary(const fs::path& binary) {
     if (ec) return {BackupStatus::Failed, ec.message()};
     if (!fs::is_regular_file(current))
         return {BackupStatus::Failed, make_error_code(errc::invalid_argument).message()};
+#ifndef _WIN32
+    fs::path tmp = binary.string() + ".prev.new";
     auto fail = [&](const error_code& error) {
         string reason = error.message();
         error_code cleanup;
@@ -105,8 +107,23 @@ BinaryBackup keepCurrentBinary(const fs::path& binary) {
         if (error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP)
             return fail(error_code(error, generic_category()));
     }
+#endif
+    return {BackupStatus::Kept, ""};
+}
+
+BinaryBackup commitCurrentBinary(const fs::path& binary) {
+#ifdef _WIN32
+    return keepCurrentBinaryWindows(binary,
+        [](const fs::path& from, const fs::path& to, error_code& ec) {
+            if (MoveFileW(from.c_str(), to.c_str())) ec.clear();
+            else ec = error_code(GetLastError(), system_category());
+        });
+#else
+    fs::path prev = binary.string() + ".prev", tmp = prev.string() + ".new";
+    fs::path directory = binary.parent_path().empty() ? fs::path(".") : binary.parent_path();
+    error_code ec;
     fs::rename(tmp, prev, ec);
-    if (ec) return fail(ec);
+    if (ec) return {BackupStatus::Failed, ec.message()};
     // The rename committed the backup. A later flush cannot undo that rename.
     if (!fileutil::syncPath(directory, true))
         eventLog("[update] backup warning: directory flush failed: " +
@@ -300,7 +317,31 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             }
         }
         BinaryBackup backup;
-        bool keepPrevious = false;
+        bool keepPrevious = false, committed = false;
+        struct StagedBackup {
+            const string& binary;
+            bool pending = false;
+            void drop() {
+                if (!pending) return;
+                lock_guard<mutex> binaryLock(g_updateBinaryMutex);
+                dropCurrentBinary(binary);
+                pending = false;
+            }
+            ~StagedBackup() { drop(); }
+        } staged{opt.runPath};
+        // Called with the binary lock held.
+        auto commitBackup = [&]() {
+            if (!keepPrevious && backup.status == BackupStatus::Kept)
+                backup = commitCurrentBinary(opt.runPath);
+            if (backup.status == BackupStatus::Failed) return;
+            staged.pending = false;
+            committed = true;
+            if (!keepPrevious) {
+                lock_guard<mutex> lock(g_updateMutex);
+                // An earlier check stays pending; .prev no longer belongs to it.
+                g_updateBackupMade = false;
+            }
+        };
         {
             unique_lock<mutex> binaryLock(g_updateBinaryMutex, defer_lock);
             for (;;) {
@@ -324,12 +365,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (waiting) eventLog("[update] the check of the last update is over; going on");
             if (keepPrevious)
                 eventLog("[update] the previous binary is kept as it is: the current one did not pass its first run");
-            backup = keepPrevious ? BinaryBackup{BackupStatus::Kept, ""} : keepCurrentBinary(opt.runPath);
-            if (!keepPrevious && backup.status != BackupStatus::Failed) {
-                lock_guard<mutex> lock(g_updateMutex);
-                // An earlier check stays pending; .prev no longer belongs to it.
-                g_updateBackupMade = false;
-            }
+            if (g_stop) return;
+            staged.pending = !keepPrevious;
+            backup = keepPrevious ? BinaryBackup{BackupStatus::Kept, ""} : stageCurrentBinary(opt.runPath);
+            if (opt.updateCustom && !g_stop && backup.status != BackupStatus::Failed) commitBackup();
         }
         const string& reason = backup.reason;
         if (backup.status == BackupStatus::NothingToKeep)
@@ -337,6 +376,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         {
             lock_guard<mutex> lock(result->mu);
             if (backup.status == BackupStatus::Failed) {
+                staged.drop();
                 string text = failureText(reason);
                 eventLog(text);
                 queueSuperviseAlert(text);
@@ -348,7 +388,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             result->done = true;
         }
         result->cv.notify_one();
-        if (backup.status == BackupStatus::Failed) return;
+        if (backup.status == BackupStatus::Failed || (!committed && g_stop)) return;
 #ifdef _WIN32
         _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
 #else
@@ -361,7 +401,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         // The live binary was renamed away for the build. Any end without
         // a new binary must put it back for the next launch.
         auto restoreIfMissing = [&]() {
-            if (keepPrevious || backup.status != BackupStatus::Kept) return;
+            if (!committed || keepPrevious || backup.status != BackupStatus::Kept) return;
             lock_guard<mutex> binaryLock(g_updateBinaryMutex);
             error_code ec;
             if (!fs::exists(opt.runPath, ec)) fs::rename(opt.runPath + ".prev", opt.runPath, ec);
@@ -372,6 +412,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
 
         bool ok = true;
         for (size_t i = 0; i < opt.updateCmds.size(); ++i) {
+            if (!committed && g_stop) return;
             const string& cmd = opt.updateCmds[i];
             eventLog("[update] $ " + cmd);
 #ifdef _WIN32
@@ -416,8 +457,20 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 if (!gitAfter.empty() && gitAfter == gitBefore && gitAfter != g_updateFailedAt) {
                     eventLog("[update] already up to date (" + gitAfter +
                                      "); nothing to do, app keeps running");
-                    restoreIfMissing();
                     return;
+                }
+            }
+            if (i == 0 && !opt.updateCustom) {
+                lock_guard<mutex> binaryLock(g_updateBinaryMutex);
+                if (g_stop) return;
+                commitBackup();
+                if (backup.status == BackupStatus::Failed) {
+                    string text = "update stopped: the current binary could not be kept (" +
+                                  backup.reason + "). The build did not run.";
+                    eventLog(text);
+                    queueSuperviseAlert(text);
+                    ok = false;
+                    break;
                 }
             }
         }
