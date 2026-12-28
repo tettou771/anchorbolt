@@ -7,6 +7,32 @@ let myRole = null;   // null = open mode (everything allowed)
 let allowedCmds = null;
 function cmdOk(group) { return !allowedCmds || allowedCmds.includes(group); }
 
+// A colour or font from the page's tokens (dashboard.css :root), for canvas and script-set styles.
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+// An element with a class and text: the page builds its DOM this way, never
+// from HTML strings (it requires Trusted Types).
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// A state is a lamp and a word (.mark), never a box: boxes are for pressing.
+// tone: bad (crash, hang) | warn (offline). still = the lamp does not flash: an
+// offline with no scheduled hours, which may be how the venue is run. The lamps
+// of the page flash together: each starts at the same point of the period.
+const LAMP_MS = 4200;
+function setMark(e, tone, text, still) {
+  e.classList.toggle('still', !!still);
+  if (e.textContent !== text) e.textContent = text;
+  if (e.dataset.tone === tone) return;
+  e.dataset.tone = tone;
+  e.style.setProperty('--phase', -(performance.now() % LAMP_MS) + 'ms');
+}
+function mark(tone, text, still) { const e = el('span', 'mark'); setMark(e, tone, text, still); return e; }
+
 function showLogin() {
   document.getElementById('login').hidden = false;
   document.getElementById('loginTok').focus();
@@ -81,7 +107,7 @@ function applyRole(me) {
   // rank 3 on every admin endpoint regardless of what the UI shows).
   if (!me.open) {
     myRole = me.role;
-    document.getElementById('who').textContent = me.name + ' (' + me.role + ')';
+    document.getElementById('who').textContent = me.name + ' \u00b7 ' + me.role;
     document.getElementById('logoutBtn').hidden = false;
     if (me.role === 'viewer') {
       for (const id of ['dRestart', 'dUpdate', 'dRollback', 'dReboot', 'dAckBtn', 'dConsole']) {
@@ -103,11 +129,21 @@ function applyRole(me) {
 }
 
 // ---- approvals: queued AI mutating calls (fleet /mcp) --------------------
-// The badge appears when anything is pending; the panel lists pending entries
-// with Approve/Deny (operator+; the server enforces role + scope regardless)
-// and recently decided ones for context.
+// Pending ones are rows in "Waiting for you" with Approve / Deny (operator+;
+// the server enforces role + scope regardless). The header button opens the
+// recent ones, decided included.
 let apprOpen = false;
-const apprErr = {};   // approval id -> why the last decision was refused
+let apprList = [];
+const apprErr = new Map();        // approval id -> why the last decision was refused
+const apprArgsOpen = new Set();   // approval ids whose arguments are unfolded
+// The pending ids in the order they are shown: oldest first, and a row that is
+// shown keeps its place. A new request goes below, wherever the server lists it.
+let apprOrder = [];
+// Approve and Deny do nothing before this time (performance.now()): a row was
+// just added or is not where it was, and the press may have been aimed at another.
+let apprHoldUntil = 0;
+const APPR_HOLD_MS = 500;
+function pendingApprovals() { return apprOrder.map(id => apprList.find(a => a.id === id)).filter(Boolean); }
 async function pollApprovals() {
   if (myRole === 'viewer') return;
   let list = [];
@@ -116,62 +152,133 @@ async function pollApprovals() {
     if (!r.ok) return;
     list = await r.json();
   } catch { return; }
-  const pend = list.filter(a => a.status === 'pending');
-  document.getElementById('apprN').textContent = pend.length;
-  // Keep the capsule while the panel is open even if the queue just drained.
-  document.getElementById('apprBtn').hidden = pend.length === 0 && !apprOpen;
-  if (apprOpen) renderApprovals(list);
+  apprList = list;
+  const pending = list.filter(a => a.status === 'pending');
+  const fresh = pending.filter(a => !apprOrder.includes(a.id))
+                       .sort((a, b) => b.ageSec - a.ageSec || (a.id < b.id ? -1 : 1));
+  apprOrder = apprOrder.filter(id => pending.some(a => a.id === id)).concat(fresh.map(a => a.id));
+  const n = pending.length;
+  const btn = document.getElementById('apprBtn');
+  document.getElementById('apprN').textContent = n ? String(n) : '';
+  btn.classList.toggle('pri', n > 0);
+  // Keep the button while the panel is open even if the list just emptied.
+  btn.hidden = list.length === 0 && !apprOpen;
+  if (apprOpen) renderApprovals();
+  renderAttention();
 }
 
-function renderApprovals(list) {
+// Rows that stay: a row is built once per id and is the same element for as long
+// as its sig is, so a press is never lost to a redraw; tick() sets the text that ages.
+// kept: Map id -> { row, sig, tick }, one per list. items: [{ id, sig, ... }] in order.
+function keepRows(box, kept, items, build) {
+  const rows = items.map(it => {
+    let k = kept.get(it.id);
+    if (!k || k.sig !== it.sig) { k = build(it); k.sig = it.sig; kept.set(it.id, k); }
+    k.tick(it);
+    return k.row;
+  });
+  const ids = new Set(items.map(it => it.id));
+  for (const id of [...kept.keys()]) if (!ids.has(id)) kept.delete(id);
+  const cur = [...box.children];
+  if (cur.length !== rows.length || cur.some((c, i) => c !== rows[i])) box.replaceChildren(...rows);
+}
+function setText(e, text) { if (e.textContent !== text) e.textContent = text; }
+
+// Where the buttons of each pending row are, per list. A row that is new, or not
+// where it was at the last look, starts the hold. inPage: measured in the page
+// (the wall); else inside the box, which scrolls by itself (the panel).
+const apprAt = new Map();   // box id -> Map(approval id -> "x,y")
+function holdIfMoved(box, kept, inPage) {
+  const was = apprAt.get(box.id) || new Map(), at = new Map();
+  if (box.getClientRects().length) {
+    const b = box.getBoundingClientRect();
+    const ox = inPage ? -scrollX : b.left - box.scrollLeft, oy = inPage ? -scrollY : b.top - box.scrollTop;
+    for (const id of apprOrder) {
+      const act = kept.has(id) && kept.get(id).row.querySelector('.aact');
+      if (!act) continue;
+      const r = act.getBoundingClientRect();
+      at.set(id, Math.round(r.left - ox) + ',' + Math.round(r.top - oy));
+      if (was.get(id) !== at.get(id)) apprHoldUntil = performance.now() + APPR_HOLD_MS;
+    }
+  }
+  apprAt.set(box.id, at);
+}
+
+// A name for a word from the server, or the word itself (never a property every object has).
+function named(table, key) { return Object.hasOwn(table, key) ? table[key] : key; }
+const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
+const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
+
+// One approval as a row (for keepRows): pending ones carry the buttons, decided ones say how it ended.
+function approvalSig(a) { return JSON.stringify([a.status, a.decidedBy || '', a.outcome || '', apprErr.get(a.id) || '']); }
+function approvalRow(a) {
+  const pending = a.status === 'pending';
+  const row = el('div', 'arow ap');
+  const line = el('span', 'aline');
+  const name = el('span', 'aname');
+  name.append(el('span', 'verb', named(APPR_VERB, a.action)), a.app);
+  let what = 'asked by ' + a.requestedBy + (a.requestedVia ? ' (' + a.requestedVia + ')' : '');
+  if (!pending) what += ' · ' + a.status + (a.decidedBy ? ' by ' + a.decidedBy : '');
+  if (!pending && a.outcome) what += ' · ' + named(APPR_DONE, a.outcome);
+  const whatEl = el('span', 'awhat');
+  line.append(name, whatEl);
+  // The tool's arguments (operator+ only; a call's args over 16 KB come as their size).
+  if (a.action === 'call' && a.args !== undefined) {
+    const d = el('details', 'args');
+    d.open = apprArgsOpen.has(a.id);
+    d.addEventListener('toggle', () => { if (d.open) apprArgsOpen.add(a.id); else apprArgsOpen.delete(a.id); });
+    d.append(el('summary', '', (a.tool || '') + ' ' + JSON.stringify(a.args)),
+             el('pre', '', JSON.stringify(a.args, null, 2)));
+    line.append(d);
+  } else if (a.action === 'call' && a.argsBytes) {
+    line.append(el('span', 'args big', (a.tool || '') + ' · args too large to show ('
+                                        + Math.ceil(a.argsBytes / 1024) + ' KB)'));
+  } else if (a.action === 'call' && a.tool) {
+    line.append(el('span', 'awhat', a.tool));
+  }
+  const act = el('span', 'aact');
+  if (pending) {
+    const ok = el('button', 'btn sm go', 'Approve');
+    const no = el('button', 'btn sm', 'Deny');
+    ok.addEventListener('click', () => decideApprovalUi(a.id, true));
+    no.addEventListener('click', () => decideApprovalUi(a.id, false));
+    act.append(ok, no);
+  }
+  row.append(line, act);
+  if (apprErr.has(a.id)) row.append(el('span', 'err', apprErr.get(a.id)));
+  return { row, tick: now => setText(whatEl, what + ' · ' + fmtShort(now.ageSec) + ' ago') };
+}
+function approvalItems(list) { return list.map(a => Object.assign({}, a, { sig: approvalSig(a) })); }
+
+// The panel: what waits (in the wall's order), then what was decided, newest first.
+const apprPanelRows = new Map();
+function renderApprovals() {
   const box = document.getElementById('apprPanel');
-  box.replaceChildren();
+  const decided = apprList.filter(a => a.status !== 'pending').sort((a, b) => a.ageSec - b.ageSec);
+  const list = pendingApprovals().concat(decided);
   if (!list.length) {
-    box.appendChild(Object.assign(document.createElement('div'),
-                                  {className: 'apRow', textContent: 'no approvals'}));
+    apprPanelRows.clear();
+    if (!box.querySelector('.empty')) box.replaceChildren(el('div', 'empty arow', 'No approvals.'));
     return;
   }
-  list.sort((a, b) => (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1)
-                      || a.ageSec - b.ageSec);
-  for (const a of list) {
-    const row = document.createElement('div');
-    row.className = 'apRow' + (a.status === 'pending' ? '' : ' done');
-    const act = a.action === 'call' ? 'call ' + (a.tool || '?') : a.action;
-    row.append(Object.assign(document.createElement('span'), { className: 'what' }),
-               Object.assign(document.createElement('span'), { className: 'who' }));
-    row.querySelector('.what').textContent = a.app + ' · ' + act;
-    row.querySelector('.who').textContent = a.requestedBy
-      + (a.requestedVia ? ' (' + a.requestedVia + ')' : '') + ' · ' + fmtAgo(a.ageSec) + ' ago';
-    if (a.status === 'pending') {
-      const ok = Object.assign(document.createElement('button'), {className: 'ok', textContent: 'Approve'});
-      const no = Object.assign(document.createElement('button'), {className: 'no', textContent: 'Deny'});
-      ok.addEventListener('click', () => decideApprovalUi(a.id, true));
-      no.addEventListener('click', () => decideApprovalUi(a.id, false));
-      row.append(ok, no);
-      if (apprErr[a.id]) row.appendChild(Object.assign(document.createElement('div'),
-        {className: 'err', textContent: apprErr[a.id]}));
-    } else {
-      row.appendChild(Object.assign(document.createElement('span'), {className: 'st',
-        textContent: a.status + (a.decidedBy ? ' by ' + a.decidedBy : '')
-                     + (a.outcome ? ' · ' + ({ok: 'ran', failed: 'failed', unknown: 'outcome unknown'}[a.outcome] || a.outcome) : '')}));
-    }
-    box.appendChild(row);
-  }
+  keepRows(box, apprPanelRows, approvalItems(list), approvalRow);
+  holdIfMoved(box, apprPanelRows, false);
 }
 
 async function decideApprovalUi(id, approve) {
-  delete apprErr[id];
+  if (performance.now() < apprHoldUntil) return;   // the rows just moved
+  apprErr.delete(id);
   try {
     const r = await fetch('/api/approvals/decide', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, approve})});
-    if (!r.ok) apprErr[id] = 'Not done: ' + (await r.text() || r.status);
-  } catch { apprErr[id] = 'Not done: no answer from the server'; }
+    if (!r.ok) apprErr.set(id, 'Not done: ' + (await r.text() || r.status));
+  } catch { apprErr.set(id, 'Not done: no answer from the server'); }
   pollApprovals();
 }
 
 document.getElementById('apprBtn').addEventListener('click', () => {
   apprOpen = !apprOpen;
   document.getElementById('apprPanel').hidden = !apprOpen;
-  if (apprOpen) pollApprovals();
+  if (apprOpen) { renderApprovals(); pollApprovals(); }
 });
 setInterval(pollApprovals, 3000);
 // Browsers slow the timers of a hidden tab: ask at once when it is shown again.
@@ -193,7 +300,7 @@ pollApprovals();
     if (r.ok) applyRole(await r.json());
   } catch {}
 })();
-const seq = {};        // app id -> last rendered thumbSeq (wall)
+const seq = new Map();  // app id -> last rendered thumbSeq (wall)
 let lastApps = [];
 let detailId = null;
 let dThumbSeq = -1;
@@ -289,10 +396,12 @@ document.getElementById('dScrubPlay').addEventListener('click', () => {
   }, 200);                                             // ~5 fps timelapse
 });
 
-function fmtUptime(s) {
-  s = Math.floor(s);
-  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
-  return h > 0 ? `${h}h${m}m` : m > 0 ? `${m}m${s % 60}s` : `${s}s`;
+// up 9h09m02s: seconds always, so the wall can count it up every second.
+function fmtUptime(t) {
+  t = Math.max(0, Math.floor(t));
+  const d = Math.floor(t / 86400), h = Math.floor(t / 3600) % 24, m = Math.floor(t / 60) % 60, sec = t % 60;
+  const p2 = n => String(n).padStart(2, '0');
+  return (d ? d + 'd ' + h + 'h' + p2(m) + 'm' : h ? h + 'h' + p2(m) + 'm' : m + 'm') + p2(sec) + 's';
 }
 
 // Coarse "how long ago" — sec/min/hours/days/weeks/months/years, one unit.
@@ -305,6 +414,16 @@ function fmtAgo(s) {
   if (d < 30) { const w = Math.floor(d / 7);   return w + (w === 1 ? ' week' : ' weeks'); }
   if (d < 365) { const mo = Math.floor(d / 30); return mo + (mo === 1 ? ' month' : ' months'); }
   const y = Math.floor(d / 365);       return y + (y === 1 ? ' year' : ' years');
+}
+
+// Short "how long": 40 s, 7 min, 3 h, 2 days (the wall's right-hand column).
+function fmtShort(s) {
+  s = Math.max(0, Math.floor(s || 0));
+  if (s < 60) return s + ' s';
+  if (s < 3600) return Math.floor(s / 60) + ' min';
+  if (s < 86400) return Math.floor(s / 3600) + ' h';
+  const d = Math.floor(s / 86400);
+  return d + (d === 1 ? ' day' : ' days');
 }
 
 // Absolute wall-clock of the last report (from ageSec), e.g. 2026-07-18 11:00:00.
@@ -328,13 +447,6 @@ function skewNote(app) {
   return 'clock ' + amount + (s > 0 ? ' ahead' : ' behind');
 }
 
-// A hung app: the venue still reports (every poll), with responding=false.
-function hangNote(app) {
-  const h = (app.health || {}).venue || {};
-  return h.responding === false
-    ? 'app not responding' + (h.silentSec ? ' (' + h.silentSec + ' s)' : '') : '';
-}
-
 // CPU % (100 = one busy core): whole numbers, one decimal below 10.
 function fmtCpu(v) {
   return v < 10 ? v.toFixed(1) : v.toFixed(0);
@@ -345,38 +457,14 @@ function statsLine(app) {
   const h = (app.health || {}).app || {};
   const v = (app.health || {}).venue || {};
   const parts = [];
-  if (hangNote(app)) parts.push(hangNote(app));
   if (skewNote(app)) parts.push(skewNote(app));
   if (h.fps !== undefined) parts.push(h.fps.toFixed(0) + ' fps');
   if (typeof v.cpuPercent === 'number') parts.push('CPU ' + fmtCpu(v.cpuPercent) + ' %');
   if (h.width) parts.push(h.width + 'x' + h.height);
-  if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
-  if (app.offline)
+  if (h.uptimeSec !== undefined && !app.offline) parts.push('up ' + fmtUptime(h.uptimeSec));
+  if (app.offline && app.hours === 'out')     // else the line under the title says it
     parts.push('last seen ' + lastSeenStamp(app.ageSec) + ' (' + fmtAgo(app.ageSec) + ' ago)');
   return parts.join(' · ');
-}
-
-// Wall cards show only uptime + freshness; fps/size live in the detail view.
-function wallStats(app) {
-  if (!app.reported) return 'waiting for first report';
-  const h = (app.health || {}).app || {};
-  const parts = [];
-  if (h.uptimeSec !== undefined) parts.push('up ' + fmtUptime(h.uptimeSec));
-  if (app.offline) parts.push('last seen ' + fmtAgo(app.ageSec) + ' ago');
-  if (hangNote(app)) parts.push(hangNote(app));
-  if (skewNote(app)) parts.push(skewNote(app));
-  return parts.join(' · ');
-}
-
-function card(app) {
-  const el = document.createElement('div');
-  el.className = 'card';
-  el.id = 'app-' + app.id;
-  // The card's markup is the <template id="cardTpl"> in index.html: no HTML
-  // strings in the script (the page requires Trusted Types).
-  el.append(document.getElementById('cardTpl').content.cloneNode(true));
-  el.addEventListener('click', () => openDetail(app.id));
-  return el;
 }
 
 // ---- detail view ----
@@ -459,7 +547,7 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
   if (opt.guide != null) all.push(0, opt.guide);
   let lo = Math.min(...all), hi = Math.max(...all);
   if (hi - lo < 1e-9) { const pad = Math.max(Math.abs(hi) * 0.1, 1); lo -= pad; hi += pad; }
-  const step = niceStep(hi - lo, 3);
+  const step = niceStep(hi - lo, 2);      // few enough that the labels never touch
   const min = Math.floor(lo / step) * step;
   const max = Math.ceil(hi / step) * step;
 
@@ -467,7 +555,8 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
   const PADT = 12;                  // room for the topmost value label
   const plotH = h - PADB;
   const n = Math.max(pts.length - 1, 1);
-  const X = i => i / n * w;
+  const PADL = 40;                  // the value labels' gutter
+  const X = i => PADL + i / n * (w - PADL - 4);
   const Y = v => plotH - 3 - (v - min) / (max - min) * (plotH - 3 - PADT);
 
   const hasTime = times.length > 1 && isFinite(times[0]) && times[times.length - 1] > times[0];
@@ -475,39 +564,39 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
 
   function render(hoverI) {
     ctx.clearRect(0, 0, w, h);
-    ctx.font = '9px -apple-system, "Segoe UI", sans-serif';
+    ctx.font = '10px ' + cssVar('--mono');
 
     // horizontal grid + value labels (on nice-number ticks)
     for (let v = min; v <= max + step * 1e-6; v += step) {
       const y = Y(v);
-      ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+      ctx.strokeStyle = cssVar('--line');
       ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-      ctx.fillStyle = '#565c66';
-      ctx.fillText(fmtVal(v), 4, y - 3);
+      ctx.beginPath(); ctx.moveTo(PADL, y); ctx.lineTo(w, y); ctx.stroke();
+      ctx.fillStyle = cssVar('--subtle');
+      ctx.textAlign = 'right'; ctx.fillText(fmtVal(v), PADL - 7, y + 3.5); ctx.textAlign = 'left';
     }
 
     // vertical grid + time labels (on nice time steps)
     if (hasTime) {
-      const ts = niceTimeStepSec((t1 - t0) / 1000, 4) * 1000;
+      const ts = niceTimeStepSec((t1 - t0) / 1000, 3) * 1000;
       for (let t = Math.ceil(t0 / ts) * ts; t <= t1; t += ts) {
-        const x = (t - t0) / (t1 - t0) * w;
-        ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+        const x = PADL + (t - t0) / (t1 - t0) * (w - PADL - 4);
+        ctx.strokeStyle = cssVar('--line');
         ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
         const d = new Date(t);
         const hh = String(d.getHours()).padStart(2, '0');
         const mm = String(d.getMinutes()).padStart(2, '0');
         const lbl = ts < 60000 ? hh + ':' + mm + ':' + String(d.getSeconds()).padStart(2, '0')
                                : hh + ':' + mm;
-        ctx.fillStyle = '#565c66';
+        ctx.fillStyle = cssVar('--subtle');
         ctx.fillText(lbl, Math.min(x + 3, w - 40), h - 3);
       }
     }
 
     if (opt.guide != null) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.strokeStyle = cssVar('--frame');
       ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(0, Y(opt.guide)); ctx.lineTo(w, Y(opt.guide)); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(PADL, Y(opt.guide)); ctx.lineTo(w, Y(opt.guide)); ctx.stroke();
     }
 
     // the series (the faint one first, under the main line)
@@ -529,7 +618,7 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
     // hover crosshair + readout
     if (hoverI >= 0 && hoverI < pts.length && pts[hoverI] != null && isFinite(pts[hoverI])) {
       const x = X(hoverI), y = Y(pts[hoverI]);
-      ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+      ctx.strokeStyle = cssVar('--frame');
       ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
       ctx.fillStyle = color;
       ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill();
@@ -542,14 +631,14 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
              + String(d.getMinutes()).padStart(2, '0') + ':'
              + String(d.getSeconds()).padStart(2, '0');
       }
-      ctx.font = '11px -apple-system, "Segoe UI", sans-serif';
+      ctx.font = '11px ' + cssVar('--mono');
       const tw = ctx.measureText(lbl).width;
       const lx = (x + 10 + tw + 6 > w) ? x - tw - 14 : x + 10;
-      ctx.fillStyle = 'rgba(14,16,20,0.92)';
+      ctx.fillStyle = cssVar('--lift');
       ctx.fillRect(lx - 5, 4, tw + 10, 17);
-      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.strokeStyle = cssVar('--frame');
       ctx.strokeRect(lx - 5, 4, tw + 10, 17);
-      ctx.fillStyle = '#e6e9ee';
+      ctx.fillStyle = cssVar('--text');
       ctx.fillText(lbl, lx, 16);
     }
   }
@@ -557,7 +646,7 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
   render(-1);
   canvas.onmousemove = e => {
     const r = canvas.getBoundingClientRect();
-    render(Math.round((e.clientX - r.left) / r.width * n));
+    render(Math.min(n, Math.max(0, Math.round((e.clientX - r.left - PADL) / (r.width - PADL - 4) * n))));
   };
   canvas.onmouseleave = () => render(-1);
 }
@@ -567,12 +656,16 @@ async function renderDetail() {
   const app = lastApps.find(a => a.id === detailId);
   if (!app) return;
 
-  const stale = !!app.offline;
-  document.getElementById('dDot').classList.toggle('bad', stale);
+  const dv = appView(app), ds = document.getElementById('dState');
+  ds.hidden = !dv.chip;
+  if (dv.chip) setMark(ds, dv.tone, dv.chip, dv.still);
+  const dw = document.getElementById('dWhy');
+  dw.hidden = !dv.problem;
+  dw.textContent = dv.problem ? dv.problem.what : '';
   document.getElementById('dTitle').textContent = app.id;
   const dg = document.getElementById('dGroup');
   dg.hidden = !app.group;
-  if (app.group) dg.textContent = '[' + app.group + ']';
+  if (app.group) dg.textContent = app.group;
   // The action buttons ride the command channel, so they only make sense when
   // the venue polls it and the operator can act. Update/Rollback show
   // only if the app allows update (it advertises this), Reboot only if the
@@ -670,7 +763,7 @@ async function renderDetail() {
   // available memory. Sokol-tracked bytes stay in the JSONL for deep dives
   // but aren't graphed.
   const graphs = [
-    { label: 'fps',        color: '#58a6ff', get: e => ((e.health || {}).app || {}).fps },
+    { label: 'fps',        color: cssVar('--accent'), get: e => ((e.health || {}).app || {}).fps },
   ];
   // CPU only for apps that report it (TrussC builds with cpuSeconds): the
   // process total, its busiest thread faint, a guide at one core. The
@@ -679,27 +772,27 @@ async function renderDetail() {
       hist.some(e => typeof ((e.health || {}).venue || {}).cpuPercent === 'number')) {
     // The busiest thread is not measured on Windows venues: no faint line.
     const hasThread = hist.some(e => typeof ((e.health || {}).venue || {}).cpuThreadMaxPercent === 'number');
-    graphs.push({ label: 'CPU (%)', color: '#39c5cf', guide: 100,
+    graphs.push({ label: 'CPU (%)', color: cssVar('--accent'), guide: 100,
       title: 'CPU time used by this app. 100% is one busy core, so a multi-threaded app ' +
              'can go above 100%.' + (hasThread ? ' The faint line is its busiest thread.' : ''),
       get: e => typeof ((e.health || {}).venue || {}).cpuPercent === 'number' ? ((e.health || {}).venue || {}).cpuPercent : null,
       faint: e => typeof ((e.health || {}).venue || {}).cpuThreadMaxPercent === 'number' ? ((e.health || {}).venue || {}).cpuThreadMaxPercent : null });
   }
-  graphs.push({ label: 'process MB', color: '#d29922',
+  graphs.push({ label: 'process MB', color: cssVar('--accent'),
     get: e => e.health && e.health.app ? (e.health.app.rssBytes ?? e.health.app.memoryBytes) / 1048576 : null });
   if (h.privateBytes != null) {
-    graphs.push({ label: 'private MB', color: '#a371f7',
+    graphs.push({ label: 'private MB', color: cssVar('--accent'),
       get: e => ((e.health || {}).app || {}).privateBytes != null ? e.health.app.privateBytes / 1048576 : null });
   }
   if (v.machine && v.machine.memAvailBytes) {
-    graphs.push({ label: 'machine free MB', color: '#8b949e',
+    graphs.push({ label: 'machine free MB', color: cssVar('--accent'),
       get: e => ((e.health || {}).venue || {}).machine ? e.health.venue.machine.memAvailBytes / 1048576 : null });
   }
-  const palette = ['#3fb950', '#f778ba', '#a371f7', '#ff7b72', '#79c0ff'];
-  custom.filter(v => v.mode === 'graph').forEach((v, i) => {
+
+  custom.filter(v => v.mode === 'graph').forEach(v => {
     graphs.push({
       label: v.name,
-      color: palette[i % palette.length],
+      color: cssVar('--accent'),
       get: e => {
         const custom = ((e.health || {}).venue || {}).custom;
         const vs = custom && custom.values;
@@ -709,6 +802,10 @@ async function renderDetail() {
       },
     });
   });
+
+  // A value the app never sent has no graph.
+  for (let i = graphs.length; i--;)
+    if (!hist.some(e => { const p = graphs[i].get(e); return p != null && isFinite(p); })) graphs.splice(i, 1);
 
   const times = hist.map(e => Date.parse(e.at));
   const cont = document.getElementById('dGraphs');
@@ -1797,13 +1894,16 @@ async function pollEvents(id) {
     tag.textContent = a.event;
     el.appendChild(t);
     el.appendChild(tag);
+    const tx = document.createElement('span');
+    tx.className = 'tx';
     if (a.origin === 'cli') {
       const origin = document.createElement('span');
       origin.className = 'ev-origin';
       origin.textContent = 'send-message';
-      el.appendChild(origin);
+      tx.appendChild(origin);
     }
-    el.appendChild(document.createTextNode(a.text));
+    tx.append(a.text);
+    el.appendChild(tx);
     box.prepend(el);            // newest on top
   }
   while (box.children.length > 100) box.lastChild.remove();
@@ -1961,6 +2061,133 @@ function syncImages(app) {
 
 // ---- wall ----
 
+// What the wall says about one app. state: run | hang | off | wait.
+// chip: a current problem (lamp and word, also a row in Not ok);
+// over: what the picture is (quiet); stat / note: the line under the name.
+function appView(app) {
+  const h = (app.health || {}).venue || {};
+  const v = { state: 'run', chip: '', tone: '', over: '', stat: '', note: skewNote(app), problem: null };
+  if (!app.reported) return Object.assign(v, { state: 'wait', over: 'Waiting', stat: 'no report yet' });
+  if (app.offline) {
+    v.state = 'off';
+    v.over = 'Offline';
+    const since = app.offlineSince ? Date.now() / 1000 - app.offlineSince : app.ageSec;
+    if (app.hours === 'out') {
+      const nf = app.nextFrom;
+      v.stat = 'offline' + (nf ? ' · scheduled from ' + (nf.today ? nf.time : cap(nf.day) + ' ' + nf.time) : '');
+      return v;
+    }
+    v.chip = app.hours === 'in' ? 'Offline in hours' : 'Offline';
+    v.tone = 'warn';
+    v.still = app.hours !== 'in';
+    v.stat = app.offlineCause === 'stop' ? 'stopped ' + fmtShort(since) + ' ago' : 'last seen ' + fmtShort(since) + ' ago';
+    const what = [app.offlineCause === 'stop' ? 'stopped ' + clockOf(Date.now() / 1000 - since) + ' (stop event)'
+                : 'last seen ' + lastSeenStamp(app.ageSec) + (app.offlineCause === 'noStop' ? ' · no shutdown report' : '')];
+    const hu = app.hoursUntil;
+    if (app.hours === 'in' && hu) what.push('scheduled until ' + (hu.today ? hu.time : cap(hu.day) + ' ' + hu.time));
+    if (app.hours === 'unset') what.push('no scheduled hours');
+    v.problem = { what: what.join(' · '), sec: since };
+    return v;
+  }
+  if (h.responding === false) {
+    Object.assign(v, { state: 'hang', chip: 'Not responding', tone: 'bad', stat: 'not responding' });
+    v.problem = { what: 'the app does not answer its health check'
+                        + (h.silentSec ? ', silent for ' + fmtShort(h.silentSec) : ''), sec: h.silentSec || 0 };
+    return v;
+  }
+  if (((h.caps || {}).screenshots) === false) v.over = 'Sends no images';
+  return v;
+}
+function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : ''; }
+function clockOf(unixSec) {
+  const d = new Date(unixSec * 1000), p = n => String(n).padStart(2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// The counters that tick every second between polls: uptime (shown while the
+// app runs; offline or not responding, the line says that instead) and the
+// late frame age. Uptime only goes back on a real restart: a reading a few
+// seconds lower is the venue's sampling, not a restart.
+// No report for this long and the uptime stops: nobody knows that the app still runs.
+const QUIET_SEC = 12;
+const ticks = new Map(); // app id -> { up, upAt, age, ageAt, every }
+function setTicks(app, v) {
+  const h = (app.health || {}).app || {}, now = Date.now();
+  let t = ticks.get(app.id);
+  if (!t) ticks.set(app.id, t = { up: null });
+  if (v.state === 'run' && typeof h.uptimeSec === 'number') {
+    const fresh = h.uptimeSec + (app.ageSec || 0);
+    const shown = t.up == null ? null : t.up + (now - t.upAt) / 1000;
+    if (shown == null || fresh > shown || shown - fresh > 10) { t.up = fresh; t.upAt = now; }
+  } else {
+    t.up = null;
+  }
+  t.quiet = (app.ageSec || 0) > QUIET_SEC;
+  t.every = app.thumbEverySec || 0;
+  if (typeof app.thumbAgeSec === 'number') { t.age = app.thumbAgeSec; t.ageAt = now; } else t.age = null;
+}
+function tickCard(card) {
+  const t = ticks.get(card.dataset.id);
+  if (!t) return;
+  const now = Date.now(), run = card.dataset.state === 'run';
+  card.querySelector('.up').textContent = run && t.quiet ? 'no report for ' + fmtShort(lastApps.find(a => a.id === card.dataset.id)?.ageSec) : run && t.up != null ? 'up ' + fmtUptime(t.up + (now - t.upAt) / 1000) : '';
+  // The frame age appears only once it is late: more than twice the interval.
+  const age = card.querySelector('.age');
+  const a = t.age == null ? null : t.age + (now - t.ageAt) / 1000;
+  const late = run && t.every > 0 && a != null && a > 2 * t.every;
+  age.hidden = !late;
+  if (late) age.textContent = 'frame ' + Math.floor(a) + ' s';
+}
+setInterval(() => { for (const c of document.querySelectorAll('#grid .card')) tickCard(c); }, 1000);
+
+function newCard(app) {
+  const c = el('div', 'card');
+  c.id = 'app-' + app.id;
+  c.dataset.id = app.id;
+  // The card's markup is the <template id="cardTpl"> in index.html.
+  c.append(document.getElementById('cardTpl').content.cloneNode(true));
+  c.addEventListener('click', () => openDetail(app.id));
+  return c;
+}
+
+function fillCard(c, app, v, anyGroup) {
+  c.dataset.state = v.state;
+  c.dataset.group = app.group || '';
+  c.classList.toggle('off', v.state === 'off' || v.state === 'wait');
+  c.querySelector('.grp').textContent = app.group || (anyGroup ? 'Ungrouped' : '');
+  c.querySelector('.title').textContent = app.id;
+  const badge = c.querySelector('.badge');
+  badge.hidden = !(app.alerts > 0);
+  if (app.alerts > 0) badge.replaceChildren(el('b', '', '⚠'), ' ' + app.alerts);
+  const over = c.querySelector('.over');
+  over.hidden = !v.over || !!v.chip;   // the lamp already says it
+  over.textContent = v.over;
+  const flag = c.querySelector('.flag');
+  flag.hidden = !v.chip;
+  if (v.chip) setMark(flag, v.tone, v.chip, v.still);
+  c.querySelector('.note').textContent = [v.stat, v.note].filter(Boolean).join(' · ');
+  setTicks(app, v);
+  tickCard(c);
+  // The thumbnail: kept while offline (drained by CSS), none from a --no-screenshots venue.
+  const img = c.querySelector('img');
+  if (v.over === 'Sends no images') {
+    img.hidden = true;
+    seq.delete(app.id);                 // reload the thumbnail if the mode is lifted
+  } else if (app.thumbSeq > 0 && seq.get(app.id) !== app.thumbSeq) {
+    seq.set(app.id, app.thumbSeq);
+    img.src = '/api/thumb/' + encodeURIComponent(app.id) + '?s=' + app.thumbSeq;
+    img.hidden = false;
+  }
+}
+
+// Group order (ungrouped last), then name: the wall stays a stable map;
+// the mark and Not ok carry the alarm.
+function wallOrder(a, b) {
+  const ka = a.group ? '1 ' + a.group.toLowerCase() : '2', kb = b.group ? '1 ' + b.group.toLowerCase() : '2';
+  return ka < kb ? -1 : ka > kb ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+let views = new Map();   // app id -> appView(app), from the last poll
 async function refresh() {
   let apps;
   try {
@@ -1973,60 +2200,171 @@ async function refresh() {
   lastApps = apps;
 
   const grid = document.getElementById('grid');
-  document.getElementById('empty').hidden = apps.length > 0;
-  const alive = new Set();
-
-  for (const app of apps) {
-    if (app.hidden) continue;             // hidden from the wall (still in settings)
-    alive.add('app-' + app.id);
-    let el = document.getElementById('app-' + app.id);
-    if (!el) { el = card(app); grid.appendChild(el); }
-
-    const offline = app.reported && app.offline;
-    el.classList.toggle('stale', !!app.offline);
-    el.dataset.group = app.group || '';
-    el.querySelector('.label').textContent = app.id;
-    const gb = el.querySelector('.gbadge');
-    gb.hidden = !app.group;
-    if (app.group) gb.textContent = '[' + app.group + ']';
-    el.querySelector('.stats').textContent = wallStats(app);
-    // Offline: the last screenshot is blurred (CSS) with a text overlay on top.
-    const off = el.querySelector('.offlay');
-    off.hidden = !offline;
-    if (offline) off.querySelector('.who').textContent = app.id;   // name only; last-seen is in the meta below
-    const badge = el.querySelector('.abadge');
-    badge.hidden = !(app.alerts > 0);
-    if (app.alerts > 0) badge.textContent = '\u26a0 ' + app.alerts;
-
-    // A --no-screenshots venue: say so instead of a stale or blank thumbnail.
-    const none = el.querySelector('.none');
-    const noImg = (((app.health || {}).venue || {}).caps || {}).screenshots === false;
-    none.textContent = noImg ? 'sends no images' : 'no thumbnail';
-    if (noImg) {
-      el.querySelector('img').hidden = true;
-      none.hidden = false;
-      delete seq[app.id];                 // reload the thumbnail if the mode is lifted
-    } else if (app.thumbSeq > 0 && seq[app.id] !== app.thumbSeq) {
-      seq[app.id] = app.thumbSeq;
-      const img = el.querySelector('img');
-      img.src = '/api/thumb/' + encodeURIComponent(app.id) + '?s=' + app.thumbSeq;
-      img.hidden = false;
-      el.querySelector('.none').hidden = true;
-    }
+  // Hidden apps are off the wall (still in settings), and out of every count.
+  const shown = apps.filter(a => !a.hidden).sort(wallOrder);
+  document.getElementById('empty').hidden = shown.length > 0;
+  const anyGroup = shown.some(a => a.group);
+  views = new Map();
+  const order = [];
+  for (const app of shown) {
+    const v = appView(app);
+    views.set(app.id, v);
+    let c = document.getElementById('app-' + app.id);
+    if (!c) c = newCard(app);
+    fillCard(c, app, v, anyGroup);
+    order.push(c);
   }
-  for (const el of [...grid.children]) {
-    if (!alive.has(el.id)) el.remove();
-  }
-  // Hidden apps are off the wall, so they don't count toward the summary either.
-  const counted = apps.filter(a => !a.hidden);
-  const ok = counted.filter(a => a.reported && !a.offline).length;
-  document.getElementById('summary').textContent =
-    counted.length === 0 ? '' : `${ok}/${counted.length} healthy`;
+  // Only move cards when the order changed (a move restarts nothing, but costs a layout).
+  const cur = [...grid.children];
+  if (cur.length !== order.length || cur.some((c, i) => c !== order[i])) grid.replaceChildren(...order);
 
-  renderTabs(apps);
+  renderSummary(shown);
+  renderTabs(shown);
   applyTabFilter();
+  renderAttention();
   renderDetail();
   loadTenant(false);
+}
+
+function renderSummary(shown) {
+  const n = f => shown.filter(f).length;
+  const view = a => views.get(a.id) || {};
+  const notOk = n(a => view(a).problem);
+  const warn = n(a => a.alerts > 0);
+  const quietOff = n(a => view(a).state === 'off' && !view(a).problem);
+  const waiting = n(a => !a.reported);
+  const ok = n(a => view(a).state === 'run');
+  const parts = [];
+  const has = f => shown.some(a => view(a).problem && f(view(a)));
+  if (notOk) parts.push(mark(has(v => v.tone === 'bad') ? 'bad' : 'warn', notOk + ' not ok', !has(v => !v.still)));
+  if (warn) parts.push(el('span', 'bad', '⚠ ' + warn));
+  if (quietOff) parts.push(el('span', '', quietOff + ' offline'));
+  if (waiting) parts.push(el('span', '', waiting + ' waiting'));
+  if (shown.length) parts.push(el('span', '', ok + ' ok'));
+  const sum = document.getElementById('summary'), key = parts.map(p => p.className + p.textContent).join('|');
+  if (sum.dataset.key !== key) { sum.dataset.key = key; sum.replaceChildren(...parts); }
+}
+
+// ---- needs attention: pending approvals, current problems, and what
+// happened since the last Clear (from each app's event list) ----
+
+// What ended, per app, from /api/alert. Asked when the app's event count changes,
+// a few apps at a time. A request that fails is sent once more; after that the
+// app is asked again no sooner than PAST_RETRY_MS, and nothing is kept as answered.
+const pastCache = new Map();    // app id -> { key: answered for, want, row, asking, failedAt }
+const pastQueue = [];           // app ids waiting to be asked
+let pastBusy = 0;
+const PAST_AT_ONCE = 4, PAST_RETRY_MS = 30000;
+const TROUBLE = new Set(['restart', 'down', 'alert']);
+function askedRestart(e) { return e.event === 'restart' && /^remote restart requested/.test(e.text); }
+function troubleLabel(e) {
+  if (e.event === 'restart') return /unresponsive/.test(e.text) ? 'Hang restart' : 'Crash restart';
+  return e.event === 'down' ? 'Down' : 'Alert';
+}
+// The server's local time "2026-12-23T22:45:54": the clock only when it is today.
+function evTime(at) {
+  if (!at) return '';
+  const p = n => String(n).padStart(2, '0'), d = new Date();
+  const today = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  return at.slice(0, 10) === today ? at.slice(11, 16) : at.slice(5, 10) + ' ' + at.slice(11, 16);
+}
+function loadPast(app) {
+  let c = pastCache.get(app.id);
+  if (!c) pastCache.set(app.id, c = { key: null, want: null, row: null, asking: false, failedAt: 0 });
+  c.want = app.alerts + ':' + (app.reported ? 1 : 0);
+  if (c.key === c.want || c.asking || (c.failedAt && Date.now() - c.failedAt < PAST_RETRY_MS)) return;
+  c.asking = true;
+  pastQueue.push(app.id);
+  pumpPast();
+}
+function pumpPast() {
+  while (pastBusy < PAST_AT_ONCE && pastQueue.length) {
+    pastBusy++;
+    askPast(pastQueue.shift()).finally(() => { pastBusy--; pumpPast(); });
+  }
+}
+// The app's events, or null when the server did not give them.
+async function fetchPast(id) {
+  try {
+    const r = await fetch('/api/alert/' + encodeURIComponent(id));
+    if (!r.ok) return null;
+    const j = await r.json();
+    return Array.isArray(j.alerts) ? j.alerts : null;
+  } catch { return null; }
+}
+async function askPast(id) {
+  const c = pastCache.get(id);
+  if (!c) return;                             // cleared while waiting
+  const key = c.want;
+  const evs = await fetchPast(id) || await fetchPast(id);
+  if (pastCache.get(id) !== c) return;        // cleared while asking
+  c.asking = false;
+  if (!evs) { c.failedAt = Date.now(); return; }
+  c.failedAt = 0;
+  c.key = key;
+  let last = -1;
+  evs.forEach((e, i) => { if (TROUBLE.has(e.event) && !askedRestart(e)) last = i; });
+  if (last < 0) { c.row = null; renderAttention(); return; }
+  const e = evs[last], label = troubleLabel(e);
+  const same = evs.filter(x => TROUBLE.has(x.event) && !askedRestart(x) && troubleLabel(x) === label).length;
+  const upAfter = evs.slice(last + 1).some(x => x.event === 'up');
+  c.row = { kind: '⚠ ' + label + (same > 1 ? ' ×' + same : ''),
+            what: e.text + (upAfter ? ', up again' : ''), when: evTime(e.at) };
+  renderAttention();
+}
+
+// One app that is not ok, as a row (for keepRows).
+function attnRow({ app }) {
+  const row = el('div', 'arow');
+  const line = el('span', 'aline');
+  const lamp = el('span', 'mark'), what = el('span', 'awhat'), time = el('span', 'atime');
+  line.append(el('span', 'aname', app.id), lamp, what);
+  row.append(line, time);
+  row.addEventListener('click', () => openDetail(app.id));
+  return { row, tick: ({ v }) => {
+    setMark(lamp, v.tone, v.chip, v.still);
+    setText(what, v.problem.what);
+    setText(time, fmtShort(v.problem.sec));
+  } };
+}
+// What happened since the last Clear: one short item per app, the text on hover and in the detail.
+function pastItem({ app, p }) {
+  const b = el('button', 'pitem');
+  b.title = p.what;
+  b.append(el('span', 'kind k-bad', p.kind), el('span', 'pname', app.id), el('span', 'atime', p.when));
+  b.addEventListener('click', () => openDetail(app.id));
+  return { row: b, tick: () => {} };
+}
+
+const attnRows = { ask: new Map(), now: new Map(), past: new Map() };
+function renderAttention() {
+  const shown = lastApps.filter(a => !a.hidden).sort(wallOrder);
+  const pending = pendingApprovals();
+  const now = [], past = [];
+  for (const app of shown) {
+    const v = views.get(app.id);
+    if (v && v.problem) now.push({ id: app.id, sig: '', app, v });
+    if (app.alerts > 0) {
+      loadPast(app);
+      const p = pastCache.get(app.id).row;
+      if (p) past.push({ id: app.id, sig: JSON.stringify(p), app, p });
+    } else pastCache.delete(app.id);
+  }
+  const id = x => document.getElementById(x);
+  id('attn').hidden = shown.length === 0;
+  setText(id('attnAskRule'), 'Waiting for you / ' + pending.length);
+  setText(id('attnRule'), 'Not ok / ' + now.length);
+  id('attnAsk').hidden = !pending.length;
+  id('attnBad').hidden = !now.length;
+  id('attnPair').hidden = !pending.length && !now.length;
+  id('attnPair').classList.toggle('one', !pending.length || !now.length);
+  keepRows(id('attnApprovals'), attnRows.ask, approvalItems(pending), approvalRow);
+  keepRows(id('attnNow'), attnRows.now, now, attnRow);
+  id('attnEmpty').hidden = pending.length + now.length > 0;
+  id('attnPast').hidden = past.length === 0;
+  setText(id('attnPastRule'), 'Since last clear / ' + past.length);
+  keepRows(id('attnPastRows'), attnRows.past, past, pastItem);
+  holdIfMoved(id('attnApprovals'), attnRows.ask, true);
 }
 
 // ---- remote desktop links + descriptions ----
@@ -2087,7 +2425,7 @@ function rdSpan(cls, text) {
 function rdRow(t) {
   const row = document.createElement('div');
   row.className = 'rdRow'; row.dataset.tool = t.tool;
-  row.append(rdSpan('rdName', RD_NAMES[t.tool] || t.tool));
+  row.append(rdSpan('rdName', named(RD_NAMES, t.tool)));
   const id = rdIdOk(t.tool, t.id) ? t.id : '';
   const alias = t.tool === 'anydesk' && RD_ANYDESK_ALIAS.test(t.alias || '') ? t.alias : '';
   if (t.tool === 'chrome-remote-desktop') {
@@ -2131,15 +2469,15 @@ function renderRd(app) {
 }
 
 // One editor for both descriptions: p = element id prefix ('dDesc' / 'tenant').
-const descEditing = {};
+const descEditing = new Map();   // 'dDesc' / 'tenant' -> its editor is open
 function descShow(p, text, canEdit) {
   const t = document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText');
   t.textContent = text || (canEdit ? 'No description yet.' : '');
   t.classList.toggle('empty', !text);
-  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = !canEdit || !!descEditing[p];
+  document.getElementById(p === 'dDesc' ? 'dDescEdit' : 'tenantEdit').hidden = !canEdit || !!descEditing.get(p);
 }
 function descOpen(p, text) {
-  descEditing[p] = true;
+  descEditing.set(p, true);
   const inp = document.getElementById(p + 'Input');
   inp.value = text || '';
   document.getElementById(p + 'Form').hidden = false;
@@ -2150,7 +2488,7 @@ function descOpen(p, text) {
   inp.focus();
 }
 function descClose(p) {
-  descEditing[p] = false;
+  descEditing.set(p, false);
   document.getElementById(p + 'Form').hidden = true;
   document.getElementById(p === 'dDesc' ? 'dDescText' : 'tenantText').hidden = false;
 }
@@ -2173,7 +2511,7 @@ const canEditDesc = () => myRole !== 'viewer';
 function renderDesc(app) {
   const canEdit = canEditDesc();
   document.getElementById('dDescWrap').hidden = !app.description && !canEdit;
-  if (!descEditing.dDesc) descShow('dDesc', app.description || '', canEdit);
+  if (!descEditing.get('dDesc')) descShow('dDesc', app.description || '', canEdit);
 }
 document.getElementById('dDescEdit').addEventListener('click', () => {
   const app = lastApps.find(a => a.id === detailId);
@@ -2194,7 +2532,7 @@ let tenant = { description: '' }, tenantAt = 0;
 function renderTenant() {
   const canEdit = canEditDesc();
   document.getElementById('tenantWrap').hidden = !tenant.description && !canEdit;
-  if (!descEditing.tenant) descShow('tenant', tenant.description, canEdit);
+  if (!descEditing.get('tenant')) descShow('tenant', tenant.description, canEdit);
   document.getElementById('tenantMeta').textContent = tenant.editedBy
     ? 'edited by ' + tenant.editedBy + ' at ' + (tenant.editedAt || '').replace('T', ' ') : '';
 }
@@ -2229,36 +2567,43 @@ function groupsPresent(apps) {
   return { groups: [...set].sort(), ungrouped };
 }
 
-// Tabs appear only when at least one group exists; "ungrouped" only when the
-// visible set actually mixes grouped and ungrouped apps.
+// Tabs appear only when at least one group exists; "Ungrouped" only when the
+// wall mixes grouped and ungrouped apps.
 function renderTabs(apps) {
   const bar = document.getElementById('tabs');
   const { groups, ungrouped } = groupsPresent(apps);
+  document.getElementById('appsRule').textContent = 'Apps / ' + apps.length;
   if (groups.length === 0) { bar.hidden = true; bar.replaceChildren(); return; }
+  const count = name => name === 'all' ? apps.length
+    : apps.filter(a => name === 'ungrouped' ? !a.group : a.group === name).length;
   const names = ['all', ...groups];
   if (ungrouped) names.push('ungrouped');
   if (!names.includes(activeTab)) activeTab = 'all';
+  const key = JSON.stringify(names.map(n => [n, count(n)])) + activeTab;
   bar.hidden = false;
+  if (bar.dataset.key === key) return;
+  bar.dataset.key = key;
   bar.replaceChildren(...names.map(name => {
-    const el = document.createElement('div');
-    el.className = 'tab' + (name === activeTab ? ' active' : '');
-    el.textContent = name;
-    el.addEventListener('click', () => {
+    const b = el('button', name === activeTab ? 'on' : '');
+    const t = el('span', '', name === 'all' ? 'All' : name === 'ungrouped' ? 'Ungrouped' : name);
+    t.append(el('i', '', String(count(name))));
+    b.append(t);
+    b.addEventListener('click', () => {
       activeTab = name;
       localStorage.setItem('abTab', name);
-      renderTabs(lastApps);
+      renderTabs(lastApps.filter(a => !a.hidden));
       applyTabFilter();
     });
-    return el;
+    return b;
   }));
 }
 
 function applyTabFilter() {
-  for (const el of document.querySelectorAll('#grid .card')) {
-    const g = el.dataset.group || '';
+  for (const c of document.querySelectorAll('#grid .card')) {
+    const g = c.dataset.group || '';
     const show = activeTab === 'all'
       || (activeTab === 'ungrouped' ? g === '' : g === activeTab);
-    el.style.display = show ? '' : 'none';
+    c.hidden = !show;
   }
 }
 
@@ -2270,7 +2615,7 @@ function stCell(text) { const e = document.createElement('td'); e.textContent = 
 function stMsg(cols, msg) {
   const tr = document.createElement('tr');
   const c = document.createElement('td');
-  c.colSpan = cols; c.textContent = msg; c.style.color = '#6b727e';
+  c.colSpan = cols; c.textContent = msg; c.style.color = cssVar('--subtle');
   tr.appendChild(c);
   return tr;
 }
@@ -2434,7 +2779,7 @@ function sinkBodyRowEl(cfg) {
     placeholder: '{"app":"{{app}}","event":"{{event}}","msg":"{{msg}}","time":"{{time}}"}  (blank = this default)',
   });
   body.style.width = '97%';
-  body.style.font = '11px ui-monospace, Menlo, monospace';
+  body.style.font = '11px ' + cssVar('--mono');
   body.addEventListener('input', () => {
     cfg.body = body.value.trim();
     if (!cfg.body) delete cfg.body;
@@ -2515,7 +2860,7 @@ async function loadSettingsApps() {
     const tdG = document.createElement('td'); tdG.append(inp, save);
     // token cell
     const tdT = stCell(a.hash === null ? 'none' : a.hash + '...');
-    if (a.hash === null) tdT.style.color = '#6b727e';
+    if (a.hash === null) tdT.style.color = cssVar('--subtle');
     // actions
     const pc = document.createElement('button');
     pc.className = 'sBtn'; pc.textContent = 'Pairing code';

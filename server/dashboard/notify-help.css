@@ -1,12 +1,11 @@
-  body { background: #16181d; color: #d4d7dd; margin: 0 auto; max-width: 720px;
+  body { background: #1e252f; color: #cad5dd; margin: 0 auto; max-width: 720px;
          padding: 32px 20px 64px;
-         font: 14px/1.7 -apple-system, "Segoe UI", Roboto, sans-serif; }
-  h1 { font-size: 20px; letter-spacing: .03em; }
-  h2 { font-size: 16px; margin-top: 32px; border-bottom: 1px solid #2a2e36;
+         font: 13px/1.7 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+  h1 { font-size: 18px; }
+  h2 { font-size: 14px; margin-top: 32px; border-bottom: 1px solid #38414e;
        padding-bottom: 6px; }
   ol { padding-left: 22px; }
   li { margin: 6px 0; }
-  code { background: #23262d; border-radius: 4px; padding: 1px 6px;
-         font: 12px ui-monospace, "SF Mono", Menlo, monospace; }
-  a { color: #79b8ff; }
-  .muted { color: #7d838e; font-size: 13px; }
+  code { background: #151c26; padding: 1px 6px; font: inherit; font-size: 12px; overflow-wrap: anywhere; }
+  a { color: #97c9e1; }
+  .muted { color: #8d99a8; font-size: 12px; }
