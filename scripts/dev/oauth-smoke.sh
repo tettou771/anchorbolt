@@ -26,6 +26,9 @@
 #      names in the log and the CLI; a wrong --data; lock files; many
 #      refreshes of one token inside its grace; the cap of the access tokens;
 #      no agent token for an invalid app id
+#      (each refresh is flushed, so j11-j15, which have to fit many of them in
+#      a grace of 3 s, use a server with its data in memory on Linux, /dev/shm;
+#      on a disk a check whose refreshes did not fit is skipped)
 #
 #   scripts/dev/oauth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -80,6 +83,7 @@ check() {  # $1 = text, rest = command; PASS when it succeeds
 }
 cleanup() {
     ab_cleanup_children || return 1
+    ab_data_cleanup
     if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "$T"; fi
 }
 
@@ -886,7 +890,8 @@ for i in range(times):
     c.close()
     elapsed = time.monotonic() - started
     if times == 32 and elapsed > 3:
-        sys.exit("precondition: 32 refreshes took %.3fs > grace" % elapsed)
+        print("precondition: 32 refreshes took %.3fs > grace" % elapsed, file=sys.stderr)
+        sys.exit(3)
     if r.status != 200:
         sys.exit("rotation %d: HTTP %d" % (i, r.status))
     token = body["refresh_token"]
@@ -913,10 +918,25 @@ check "j3 the first refresh token used again: invalid_grant" error_is 400 invali
 check "j3b ...and the grant is over" eval 'mcp_dead "$AT" && { refresh "$RT" "$C1"; error_is 400 invalid_grant; } && ! stored "$GRANT"'
 
 # Many refreshes of one token inside its grace: two processes that share a
-# login, replies that got lost.
+# login, replies that got lost. A server of their own (see the top): j1 above
+# needs a disk's pace, a grant replaces at most 32 tokens within one grace.
+stop_serve
+DATA3=$DATA CLIENT3=$C1
+ab_data_dir oauth "$T/data-grace" || exit 2
+DATA=$AB_DATA
+OAUTH=$DATA/state/oauth.json
+mkdir -p "$DATA/config"
+GRACE_ADMIN=$(new_op root --role admin)
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_GRACE_SEC=3 --
+login "$GRACE_ADMIN" "$T/grace"
+new_client one; C1=$CLIENT
 cat > "$T/again.py" <<'EOF'
 import http.client, json, sys, threading, time, urllib.parse
 port, token, client, how, times = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+in_memory = bool(sys.argv[6])
+def did_not_fit(why):
+    print("precondition: " + why, file=sys.stderr)
+    sys.exit(3)
 def post(path, body, headers):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     c.request("POST", path, body, headers)
@@ -935,7 +955,7 @@ def alive(at):
 def within_grace(started, n):
     elapsed = time.monotonic() - started
     if elapsed > 3:
-        sys.exit("precondition: %d refreshes took %.3fs > grace" % (n, elapsed))
+        did_not_fit("%d refreshes took %.3fs > grace" % (n, elapsed))
 out = []
 started = time.monotonic()
 if how == "pairs":       # each token twice, on with the second reply
@@ -943,7 +963,8 @@ if how == "pairs":       # each token twice, on with the second reply
         pair_started = time.monotonic()
         out = [refresh(token), refresh(token)]
         within_grace(pair_started, 2)
-        within_grace(started, times * 2)
+        if in_memory:    # only j11f needs all of them in one grace
+            within_grace(started, times * 2)
         if any("error" in o for o in out):
             sys.exit("pair %d: refresh failed" % i)
         token = out[1]["refresh_token"]
@@ -953,7 +974,7 @@ elif how == "parallel":
     for t in threads: t.join()
     busy = sum(o.get("error") == 503 for o in out)
     if busy:
-        sys.exit("precondition: lock wait exceeded under load (%d HTTP 503 replies)" % busy)
+        did_not_fit("lock wait exceeded under load (%d HTTP 503 replies)" % busy)
     within_grace(started, times)
 else:                    # one after the other
     out = [refresh(token) for _ in range(times)]
@@ -962,20 +983,38 @@ good = [o for o in out if "error" not in o]
 live = "".join("1" if alive(o["access_token"]) else "0" for o in good)
 print(len(good), live or "-", len({o["refresh_token"] for o in good}), good[-1]["refresh_token"] if good else "-")
 EOF
-again() {
-    if ! python3 -I "$T/again.py" "$PORT" "$RT" "$C1" "$@" > "$T/again.token" 2> "$T/again.err"; then
-        result FAIL "$(cat "$T/again.err")"; exit 1
-    fi
-    read -r OK LIVE NEXT RT < "$T/again.token"
+again() {  # false when the refreshes did not fit in the grace on a disk; LATE = why
+    local rc
+    python3 -I "$T/again.py" "$PORT" "$RT" "$C1" "$1" "$2" "$AB_DATA_MEMORY" > "$T/again.token" 2> "$T/again.err"; rc=$?
+    fitted "$rc" "$T/again.err" || return 1
+    read -r OK LIVE NEXT RT < "$T/again.token" || { result FAIL "precondition: no result of the refreshes ($1 $2)"; exit 1; }
 }
+fitted() {  # $1 = exit code, $2 = its stderr, $3 = check
+    [ "$1" != 0 ] || return 0
+    LATE=$(cat "$2")
+    [ "$1" != 3 ] || [ -n "$AB_DATA_MEMORY" ] || return 1
+    result FAIL "${3:+$3 }$LATE"; exit 1
+}
+late() {  # a skip is for a disk only
+    [ -z "$AB_DATA_MEMORY" ] || { result FAIL "$1: skipped with the data in memory"; exit 1; }
+    result SKIP "$1: $LATE (the data directory is on a disk)"
+}
+fresh() { connect "$T/grace" root "$C1" read; GRANT=$(newest); }   # a login of its own
 ones() { printf '1%.0s' $(seq "$1"); }
-connect "$T/root" root "$C1" read; GRANT=$(newest)
-again pairs 40
-check "j11 40 times two refreshes of one token: the login lives" eval 'is "$OK" 2 && is "$LIVE" 11'
-again series 2
-check "j11b ...then one token twice inside its grace: both work" eval 'is "$OK" 2 && is "$LIVE" 11 && is "$NEXT" 1'
-check "j11f ...every replaced one has a salt of its own" is \
-    "$(jq --arg i "$GRANT" '[.grants[$i].refreshTokens[] | select(has("used")) | .salt] | length >= 32 and length == (unique | length)' "$OAUTH")" true
+fresh
+PAIRS_AT=$(ab_date now ms)
+WHAT="j11 40 times two refreshes of one token: the login lives"
+if again pairs 40; then check "$WHAT" eval 'is "$OK" 2 && is "$LIVE" 11'
+else late "$WHAT"; fresh; fi
+WHAT="j11b ...then one token twice inside its grace: both work"
+if again series 2; then check "$WHAT" eval 'is "$OK" 2 && is "$LIVE" 11 && is "$NEXT" 1'
+else late "$WHAT"; fresh; fi
+PAIRS_MS=$(( $(ab_date now ms) - PAIRS_AT ))
+WHAT="j11f ...every replaced one has a salt of its own"
+if [ -n "$AB_DATA_MEMORY" ] || [ "$PAIRS_MS" -le 3000 ]; then
+    check "$WHAT" is \
+        "$(jq --arg i "$GRANT" '[.grants[$i].refreshTokens[] | select(has("used")) | .salt] | length >= 32 and length == (unique | length)' "$OAUTH")" true
+else LATE="precondition: the refreshes took $PAIRS_MS ms > grace"; late "$WHAT"; fi
 check "j11c ...no unused token is left behind" is \
     "$(jq --arg i "$GRANT" '[.grants[$i].refreshTokens[] | select(has("used") | not)] | length' "$OAUTH")" 1
 sleep 4
@@ -985,26 +1024,28 @@ refresh "$RT" "$C1"; is "$CODE" 200 || result FAIL "j11: refresh: $CODE"; take_t
 sleep 4
 refresh "$NEW" "$C1"
 check "j11d ...one used again after the grace still ends the login" eval 'error_is 400 invalid_grant && mcp_dead "$AT" && ! stored "$GRANT"'
-connect "$T/root" root "$C1" read; GRANT=$(newest)
-if ! python3 -I "$T/rotate.py" "$PORT" "$RT" "$C1" 32 > "$T/rotate.token" 2> "$T/rotate.err"; then
-    result FAIL "j14 $(cat "$T/rotate.err")"; exit 1
-fi
-read -r RT AT < "$T/rotate.token"
-OLD=$RT; refresh "$RT" "$C1"
-check "j14 32 tokens replaced within one grace: the current one stays" eval \
-    'is "$CODE" 200 && is "$(j .refresh_token)" "$OLD" && mcp_ok "$(j .access_token)"'
+fresh
+WHAT="j14 32 tokens replaced within one grace: the current one stays"
+python3 -I "$T/rotate.py" "$PORT" "$RT" "$C1" 32 > "$T/rotate.token" 2> "$T/rotate.err"; RC=$?
+if fitted "$RC" "$T/rotate.err" j14; then
+    read -r RT AT < "$T/rotate.token"
+    OLD=$RT; refresh "$RT" "$C1"
+    check "$WHAT" eval 'is "$CODE" 200 && is "$(j .refresh_token)" "$OLD" && mcp_ok "$(j .access_token)"'
+else late "$WHAT"; fresh; OLD=$RT; fi
 sleep 4
 refresh "$RT" "$C1"; take_tokens
 check "j14b ...and is replaced again after it" eval 'is "$CODE" 200 && [ "$RT" != "$OLD" ] && mcp_ok "$AT"'
 
-connect "$T/root" root "$C1" read; GRANT=$(newest); EARLY=$RT
-again parallel 40
-check "j12 40 refreshes of one token at once: all work, one next token" eval \
-    'is "$OK" 40 && is "$LIVE" "$(ones 40)" && is "$NEXT" 1 && stored "$GRANT"'
+fresh; EARLY=$RT
+WHAT="j12 40 refreshes of one token at once: all work, one next token"
+if again parallel 40; then
+    check "$WHAT" eval 'is "$OK" 40 && is "$LIVE" "$(ones 40)" && is "$NEXT" 1 && stored "$GRANT"'
+else late "$WHAT"; fresh; EARLY=$RT; fi
 sleep 4
-again series 150
-check "j13 150 access tokens at once: the last 128 work, the first ones do not" eval \
-    'is "$OK" 150 && is "$LIVE" "$(printf "0%.0s" $(seq 22))$(ones 128)"'
+WHAT="j13 150 access tokens at once: the last 128 work, the first ones do not"
+if again series 150; then
+    check "$WHAT" eval 'is "$OK" 150 && is "$LIVE" "$(printf "0%.0s" $(seq 22))$(ones 128)"'
+else late "$WHAT"; fresh; EARLY=$RT; refresh "$RT" "$C1"; fi
 sleep 4
 refresh "$EARLY" "$C1"
 check "j12b the token of j12 after its grace ends the login" eval 'error_is 400 invalid_grant && ! stored "$GRANT"'
@@ -1014,19 +1055,29 @@ check "j12b the token of j12 after its grace ends the login" eval 'error_is 400 
 later() {   # later SECONDS
     jq --argjson s "$1" '(.clients[] | (.created, .idleSince | numbers)) += $s |
         (.grants[] | (.created, .lastUsed, (.accessTokens[], .refreshTokens[]).expires,
-                      (.refreshTokens[].used | numbers))) += $s' "$OAUTH" > "$OAUTH.new" && mv "$OAUTH.new" "$OAUTH"
+                      (.refreshTokens[].used | numbers))) += $s' "$OAUTH" > "$OAUTH.new" && mv "$OAUTH.new" "$OAUTH" ||
+        { result FAIL "precondition: j15 the times of oauth.json could not be changed"; exit 1; }
 }
-connect "$T/root" root "$C1" read; GRANT=$(newest); OLD=$RT
-again series 100
-later 31536000
-again series 100
-check "j15 the clock set back a year: 100 new access tokens all work" eval 'is "$OK" 100 && is "$LIVE" "$(ones 100)"'
+fresh; OLD=$RT
+WHAT="j15 the clock set back a year: 100 new access tokens all work"
+if again series 100 && later 31536000 && again series 100; then
+    check "$WHAT" eval 'is "$OK" 100 && is "$LIVE" "$(ones 100)"'
+else
+    late "$WHAT"; fresh; OLD=$RT; refresh "$RT" "$C1"; take_tokens
+    later 31536000
+    refresh "$RT" "$C1"
+fi
 check "j15b ...no time in the file is later than it can be now" is \
     "$(jq '(now + 1) as $n | [(.clients[] | .created, .idleSince // 0), (.grants[] | .created, .lastUsed,
         (.accessTokens[].expires - 3600), (.refreshTokens[] | .expires - 2592000, .used // 0))] | max <= $n' "$OAUTH")" true
 sleep 4
 refresh "$OLD" "$C1"
 check "j15c ...and a replaced token has no more than its grace" eval 'error_is 400 invalid_grant && ! stored "$GRANT"'
+
+stop_serve
+DATA=$DATA3 C1=$CLIENT3
+OAUTH=$DATA/state/oauth.json
+serve "$DATA" ANCHORBOLT_TEST_OAUTH_GRACE_SEC=3 --
 
 # Nobody comes for a while: serve takes the salts out by itself, and then leaves
 # the file alone.
