@@ -7,6 +7,7 @@
 // =============================================================================
 
 #include "ConfigKeys.h"
+#include "LogFolder.h"
 #include <TrussC.h>
 #include "RemoteRefusal.h"
 #include "Start.h"
@@ -255,6 +256,7 @@ int main(int argc, char* argv[]) {
         if (cmd == "deny-selftest") return startimpl::cmdDenySelftest(rest);
         if (cmd == "environment-selftest") return startimpl::cmdEnvironmentSelftest(rest);
         if (cmd == "config-selftest") return startimpl::cmdConfigSelftest(rest);
+        if (cmd == "log-folder-selftest") return startimpl::cmdLogFolderSelftest(rest);
         // Not in the help: reading odd MCP replies from the app.
         if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
         // Not in the help: durable record sequences and restart gaps.

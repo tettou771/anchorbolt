@@ -449,8 +449,11 @@ protected from the local pruner regardless of age.
 
 A `--log-dir` (config `log.dir`) belongs to one app: it holds the app's and the
 supervisor's daily log files, the position of what has been sent
-(`push-cursor.json`), and the records not yet sent (`spool/`), so with several
-apps on one machine, give each a directory of its own.
+(`push-cursor.json`), the records not yet sent (`spool/`), `in-use.lock`
+(held while `start` runs), and `last-user.json` (the app that used the folder
+last), so with several apps on one machine, give each a directory of its own.
+When a log folder is used by another app, `start` warns on the console, in the
+supervisor log, and in a `note` event when connected to a fleet server.
 
 **Chained position.** Each batch covers a byte range `[start, end)` of one
 daily file and names the position it continues from: `prev` = `(file, end)` of

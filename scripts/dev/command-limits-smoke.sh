@@ -45,6 +45,9 @@
 #      Update/reboot children receive neither token; only the app gets its MCP
 #      token, including with --no-disk, and start's requests authenticate with it.
 #   7. A reboot command that hangs is ended; one that is not permitted says so.
+#   8. Log folders shared in turn or concurrently warn once per start on the
+#      console, in the supervisor log and as a note; both apps keep reporting.
+#      The default folder also warns when a local binary and a fleet id coincide.
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
@@ -185,7 +188,7 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     [ "${VENUE_TOKEN_ENV:-0}" = 1 ] || set -- --token "$TOKEN" "$@"
     if [ "${VENUE_NO_DISK:-0}" = 1 ]; then
         set -- --no-disk "$@"
-    else
+    elif [ "${VENUE_DEFAULT_LOG_DIR:-0}" != 1 ]; then
         set -- --log-dir "$VLOG" "$@"
     fi
     (
@@ -1709,6 +1712,142 @@ r=$(cmd '{"action":"reboot"}')
 check "7b. Access denied uses the platform's failure text" jq -e --arg text "$reboot_failure_expected" '.ok == false and .error == $text' <<<"$r"
 check "7b. app returns after permission failure" wait_app "$old"
 stop_venue
+stop_serve
+
+log "8. log folders shared by different apps"
+DATA=$T/data-log-folders
+VLOG=$T/venue-log-folders
+TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN" ] || { result FAIL "log-folder token minting failed"; exit 1; }
+TOKEN_B=$("$SBIN" token agent new smoke-b --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$TOKEN_B" ] || { result FAIL "log-folder second token minting failed"; exit 1; }
+VENUE_APP=$T/app/mcpapp
+VENUE_START_DIR=$T/app
+rm -f "$T/app/anchorbolt.json" "$T/app-b/anchorbolt.json"
+FOLDER_STATE=$XDG_STATE_HOME/anchorbolt
+if [ "$(ab_os)" = macos ]; then FOLDER_STATE=$HOME/Library/Logs/anchorbolt; fi
+FOLDER_PREFIX='this log folder is also used by another app'
+FOLDER_MIXED='; the records and logs of the two are mixed in it and on the fleet server they are sent to. '
+FOLDER_OWN='Give every app a --log-dir of its own'
+FOLDER_DEFAULT='Without --log-dir the folder is named after the app id, or after the binary when no fleet server is set: give one of the two a --log-dir of its own'
+folder_user() {  # state folder for a saved executable path; never print identity contents
+    local file
+    for file in "$FOLDER_STATE"/mcpapp-*/anchorbolt.token.json; do
+        if jq -e --arg path "$1" '.path == $path' "$file" >/dev/null 2>&1; then
+            basename "$(dirname "$file")"
+            return 0
+        fi
+    done
+    return 1
+}
+folder_lines() {  # console file or supervisor log folder, text, expected count
+    python3 -I - "$1" "$2" "$3" <<'PYLINES'
+from pathlib import Path
+import sys
+path, text, expected = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+files = sorted(path.glob("anchorbolt-*.log")) if path.is_dir() else [path]
+count = sum(text in line for p in files for line in p.read_text(errors="replace").splitlines())
+sys.exit(0 if count == expected else 1)
+PYLINES
+}
+# Notes are counted by their text: with a shared folder the note of one app can
+# also arrive under the other one, like every other record.
+folder_notes() {  # id, count, text
+    curl -sf --max-time 2 "$URL/api/alert/$1" |
+        jq -e --argjson count "$2" --arg text "$3" '
+            [.alerts[] | select(.event == "note" and (.text | contains($text)))] | length == $count' >/dev/null
+}
+folder_check() {  # label, console file, this start's count, total log count, id, notes with text, text
+    local label=$1 output=$2 count=$3 logs=$4 id=$5 notes=$6 text=$7
+    check "$label: console count" folder_lines "$output" "$FOLDER_PREFIX" "$count"
+    check "$label: supervisor log count" folder_lines "$VLOG" "$FOLDER_PREFIX" "$logs"
+    if [ "$count" = 1 ]; then
+        check "$label: console text" folder_lines "$output" "$text" 1
+        check "$label: supervisor log text" folder_lines "$VLOG" "$text" 1
+    fi
+    check "$label: notes reach server" ab_wait_until 30 folder_notes "$id" "$notes" "$text"
+    sleep 3
+    check "$label: notes stay at expected count" folder_notes "$id" "$notes" "$text"
+}
+folder_start_a() {
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok"
+}
+folder_start_b() {
+    rm -f "$T/b-app.pid"
+    (cd "$T/app-b" && APP_PIDFILE=$T/b-app.pid APP_CALLS=$T/b-calls \
+        ANCHORBOLT_REBOOT_CMD=$T/reboot-b exec "$BIN" start -p "$T/app-b/mcpapp" \
+        --server "$URL" --token "$TOKEN_B" --port "$OTHER_MCP_PORT" --watchdog-timeout 3 \
+        --no-screenshots --log-dir "$VLOG") > "$T/start-b.log" 2>&1 &
+    B_PID=$!; ab_track_pid "$B_PID"
+    echo "$B_PID" > "$T/start-b.pid"
+    ab_wait_until 30 b_ready || { result FAIL "log-folder B did not connect"; exit 1; }
+}
+folder_stop_b() {
+    kill -TERM "$B_PID" 2>/dev/null
+    ab_wait_or_fail "$B_PID" 20; wait "$B_PID" 2>/dev/null; B_PID=
+}
+start_serve
+for round in 1 2; do
+    folder_start_a
+    folder_check "8a. A start $round" "$T/start.log" 0 0 smoke 0 "$FOLDER_PREFIX"
+    stop_venue
+    check "8a. A stop $round: no delayed note" folder_notes smoke 0 "$FOLDER_PREFIX"
+done
+FOLDER_A=$(folder_user "$VENUE_APP") || { result FAIL "A state folder missing"; exit 1; }
+FOLDER_TEXT_A="$FOLDER_PREFIX ($FOLDER_A)$FOLDER_MIXED$FOLDER_OWN"
+folder_start_b
+folder_check "8b. B after A" "$T/start-b.log" 1 1 smoke-b 1 "$FOLDER_TEXT_A"
+FOLDER_B=$(folder_user "$T/app-b/mcpapp") || { result FAIL "B state folder missing"; exit 1; }
+check "8b. last-user rewritten to B" jq -e --arg user "$FOLDER_B" '.user == $user' "$VLOG/last-user.json"
+folder_stop_b
+folder_start_b
+folder_check "8b. B again" "$T/start-b.log" 0 1 smoke-b 1 "$FOLDER_TEXT_A"
+
+FOLDER_TEXT_B="$FOLDER_PREFIX ($FOLDER_B)$FOLDER_MIXED$FOLDER_OWN"
+folder_start_a
+folder_check "8c. A while B runs" "$T/start.log" 1 2 smoke 1 "$FOLDER_TEXT_B"
+check "8c. warned A reports health" token_venue_live
+check "8c. B still reports health" b_ready
+stop_venue
+FOLDER_TEXT_BUSY="$FOLDER_PREFIX$FOLDER_MIXED$FOLDER_OWN"
+folder_start_a
+folder_check "8c. A again while B runs" "$T/start.log" 1 3 smoke 1 "$FOLDER_TEXT_BUSY"
+check "8c. named A note remains single" folder_notes smoke 1 "$FOLDER_TEXT_B"
+if [ -d "/proc/$(app_pid)/fd" ]; then
+    check "8c. the app does not hold the lock" eval '! ls -l "/proc/$(app_pid)/fd" | grep -q in-use.lock'
+    check "8c. ...start does" eval 'ls -l "/proc/$B_PID/fd" | grep -q in-use.lock'
+else
+    result SKIP "8c. who holds the lock (needs /proc)"
+fi
+check "8d. both supervisors still run" eval 'kill -0 "$START_PID" && kill -0 "$B_PID"'
+check "8d. A reported while warned" token_venue_live
+check "8d. B reported while warned" b_ready
+stop_venue
+folder_stop_b
+check "8d. A notes after stopping" folder_notes smoke 1 "$FOLDER_TEXT_BUSY"
+check "8d. B note after stopping" folder_notes smoke-b 1 "$FOLDER_TEXT_A"
+check "8d. supervisor log after stopping" folder_lines "$VLOG" "$FOLDER_PREFIX" 3
+
+# The local binary name and A's fleet id both select the platform's smoke folder.
+mkdir -p "$T/folder-local"
+cp "$VENUE_APP" "$T/folder-local/smoke"
+VLOG=$FOLDER_STATE/smoke
+rm -f "$T/app.pid"
+(cd "$T/folder-local" && exec "$BIN" start -p "$T/folder-local/smoke" \
+    --no-server --port "$MCP_PORT" --watchdog-timeout 3 --no-screenshots) > "$T/start-local.log" 2>&1 &
+START_PID=$!; ab_track_pid "$START_PID"
+check "8e. local binary starts" wait_app
+stop_venue
+folder_check "8e. local binary" "$T/start-local.log" 0 0 smoke 0 "$FOLDER_DEFAULT"
+FOLDER_LOCAL=$(jq -er '.user' "$VLOG/last-user.json")
+check "8e. local user's state folder exists" test -f "$FOLDER_STATE/$FOLDER_LOCAL/supervisor.lock"
+FOLDER_TEXT_DEFAULT="$FOLDER_PREFIX ($FOLDER_LOCAL)$FOLDER_MIXED$FOLDER_DEFAULT"
+VENUE_DEFAULT_LOG_DIR=1 folder_start_a
+folder_check "8e. fleet A without --log-dir" "$T/start.log" 1 1 smoke 1 "$FOLDER_TEXT_DEFAULT"
+check "8e. warned A reports health" token_venue_live
+stop_venue
+check "8e. note remains single after stopping" folder_notes smoke 1 "$FOLDER_TEXT_DEFAULT"
 stop_serve
 
 echo
