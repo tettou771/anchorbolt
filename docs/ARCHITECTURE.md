@@ -159,7 +159,7 @@ dead server, a dropped network, an AnchorBolt restart or a reboot loses
 nothing — the records go out when the server is reachable again:
 
 ```
-<log dir>/spool/
+<log folder>/spool/
 ├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?} — identity + confirmed position + reservation
 ├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
@@ -269,7 +269,7 @@ heartbeats, events and smaller images are not delayed. An image held for an hour
 refused with at least five tries in that time and once more itself, is
 [given up](PROTOCOL.md#omitted-images): the server is told that it exists but
 does not come, and the JPEG moves to
-`<log dir>/spool/undelivered/<date>-<time>-<thumb or image name>-<seq>.jpg`
+`<log folder>/spool/undelivered/<date>-<time>-<thumb or image name>-<seq>.jpg`
 (the time the image was made, venue local time). It stays there after the server
 settled the record, until the spool's rules remove it: older than `--spool-keep` by
 the venue's clock (the file's modification time, which is when the image was made),
@@ -447,13 +447,46 @@ cursor. Semantics are **at-least-once**: an in-flight batch is frozen and
 resent byte-for-byte until it is confirmed. Files not yet confirmed are
 protected from the local pruner regardless of age.
 
-A `--log-dir` (config `log.dir`) belongs to one app: it holds the app's and the
-supervisor's daily log files, the position of what has been sent
-(`push-cursor.json`), the records not yet sent (`spool/`), `in-use.lock`
-(held while `start` runs), and `last-user.json` (the app that used the folder
-last), so with several apps on one machine, give each a directory of its own.
-When a log folder is used by another app, `start` warns on the console, in the
-supervisor log, and in a `note` event when connected to a fleet server.
+<a id="log-folders"></a>**Log folders.** Every app has a log folder of its own, and so has every token or
+server it is started with:
+
+```
+<state dir>/<binary>-<hash>/      the binary's name and a hash of its path
+    anchorbolt.token.json  supervisor.lock  inbox/  mcp-token  last-log-folder.json
+    logs/                         the first token and server
+        mark.json                 whose content this is: hashes of the server and the token, and the app id
+        in-use.lock               held while `start` runs
+        app-<day>.log  anchorbolt-<day>.log
+        push-cursor.json          the position of what has been sent
+        spool/                    records not yet sent
+    logs-2/                       the same, for another token or another server
+    logs-local/                   starts without a fleet server
+```
+
+With `--log-dir <dir>` (config `log.dir`) the `logs*` folders are in
+`<dir>/<binary>-<hash>/`; the rest stays in the state directory. So several apps can
+share one `--log-dir`.
+
+- `start` takes the folder whose mark names exactly its server and token, and makes
+  a new one, with the next number, when there is none. What was not sent yet stays
+  in the older folder and goes out when that token is used again.
+- A folder that another `start` is using is passed over. A folder without a readable
+  mark is never used, and its number is not used again.
+- The first log batch from a new folder is a reset (see below): the server's position
+  is one in another folder's file, which can have the same name. The same goes for a
+  start that comes back to a folder after another one has sent in between
+  (`last-log-folder.json` tells): both logs continue at that folder's own position.
+- When no folder can be made below `--log-dir` (it belongs to another user, the disk
+  is full), the logs of this run go to the state directory; when that is not possible
+  either, they are kept in memory as with `--no-disk`. `start` says so on the console
+  and in the supervisor log, and in a `note` event.
+- In the state directory the folders are readable by their owner only. Below a
+  `--log-dir` who may enter `<dir>` can read the app's log files; `spool/`, `mark.json`,
+  `push-cursor.json` and `in-use.lock` are the owner's alone.
+- The log folders of version 0.16.0 and older (`<state dir>/<app id>/`, or the files
+  directly in `<dir>`) are left as they are: not read, not sent, not deleted.
+
+`anchorbolt where` lists the log folders in the state directory with their app ids.
 
 **Chained position.** Each batch covers a byte range `[start, end)` of one
 daily file and names the position it continues from: `prev` = `(file, end)` of

@@ -80,7 +80,7 @@ venue から報告するもののうち、ログ以外はすべて**記録（rec
 **venue は先に spool に書く。** 記録にはそれぞれ sequence number と、venue で作られた時刻が付き、送る*前に*ログディレクトリの spool（`spool/`）に書かれます。サーバーが保存したか済みにしたことを確認したら消します（[records](PROTOCOL.ja.md#post-apivapprecords)）。だから、サーバーが落ちても、ネットワークが切れても、AnchorBolt やマシンを再起動しても、何も失われません——サーバーに届くようになったら送られます：
 
 ```
-<ログディレクトリ>/spool/
+<log folder>/spool/
 ├── spool.json                  # {"id": <ランダム>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?} — 識別子と確認済みの位置と予約
 ├── rec-0000000000000001.jsonl  # 1行に1記録：{"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   1 MiB か1時間ごとに新しい segment
@@ -102,7 +102,7 @@ seq は1000件ずつのブロックで使います。`spool.json` は今のブ�
 
 **新しいものを先に。** 送信は専用のスレッドで行います。リクエストのたびに、直近10分の記録のうちサーバーがまだ持っていないものを探し、それを先に（ハートビートとイベントを画像より先に、それぞれ古い順に）送ります。バックログ——それより古い記録を順番に——は、残りの時間でログのバッチと交互に送ります。だから長い断の後でも、ダッシュボードの現在の状態と新しいイベントは数秒で届き、バックログはその後ろで流れます。サーバーが位置を1つではなく、sequence の範囲の集合で持つのはこのためです。1件だけでもサーバーや proxy に大きすぎると断られる（413）記録——body の上限の小さい proxy の後ろの大きな status image など——は spool に残して後でまた試し、他の記録は送り続けます（この process からサーバーがそれより小さいリクエストを受け取っている時。そうでなければ、ログの 413 と同じく全部を1分待たせ、その大きさを忘れます。次に通ったリクエストで測り直すので、proxy の上限が下がった後でも、その記録は次の試しで保留されます）。
 
-<a id="images-too-large-for-the-path"></a>**通り道に大きすぎる画像。** 通り道がある大きさの画像を断っている間、venue は同じ大きさ以上の画像を全部保留し、一番小さい1枚をときどき試します（60秒後、10分まで倍々）。ハートビート、イベント、それより小さい画像は遅れません。1時間保留され、その間に5回以上断られ、最後にその画像自身も断られたら[諦めます](PROTOCOL.ja.md#omitted-images)：サーバーには「在るが届けない」と伝え、JPEG は `<ログディレクトリ>/spool/undelivered/<日付>-<時刻>-<thumb か画像の名前>-<seq>.jpg`（画像を作った時刻、venue のローカル時刻）に移します。サーバーがその記録を済みにした後も残り、消すのは spool の決まりだけです：venue の時計で `--spool-keep` より古くなった時（file の更新時刻 = 画像を作った時刻）、または spool が `--spool-max-mb` を超えている間、古い順に（まだ送っていない記録より先に消します）。`--no-disk` では何も残りません。諦めた画像は、後で通り道が大きい body を通すようになっても、もう送りません。必要なら venue からコピーしてください。
+<a id="images-too-large-for-the-path"></a>**通り道に大きすぎる画像。** 通り道がある大きさの画像を断っている間、venue は同じ大きさ以上の画像を全部保留し、一番小さい1枚をときどき試します（60秒後、10分まで倍々）。ハートビート、イベント、それより小さい画像は遅れません。1時間保留され、その間に5回以上断られ、最後にその画像自身も断られたら[諦めます](PROTOCOL.ja.md#omitted-images)：サーバーには「在るが届けない」と伝え、JPEG は `<log folder>/spool/undelivered/<日付>-<時刻>-<thumb か画像の名前>-<seq>.jpg`（画像を作った時刻、venue のローカル時刻）に移します。サーバーがその記録を済みにした後も残り、消すのは spool の決まりだけです：venue の時計で `--spool-keep` より古くなった時（file の更新時刻 = 画像を作った時刻）、または spool が `--spool-max-mb` を超えている間、古い順に（まだ送っていない記録より先に消します）。`--no-disk` では何も残りません。諦めた画像は、後で通り道が大きい body を通すようになっても、もう送りません。必要なら venue からコピーしてください。
 
 最初の1枚を諦めた時、`alert` が1つ出ます：「images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: 0.4 MB); check the body limit of the proxy in front of it. They are kept in spool/undelivered in the venue's log directory」。event に書く場所はこれだけで、path の全体は venue のログにあります。諦める前に spool の日数か大きさの上限が保留中の画像を消した時は、その画像の file は残らず、同じ `alert` が代わりにそう言います（「The spool limit is removing them before they are given up, so no file is kept」）。デフォルトの 500 MB は、1.5 MB の画像で約330枚ぶんです（spool のほかの中身の分だけ減ります）。`start` が開いた時にもう上限を超えていた spool から消えた画像では、この alert は出ません。届かなかった記録を数えるサーバーの `note` には入ります。続いている間は、venue を再起動しても、多くて1日に1つの `note` が、あと何枚あったかを言います。その大きさの画像が通った時か、画像が通っていて、保留が1枚も無く、1日のあいだ1枚も諦めていない時に、`note`「images are reaching the server again」が出ます。その後また起きれば、新しい `alert` が出ます。この状態は `push-cursor.json`（`oversize`）に置くので、`--no-disk` では再起動の後にもう1度 alert が出る事があります。再起動すると、画像は1時間を最初から待ちます。待つ画像は多くて約1,024枚です：それより多い間は、一番古い物から、1時間と5回の拒否を待たずに、すぐ最後の試しをします。だから、画像をたくさん作るアプリでは、短い間断られただけでも諦める画像が出る事があります。それも、通り道が戻った後に送り直す事はなく、file は上のとおり残ります。待っている画像は1枚がサーバーの[離れた範囲](PROTOCOL.ja.md#separate-ranges)1つになるので、こういう通り道の後ろのアプリが使うのは 4,096 のうち約1,040です。最後の試しが追いつく間の数です（サーバーが受け取ったリクエスト1回につき16枚まで。3秒ごとのポーリングで1秒に約5枚）。
 
@@ -142,7 +142,31 @@ drain はメッセージのシンボリックリンクをたどりません。�
 
 ローカルの日次ファイルが、そのままスプールです。永続化されたカーソル（`push-cursor.json`）が、サーバーがどこまで受信を*確認*したかを記録し、200 が返ったときだけ前進します。だから、ネットワーク断も、AnchorBolt の再起動も、マシンの再起動さえも、何一つ失いません——再接続時には、カーソルから未送分がまとめて送られます。セマンティクスは**at-least-once（少なくとも1回）**です：送信中のバッチは確認されるまで凍結され、バイト単位でそのまま再送されます。まだ受信確認されていないファイルは、その古さに関わらずローカルの間引き処理から保護されます。
 
-`--log-dir`（設定では `log.dir`）は1つのアプリのものです：アプリとスーパーバイザーの日ごとのログファイル、どこまで送ったかの位置（`push-cursor.json`）、まだ送っていない記録（`spool/`）、`in-use.lock`（`start` が動いている間保持するロック）、`last-user.json`（最後にそのディレクトリを使ったアプリ）が入るので、1台のマシンに複数のアプリがある時は、アプリごとに別のディレクトリを指定してください。ログディレクトリが別のアプリにも使われている時は、`start` がコンソールとスーパーバイザーのログで警告し、フリートサーバーにつながっていれば `note` イベントでも知らせます。
+<a id="log-folders"></a>**log folder。** log folder はアプリごとに別で、同じアプリでも、起動に使う token か server が違えば別です：
+
+```
+<state dir>/<binary>-<hash>/      binary の名前と、その path の hash
+    anchorbolt.token.json  supervisor.lock  inbox/  mcp-token  last-log-folder.json
+    logs/                         最初の token と server
+        mark.json                 誰の中身か：server と token の hash、app id
+        in-use.lock               `start` が動いている間保持する lock
+        app-<day>.log  anchorbolt-<day>.log
+        push-cursor.json          どこまで送ったかの位置
+        spool/                    まだ送っていない記録
+    logs-2/                       同じ物。別の token か別の server の分
+    logs-local/                   フリートサーバーを使わない起動の分
+```
+
+`--log-dir <dir>`（設定では `log.dir`）を渡すと、`logs*` は `<dir>/<binary>-<hash>/` の中に置かれ、残りは state directory のままです。だから、1つの `--log-dir` を複数のアプリで使えます。
+
+- `start` は、mark が自分の server と token をちょうど指している folder を使い、無ければ次の番号で新しく作ります。まだ送っていなかった物は前の folder に残り、その token がまた使われた時に送られます。
+- ほかの `start` が使っている folder は飛ばします。読める mark の無い folder は使わず、その番号も使い直しません。
+- 新しい folder からの最初の log の batch は reset です（下を参照）。サーバーが持っている位置は、別の folder の、同じ名前かもしれないファイルの位置だからです。間に別の folder が送った後で前の folder に戻った時も同じで（`last-log-folder.json` で分かります）、2つの log はその folder 自身の位置から続きます。
+- `--log-dir` の下に folder を作れない時（別のユーザーの物、disk がいっぱい）は、その回の log は state directory に置きます。それもできない時は、`--no-disk` と同じようにメモリに持ちます。`start` はコンソールとスーパーバイザーのログにそう書き、`note` イベントでも知らせます。
+- state directory の folder は、持ち主だけが読めます。`--log-dir` の下では、`<dir>` に入れる人がアプリの log file を読めます。`spool/`、`mark.json`、`push-cursor.json`、`in-use.lock` は持ち主だけの物です。
+- 0.16.0 までの log folder（`<state dir>/<app id>/`、または `<dir>` の直下のファイル）はそのままです：読まず、送らず、消しません。
+
+`anchorbolt where` は、state directory の log folder を app id つきで一覧にします。
 
 **位置の連鎖。** 各バッチは1つの日次ファイルのバイト範囲 `[start, end)` を運び、どこから続くかを名乗ります：`prev` = サーバーが最後に確認したバッチの `(file, end)`（新しい日の最初のバッチなら前日のファイルとその最終サイズ、一度も送っていなければ `null`）。サーバーはアプリとソースごとに自分の位置——最後に追記したバッチの `(file, end)`——を `apps/<id>/logpos.json` に持ち、追記のたびにアトミックに書きます。だから serve を再起動しても残り、アプリのフォルダのバックアップと一緒に移動します。バッチが追記されるのは、サーバーがまだ位置を持っていないとき、`prev` がそれと一致するとき、またはバッチが `"reset": true` を持つときだけです。サーバーの位置でちょうど終わるバッチは、応答が失われたバッチの再送なので、追記し直さずに確認だけを返します。
 
