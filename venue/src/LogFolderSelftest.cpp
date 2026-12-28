@@ -19,7 +19,6 @@ struct TestFolder {
         detail::logFolderForTest = {};
 #ifndef _WIN32
         detail::logFolderStatForTest = {};
-        detail::logFolderChmodForTest = {};
 #endif
         if (!path.empty()) { error_code ec; fs::remove_all(path, ec); }
     }
@@ -303,21 +302,28 @@ int cmdLogFolderSelftest(const vector<string>&) {
             expect("replacement link refused", r.folder.empty() && r.error == "the folder of this app in it is a link");
             expect("replacement target unchanged", mode(target) == 0700 && fs::is_empty(target));
         }
-        for (bool atParent : {true, false}) {   // exchanged after it was opened: the mode still goes to the folder itself
-            auto parent = root / (atParent ? "swapped-parent" : "swapped-logs");
-            auto target = root / (atParent ? "swap-target-parent" : "swap-target-logs"), moved = root / (parent.filename().string() + "-moved");
+        for (bool atParent : {true, false}) {   // another directory of this user in the new folder's place
+            auto logDir = root / (atParent ? "open-dir-parent" : "open-dir-logs");
+            fs::create_directory(logDir);
+            chmod(logDir.c_str(), 0777);
+            auto parent = logDir / "install", target = logDir / "private", moved = logDir / "moved";
             fs::create_directory(target);
+            mode_t during = 0;
             detail::logFolderForTest = [&](Step s, const fs::path& p) {
-                if (s == Step::BeforeMode && (p == parent) == atParent && !fs::exists(moved)) {
+                if (s == (atParent ? Step::ParentCreated : Step::Created)) {
+                    during = umask(077);
+                    umask(during);
                     fs::rename(p, moved);
-                    fs::create_directory_symlink(target, p);
+                    fs::rename(target, p);
                 }
                 return true;
             };
             openLogFolder(parent, a, holder.lock, true);
             detail::logFolderForTest = {};
             holder.release();
-            expect("mode set on the opened folder only", mode(target) == 0700 && mode(moved) == 0755);
+            expect("mode of an exchanged directory unchanged", mode(atParent ? parent : parent / "logs") == 0700);
+            expect("new folder had its mode from the start", mode(moved) == 0755);
+            expect("own umask is back", during == 077);
         }
         auto linkParent = root / "linked-parent", linkTarget = root / "parent-target";
         fs::create_directory(linkTarget);
@@ -378,7 +384,8 @@ int cmdLogFolderSelftest(const vector<string>&) {
                 int probes = 0, folders = 0;
                 bool checkingLogs = false;
                 detail::logFolderForTest = [&](Step s, const fs::path& p) {
-                    if (s == Step::BeforeMode) checkingLogs = p != parent;
+                    if (s == Step::ParentCreated) checkingLogs = false;
+                    if (s == Step::BeforeRead || s == Step::Created) checkingLogs = true;
                     return true;
                 };
                 detail::logFolderStatForTest = [&](const char* what, struct stat& st) {
@@ -396,8 +403,6 @@ int cmdLogFolderSelftest(const vector<string>&) {
                         st.st_mode = (st.st_mode & ~07777) | (existingLogs && !checkingLogs ? 0755 : disk.folderMode);
                     }
                 };
-                // FAT can report success or failure for chmod while keeping a fixed mode.
-                if (disk.name == "fat") detail::logFolderChmodForTest = [] { return false; };
                 auto r = openLogFolder(parent, a, holder.lock, true);
                 holder.release();
                 expect(disk.name + " decision", r.error == disk.error &&
@@ -418,7 +423,6 @@ int cmdLogFolderSelftest(const vector<string>&) {
                         e.path().filename() == "mark.json" || e.path().filename() == "in-use.lock");
                 detail::logFolderForTest = {};
                 detail::logFolderStatForTest = {};
-                detail::logFolderChmodForTest = {};
             }
         }
         if (user != 0) {

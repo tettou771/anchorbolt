@@ -73,6 +73,22 @@ bool validMark(const Json& j) {
 bool step(detail::LogFolderStep at, const fs::path& path) {
     return !detail::logFolderForTest || detail::logFolderForTest(at, path);
 }
+// start's own umask is owner-only. A folder made below a --log-dir gets the mode
+// of the umask start was run with instead, without write for others. mkdir gives
+// it to the new folder itself, so nobody can put another one in its place first.
+// The umask belongs to the whole process, so no other thread of start may exist
+// here: a file it made meanwhile would get this umask. If one ever has to be
+// started earlier, make the folder in a child process instead.
+struct LogDirUmask {
+#ifdef _WIN32
+    explicit LogDirUmask(bool) {}
+#else
+    explicit LogDirUmask(bool below) : below(below) { if (below) own = ::umask((g_inheritedUmask & 0077) | 0022); }
+    ~LogDirUmask() { if (below) ::umask(own); }
+    bool below;
+    mode_t own = 0;
+#endif
+};
 string checkLogDirectory(const fs::path& folder, const fs::path& logDir, bool made, string& notice) {
     const string subject = "the folder of this app in it";
 #ifdef _WIN32
@@ -101,19 +117,11 @@ string checkLogDirectory(const fs::path& folder, const fs::path& logDir, bool ma
                           ? " belongs to another user" : " cannot be opened");
     }
     struct Close { int fd; ~Close() { ::close(fd); } } opened{fd};
-    step(detail::LogFolderStep::BeforeMode, folder);
-    // Work on the opened directory so a replacement link cannot change its target's mode.
-    // A set-group-ID bit inherited from --log-dir stays: it gives the files its group.
-    const mode_t wanted = 0700 | (0055 & ~g_inheritedUmask);
     struct stat st{};
     if (::fstat(fd, &st) != 0) return subject + " cannot be checked";
-    if (made && (!detail::logFolderChmodForTest || detail::logFolderChmodForTest())) {
-        ::fchmod(fd, wanted | (st.st_mode & S_ISGID));
-        if (::fstat(fd, &st) != 0) return subject + " cannot be checked";
-    }
     checkedStat("folder", st);
     if (!S_ISDIR(st.st_mode)) return subject + " is not a directory";
-    if (made && (st.st_mode & 0777) != wanted)
+    if (made && (st.st_mode & 0777) != (0700 | (0055 & ~g_inheritedUmask)))
         notice = "the mode of the log folder cannot be set on this disk";
     if (st.st_uid != geteuid() && (!haveBase || st.st_uid != base.st_uid)) {
         // Mapped users may own new files under a different uid on this disk.
@@ -184,7 +192,8 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
     try {
         if (!validMark(wanted)) return {{}, "invalid log folder identity"};
         error_code ec;
-        bool made = fs::create_directories(parent, ec);
+        bool made;
+        { LogDirUmask mode(belowLogDir); made = fs::create_directories(parent, ec); }
         if (ec) return {{}, ec.message()};
         if (!step(Step::ParentCreated, parent)) return {{}, "log folder open interrupted"};
         const auto logDir = parent.parent_path();
@@ -230,7 +239,8 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
             if (n > 1) name += "-" + to_string(n);
             auto folder = parent / name;
             if (!step(Step::BeforeCreate, folder)) return {{}, "log folder open interrupted"};
-            if (!fs::create_directory(folder, ec)) {
+            { LogDirUmask mode(belowLogDir); made = fs::create_directory(folder, ec); }
+            if (!made) {
                 if (ec) return {{}, ec.message()};
                 continue;
             }

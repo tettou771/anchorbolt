@@ -28,12 +28,11 @@ LogFolderResult openLogFolder(const std::filesystem::path& parent, const tc::Jso
 bool setLogFolderId(const std::filesystem::path& folder, const std::string& id);
 namespace detail {
 // Returning false simulates a stop; BeforeMark simulates a failed mark write.
-enum class LogFolderStep { ParentCreated, BeforeMode, BeforeCreate, Created, Locked, BeforeRead, BeforeMark, Marked };
+enum class LogFolderStep { ParentCreated, BeforeCreate, Created, Locked, BeforeRead, BeforeMark, Marked };
 inline thread_local std::function<bool(LogFolderStep, const std::filesystem::path&)> logFolderForTest;
 #ifndef _WIN32
 // The checked --log-dir, opened folder, and owner probe, respectively.
 inline thread_local std::function<void(const char* what, struct stat&)> logFolderStatForTest;
-inline thread_local std::function<bool()> logFolderChmodForTest;
 #endif
 }
 int cmdLogFolderSelftest(const std::vector<std::string>& args);
