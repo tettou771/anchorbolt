@@ -162,8 +162,8 @@ drain はメッセージのシンボリックリンクをたどりません。�
 - `start` は、mark が自分の server と token をちょうど指している folder を使い、無ければ次の番号で新しく作ります。まだ送っていなかった物は前の folder に残り、その token がまた使われた時に送られます。
 - ほかの `start` が使っている folder は飛ばします。読める mark の無い folder は使わず、その番号も使い直しません。
 - 新しい folder からの最初の log の batch は reset です（下を参照）。サーバーが持っている位置は、別の folder の、同じ名前かもしれないファイルの位置だからです。間に別の folder が送った後で前の folder に戻った時も同じで（`last-log-folder.json` で分かります）、2つの log はその folder 自身の位置から続きます。
-- `--log-dir` の下に folder を作れない時（disk がいっぱいの時など）は、その回の log は state directory に置きます。そこの `<binary>-<hash>/` かその中の `logs*` が link の時、別のユーザーの物の時、ほかの人が書き込める時も同じです（Linux と macOS。Windows では link の時だけ）。state directory にも置けない時は、`--no-disk` と同じようにメモリに持ちます。`start` はコンソールとスーパーバイザーのログにそう書き、`note` イベントでも知らせます。
-- state directory の folder は、持ち主だけが読めます。`--log-dir` の下では、アプリの log file を誰が読めるかは `start` を起動した時の umask で決まり、書き込めるのは持ち主だけです。`spool/`、`mark.json`、`push-cursor.json`、`in-use.lock` は持ち主だけの物です。
+- `--log-dir` の下に folder を作れない時（disk がいっぱいの時など）は、その回の log は state directory に置きます。そこの `<binary>-<hash>/` かその中の `logs*` が link の時や、`<dir>` そのものより守りが弱い時（別のユーザーが作った物、`<dir>` に書き込めない人が書き込める物）も同じです（Linux と macOS。Windows では link の時だけ）。誰の物かを区別できない disk（FAT の USB メモリや network share）の `--log-dir` は、そのまま使えます。state directory にも置けない時は、`--no-disk` と同じようにメモリに持ちます。`start` はコンソールとスーパーバイザーのログにそう書き、`note` イベントでも知らせます。
+- state directory の folder は、持ち主だけが読めます。`--log-dir` の下では、アプリの log file を誰が読めるかは `start` を起動した時の umask で決まり、書き込めるのは持ち主だけです（disk がそれを表せる場合）。`spool/`、`mark.json`、`push-cursor.json`、`in-use.lock` は持ち主だけの物です。
 - 0.16.0 までの log folder（`<state dir>/<app id>/`、または `<dir>` の直下のファイル）はそのままです：読まず、送らず、消しません。
 
 `anchorbolt where` は、state directory の log folder を app id つきで一覧にします。

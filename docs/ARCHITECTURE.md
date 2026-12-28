@@ -478,14 +478,16 @@ share one `--log-dir`.
   (`last-log-folder.json` tells): both logs continue at that folder's own position.
 - When no folder can be made below `--log-dir` (for example because the disk is full),
   the logs of this run go to the state directory. So they do when `<binary>-<hash>/` or
-  its `logs*` folder there is a link, belongs to another user, or can be written by
-  others (Linux and macOS; on Windows only a link counts). When the state directory is
-  not possible either, they are kept in memory as with `--no-disk`. `start` says so on
+  its `logs*` folder there is a link, or is less protected than `<dir>` itself: made by
+  another user, or writable by people who cannot write `<dir>` (Linux and macOS; on
+  Windows only a link counts). A disk that cannot say who owns what, such as a USB stick
+  with FAT or a network share, is therefore fine. When the state directory is not
+  possible either, the logs are kept in memory as with `--no-disk`. `start` says so on
   the console and in the supervisor log, and in a `note` event.
 - In the state directory the folders are readable by their owner only. Below a
   `--log-dir` the umask `start` was run with decides who can read the app's log files,
-  but only the owner can write there; `spool/`, `mark.json`, `push-cursor.json` and
-  `in-use.lock` are the owner's alone.
+  but only the owner can write there (where the disk can express that); `spool/`,
+  `mark.json`, `push-cursor.json` and `in-use.lock` are the owner's alone.
 - The log folders of version 0.16.0 and older (`<state dir>/<app id>/`, or the files
   directly in `<dir>`) are left as they are: not read, not sent, not deleted.
 
