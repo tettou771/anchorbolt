@@ -449,6 +449,42 @@ with open(sys.argv[1], 'a') as lock:
     await new Promise(r => setTimeout(r, 100));
     return JSON.stringify(smokeDecided) === '[{"id":"ap-mmmmmm","approve":true}]';
   })()`), await ev('JSON.stringify(smokeDecided)'));
+  // A request that someone else decides while the pointer is over the list: its row
+  // stays in its place and says how it ended, so the next row does not come up under
+  // the pointer. The pointer here is the browser's own (CDP), over the second row's Approve.
+  const spot = await ev(`(() => {
+    const rows = [...document.querySelectorAll('#attnApprovals .arow')];
+    window.smokeRowB = rows[1];
+    rows[1].scrollIntoView({ block: 'center' });
+    const r = rows[1].querySelector('.go').getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: spot.x, y: spot.y });
+  const stays = await ev(`(async () => {
+    const before = smokeAt(smokeRowB);
+    Object.assign(smokeApprovals.find(a => a.id === 'ap-mmmmmm'), { status: 'approved', decidedBy: 'someone' });
+    await pollApprovals();
+    const rows = [...document.querySelectorAll('#attnApprovals .arow')];
+    return { over: document.getElementById('attnApprovals').matches(':hover'),
+             kept: rows.length === 2 && /approved by someone/.test(rows[0].textContent) && !rows[0].querySelector('button'),
+             still: rows[1] === smokeRowB && smokeAt(smokeRowB) === before, at: before + ' -> ' + smokeAt(smokeRowB),
+             count: document.getElementById('attnAskRule').textContent };
+  })()`);
+  check('approval: the pointer is over the list', stays.over);
+  check('approval: a request decided by someone else keeps its row, without buttons', stays.kept);
+  check('approval: the row below it stays where it is', stays.still, stays.at);
+  check('approval: the heading counts only what still waits', stays.count === 'Waiting for you / 1', stays.count);
+  await sleep(700);
+  for (const type of ['mousePressed', 'mouseReleased'])
+    await send('Input.dispatchMouseEvent', { type, x: spot.x, y: spot.y, button: 'left', clickCount: 1 });
+  check('approval: a press at that place decides the request under it', await until(
+    `JSON.stringify(smokeDecided[smokeDecided.length - 1]) === '{"id":"ap-aaaaaa","approve":true}'`, 3000),
+    await ev('JSON.stringify(smokeDecided)'));
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 3, y: 3 });
+  check('approval: the kept row goes when the pointer has left', await until(`(() => {
+    const rows = [...document.querySelectorAll('#attnApprovals .arow')];
+    return rows.length === 1 && rows[0] === smokeRowB;
+  })()`, 3000));
   check('approval: the rows go with their requests', await ev(`(async () => {
     window.fetch = window.smokeFetch;
     await pollApprovals();
