@@ -65,11 +65,43 @@ bool validHash(const Json& j, const char* key) {
 bool validMark(const Json& j) {
     if (!j.is_object()) return false;
     if (j.contains("local")) return j.size() == 1 && j["local"].is_boolean() && j["local"] == true;
+    for (auto it = j.begin(); it != j.end(); ++it)
+        if (it.key() != "server" && it.key() != "token" && it.key() != "id") return false;
     return validHash(j, "server") && validHash(j, "token") &&
         (!j.contains("id") || (j["id"].is_string() && proto::validId(jsafe::str(j, "id"))));
 }
 bool step(detail::LogFolderStep at, const fs::path& path) {
     return !detail::logFolderForTest || detail::logFolderForTest(at, path);
+}
+string checkLogDirectory(const fs::path& folder, bool made) {
+    const string subject = "the folder of this app in it";
+#ifdef _WIN32
+    (void)made;
+    error_code ec;
+    auto status = fs::symlink_status(folder, ec);
+    if (fs::is_symlink(status)) return subject + " is a link";
+    if (ec || !fs::is_directory(status)) return subject + " is not a directory";
+#else
+    int fd = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        struct stat st{};
+        if (::lstat(folder.c_str(), &st) != 0) return subject + " cannot be checked";
+        if (S_ISLNK(st.st_mode)) return subject + " is a link";
+        if (!S_ISDIR(st.st_mode)) return subject + " is not a directory";
+        return subject + (st.st_uid != geteuid() ? " belongs to another user" : " cannot be opened");
+    }
+    step(detail::LogFolderStep::BeforeMode, folder);
+    // Work on the opened directory so a replacement link cannot change its target's mode.
+    if (made) ::fchmod(fd, 0700 | (0055 & ~g_inheritedUmask));
+    struct stat st{};
+    bool read = ::fstat(fd, &st) == 0;
+    ::close(fd);
+    if (!read) return subject + " cannot be checked";
+    if (!S_ISDIR(st.st_mode)) return subject + " is not a directory";
+    if (st.st_uid != geteuid()) return subject + " belongs to another user";
+    if (st.st_mode & 0022) return subject + " can be written by other users";
+#endif
+    return {};
 }
 bool writeMark(const fs::path& folder, const Json& mark) {
     if (!fileutil::writeAtomic(folder / "mark.json", mark.dump() + "\n")) return false;
@@ -88,7 +120,12 @@ Json logFolderMark(const string& server, const string& token) {
         for (auto c : bytes) { out += "0123456789abcdef"[c >> 4]; out += "0123456789abcdef"[c & 15]; }
         return out;
     };
-    return {{"server", hash(urlForDisplay(server))}, {"token", hash(token)}};
+    auto shown = urlForDisplay(server);
+    // A redacted address cannot distinguish servers; salt the full address with the token.
+    auto scheme = shown.find("://");
+    if (shown == "..." || shown == "//..." || (scheme != string::npos && shown.substr(scheme + 3) == "..."))
+        shown = token + "\n" + server;
+    return {{"server", hash(shown)}, {"token", hash(token)}};
 }
 
 Json readLogFolderMark(const fs::path& folder) {
@@ -117,10 +154,11 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
         error_code ec;
         bool made = fs::create_directories(parent, ec);
         if (ec) return {{}, ec.message()};
-#ifndef _WIN32
-        if (made && belowLogDir && ::chmod(parent.c_str(), 0755) != 0)
-            return {{}, error_code(errno, generic_category()).message()};
-#endif
+        if (!step(Step::ParentCreated, parent)) return {{}, "log folder open interrupted"};
+        if (belowLogDir) {
+            auto reason = checkLogDirectory(parent, made);
+            if (!reason.empty()) return {{}, reason};
+        }
         bool local = jsafe::boolean(wanted, "local");
         map<int, fs::path, greater<int>> folders;
         int highest = 0;
@@ -133,6 +171,7 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
             highest = max(highest, n); // Files and abandoned folders also take a number.
             auto status = it->symlink_status(ec);
             if (ec) { ec.clear(); continue; }
+            if (belowLogDir && fs::is_symlink(status)) return {{}, checkLogDirectory(it->path(), false)};
             if (fs::is_directory(status)) folders.emplace(n, it->path());
         }
         if (ec) return {{}, ec.message()};
@@ -143,7 +182,13 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
             auto mark = readLogFolderMark(folder);
             bool matches = !mark.is_null() && (local ? jsafe::boolean(mark, "local") :
                 !mark.contains("local") && mark["server"] == wanted["server"] && mark["token"] == wanted["token"]);
-            if (matches) return {folder, {}};
+            if (matches) {
+                if (belowLogDir) {
+                    auto reason = checkLogDirectory(folder, false);
+                    if (!reason.empty()) { releaseLogFolder(lock); return {{}, reason}; }
+                }
+                return {folder, {}};
+            }
             releaseLogFolder(lock);
         }
         for (int attempt = 0, n = highest + 1; attempt < 1000 && n <= 999999999; ++attempt, ++n) {
@@ -155,14 +200,11 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
                 if (ec) return {{}, ec.message()};
                 continue;
             }
-#ifndef _WIN32
-            if (belowLogDir && ::chmod(folder.c_str(), 0755) != 0) {
-                string reason = error_code(errno, generic_category()).message();
-                fs::remove(folder, ec);
-                return {{}, reason};
-            }
-#endif
             if (!step(Step::Created, folder)) return {{}, "log folder open interrupted"};
+            if (belowLogDir) {
+                auto reason = checkLogDirectory(folder, true);
+                if (!reason.empty()) return {{}, reason};
+            }
             if (lockLogFolder(folder, lock) == FolderLock::Busy) continue;
             if (!step(Step::Locked, folder)) { releaseLogFolder(lock); return {{}, "log folder open interrupted"}; }
             if (!step(Step::BeforeMark, folder) || !writeMark(folder, wanted)) {

@@ -23,7 +23,8 @@ struct TestFolder {
 #ifndef _WIN32
 struct TestUmask {
     mode_t previous = umask(077);
-    ~TestUmask() { umask(previous); }
+    mode_t inherited = g_inheritedUmask;
+    ~TestUmask() { umask(previous); g_inheritedUmask = inherited; }
 };
 #endif
 }
@@ -37,6 +38,7 @@ int cmdLogFolderSelftest(const vector<string>&) {
     try {
 #ifndef _WIN32
         TestUmask mask;
+        g_inheritedUmask = 022;
 #endif
         TestFolder temp;
         temp.path = fs::temp_directory_path() / ("anchorbolt-log-folder-selftest-" + randomId());
@@ -63,6 +65,12 @@ int cmdLogFolderSelftest(const vector<string>&) {
         expect("Ta Tb Ta", open(dir) == first);
         expect("another server", open(dir, logFolderMark("https://other.example", "Ta")) == dir / "logs-3");
         expect("server display hash", a == logFolderMark("https://u:p@fleet.example/api?secret=x", "Ta"));
+        const string hiddenA = "https://u:p/a@fleet.example", hiddenB = "https://u:p/b@fleet.example";
+        expect("redacted address fixture", urlForDisplay(hiddenA) == "https://..." && urlForDisplay(hiddenB) == "https://...");
+        auto hiddenMark = logFolderMark(hiddenA, "Ta");
+        expect("redacted addresses have distinct hashes", hiddenMark["server"] != logFolderMark(hiddenB, "Ta")["server"]);
+        expect("redacted address hash is stable", hiddenMark == logFolderMark(hiddenA, "Ta"));
+        expect("redacted address hash includes token", hiddenMark["server"] != logFolderMark(hiddenA, "Tb")["server"]);
         expect("local separate", open(dir, local) == dir / "logs-local");
         expect("local reused", open(dir, local) == dir / "logs-local");
         for (const string& n : {"logs-0", "logs-1", "logs-02", "logs-0002", "logs-1000000000", "logs-2x", "logs-", "logs-local-1"})
@@ -191,6 +199,8 @@ int cmdLogFolderSelftest(const vector<string>&) {
             {"long hash", Json{{"server", string(65, 'a')}, {"token", a["token"]}}.dump()},
             {"non-ASCII hash", Json{{"server", string(62, 'a') + "é"}, {"token", a["token"]}}.dump()},
             {"wrong local type", "{\"local\":1}"}, {"false local", "{\"local\":false}"},
+            {"unknown key", Json{{"server", a["server"]}, {"token", a["token"]}, {"future", true}}.dump()},
+            {"unknown local key", "{\"local\":true,\"future\":true}"},
             {"number id", Json{{"server", a["server"]}, {"token", a["token"]}, {"id", 4}}.dump()},
             {"invalid id", Json{{"server", a["server"]}, {"token", a["token"]}, {"id", "../x"}}.dump()}
         };
@@ -275,6 +285,74 @@ int cmdLogFolderSelftest(const vector<string>&) {
 #ifndef _WIN32
         auto mode = [](const fs::path& p) { struct stat st{}; return ::stat(p.c_str(), &st) == 0 ? st.st_mode & 0777 : 0; };
         expect("state modes", mode(dir) == 0700 && mode(first) == 0700);
+        for (auto at : {Step::ParentCreated, Step::Created}) {
+            auto parent = root / ("replaced-" + to_string((int)at));
+            auto target = root / ("private-target-" + to_string((int)at));
+            fs::create_directory(target);
+            chmod(target.c_str(), 0700);
+            detail::logFolderForTest = [&](Step s, const fs::path& p) {
+                if (s == at) { fs::remove(p); fs::create_directory_symlink(target, p); }
+                return true;
+            };
+            auto r = openLogFolder(parent, a, holder.lock, true);
+            detail::logFolderForTest = {};
+            expect("replacement link refused", r.folder.empty() && r.error == "the folder of this app in it is a link");
+            expect("replacement target unchanged", mode(target) == 0700 && fs::is_empty(target));
+        }
+        for (bool atParent : {true, false}) {   // exchanged after it was opened: the mode still goes to the folder itself
+            auto parent = root / (atParent ? "swapped-parent" : "swapped-logs");
+            auto target = root / (atParent ? "swap-target-parent" : "swap-target-logs"), moved = root / (parent.filename().string() + "-moved");
+            fs::create_directory(target);
+            detail::logFolderForTest = [&](Step s, const fs::path& p) {
+                if (s == Step::BeforeMode && (p == parent) == atParent && !fs::exists(moved)) {
+                    fs::rename(p, moved);
+                    fs::create_directory_symlink(target, p);
+                }
+                return true;
+            };
+            openLogFolder(parent, a, holder.lock, true);
+            detail::logFolderForTest = {};
+            holder.release();
+            expect("mode set on the opened folder only", mode(target) == 0700 && mode(moved) == 0755);
+        }
+        auto linkParent = root / "linked-parent", linkTarget = root / "parent-target";
+        fs::create_directory(linkTarget);
+        fs::create_directory_symlink(linkTarget, linkParent);
+        auto linked = openLogFolder(linkParent, a, holder.lock, true);
+        expect("existing parent link refused", linked.folder.empty() && linked.error == "the folder of this app in it is a link");
+        expect("existing parent link target unchanged", mode(linkTarget) == 0700 && fs::is_empty(linkTarget));
+        auto linkedLogs = root / "linked-logs";
+        fs::create_directory(linkedLogs);
+        chmod(linkedLogs.c_str(), 0755);
+        fs::create_directory_symlink(linkTarget, linkedLogs / "logs");
+        linked = openLogFolder(linkedLogs, a, holder.lock, true);
+        expect("linked logs refused", linked.folder.empty() && linked.error == "the folder of this app in it is a link");
+        expect("linked logs target unchanged", mode(linkTarget) == 0700 && fs::is_empty(linkTarget));
+        for (auto permissions : {0775, 0757}) {
+            auto parent = root / ("writable-parent-" + to_string(permissions));
+            fs::create_directory(parent);
+            chmod(parent.c_str(), permissions);
+            auto r = openLogFolder(parent, a, holder.lock, true);
+            expect("writable parent refused", r.folder.empty() && r.error == "the folder of this app in it can be written by other users");
+            expect("writable parent unchanged", mode(parent) == permissions && fs::is_empty(parent));
+        }
+        auto writable = root / "writable-logs";
+        auto writableLogs = open(writable);
+        chmod(writableLogs.c_str(), 0770);
+        auto rejected = openLogFolder(writable, a, holder.lock, true);
+        expect("matching writable logs refused", rejected.folder.empty() && rejected.error == "the folder of this app in it can be written by other users");
+        expect("matching writable logs unchanged", mode(writableLogs) == 0770 && readLogFolderMark(writableLogs) == a);
+        for (const auto& [inherited, permissions] : vector<pair<mode_t, mode_t>>{{022, 0755}, {027, 0750}, {077, 0700}, {002, 0755}}) {
+            g_inheritedUmask = inherited;
+            auto parent = root / ("umask-" + to_string(inherited));
+            auto r = openLogFolder(parent, a, holder.lock, true);
+            expect("inherited umask modes", !r.folder.empty() && mode(parent) == permissions && mode(r.folder) == permissions);
+            holder.release();
+            auto again = openLogFolder(parent, a, holder.lock, true);
+            expect("inherited umask reuses folder", again.folder == r.folder && again.error.empty());
+            holder.release();
+        }
+        g_inheritedUmask = 022;
         auto external = root / "external";
         auto ext = openLogFolder(external, a, holder.lock, true);
         expect("external modes", mode(external) == 0755 && mode(ext.folder) == 0755);
@@ -283,11 +361,11 @@ int cmdLogFolderSelftest(const vector<string>&) {
         ext = openLogFolder(external, a, holder.lock, true);
         expect("existing modes unchanged", mode(external) == 0711 && mode(ext.folder) == 0710);
         unique_ptr<VenueStore> store(newDiskStore(ext.folder, 3, 1048576, "spool-mode"));
-        store->acceptedId("accepted-id");
+        store->acceptedId("accepted-id", PushKind::Records);
         expect("store records accepted id", jsafe::str(readLogFolderMark(ext.folder), "id") == "accepted-id");
         auto markTime = fs::last_write_time(ext.folder / "mark.json") - chrono::seconds(10);
         fs::last_write_time(ext.folder / "mark.json", markTime);
-        store->acceptedId("accepted-id");
+        store->acceptedId("accepted-id", PushKind::Logs);
         expect("store remembers successful id write", fs::last_write_time(ext.folder / "mark.json") == markTime);
         store->saveCursor(Json::object());
         store->records().add("event", {{"text", "private"}});

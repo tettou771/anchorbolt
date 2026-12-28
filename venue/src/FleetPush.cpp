@@ -2,6 +2,7 @@
 #include "common/JsonSafe.h"
 #include "RemoteRefusal.h"
 #include "FleetPush.h"
+#include "LogFolder.h"
 #include "OversizeImages.h"
 
 using namespace std;
@@ -211,9 +212,9 @@ class LogShipper {
 public:
     LogShipper(string src, string prefix) : src_(std::move(src)), prefix_(std::move(prefix)) {}
 
-    // A missing cursor starts at the oldest file and asks for a reset. A
-    // saved cursor resumes its own offset and pending reset. An unreadable
-    // cursor keeps the current tail until the server supplies its position.
+    // Without a cursor or an accepted id, start at the oldest file with a reset.
+    // A saved cursor resumes its own offset and pending reset. Otherwise keep
+    // the current tail until the server supplies its position.
     void init(const Json& saved, VenueStore& store) {
         const string active = store.activeLog(prefix_);
         resetNext_ = jsafe::boolean(saved, "reset");
@@ -268,7 +269,7 @@ public:
         switch (r.kind) {
         case LogReply::Accepted:                   // confirmed — advance the cursor
             noteServerTakesUs();
-            store.acceptedId(push.appId());
+            store.acceptedId(push.appId(), PushKind::Logs);
             maxAccepted_ = max(maxAccepted_, r.sent);
             maxLines_ = min(kMaxBatchLines, maxLines_ * 2);   // back up after a 413
             accepted(store);
@@ -610,6 +611,7 @@ bool logPositionSelftest(const fs::path& root) {
     auto last = root / "last-log-folder.json";
     auto makeStore = [&] { return unique_ptr<VenueStore>(newDiskStore(folder, 3, 1048576, "position-test", last)); };
     auto store = makeStore();
+    fileutil::writeAtomic(folder / "mark.json", logFolderMark("https://fleet.example", "token").dump());
     const string oldest = "app-2000-01-01.log";
     fileutil::writeAtomic(folder / oldest, "first\nsecond\n");
     fileutil::writeAtomic(folder / "app-2000-01-02.log", "later\n");
@@ -638,6 +640,14 @@ bool logPositionSelftest(const fs::path& root) {
     unreadable.init(store->loadCursor(), *store);
     check("unreadable cursor keeps active tail", unreadable.file_ == store->activeLog("app-") &&
           unreadable.offset_ == 6 && !unreadable.resetNext_);
+    check("accepted id saved", setLogFolderId(folder, "position-app"));
+    fs::remove(folder / "push-cursor.json");
+    LogShipper missing("app", "app-");
+    missing.init(store->loadCursor(), *store);
+    check("missing cursor with accepted id keeps active tail", missing.file_ == store->activeLog("app-") &&
+          missing.offset_ == 6 && !missing.resetNext_);
+    missing.moveTo(*store, store->activeLog("app-"), {oldest, 6});
+    check("server corrects missing cursor", missing.file_ == oldest && missing.offset_ == 6 && !missing.resetNext_);
 
     // Both sources keep their own confirmed positions when another folder sent.
     saved["sup"] = {{"file", "anchorbolt-2000-01-01.log"}, {"offset", 7},
@@ -646,8 +656,17 @@ bool logPositionSelftest(const fs::path& root) {
     store->records().add("event", {{"text", "confirmed"}});
     store->records().add("event", {{"text", "pending"}});
     store->records().save(1);
-    fileutil::writeAtomic(last, Json{{"spool", "other"}}.dump());
+    fileutil::writeAtomic(last, Json{{"logs", "other"}, {"records", "other"}}.dump());
+    auto lastTime = fs::last_write_time(last) - chrono::seconds(10);
+    fs::last_write_time(last, lastTime);
+    auto lastIds = [&] {
+        string data;
+        fileutil::readSecretFile(last, 4096, data);
+        return jsafe::parse(data);
+    };
     store->preparePush(saved);
+    check("prepare leaves last accepted folders untouched", fs::last_write_time(last) == lastTime &&
+          lastIds() == Json{{"logs", "other"}, {"records", "other"}});
     check("returning spool starts above saved ack", store->records().from() == 2);
     records::RangeSet done;
     done.add(1, store->records().savedAcked());
@@ -669,11 +688,43 @@ bool logPositionSelftest(const fs::path& root) {
     LogShipper stopped("app", "app-");
     stopped.init(saved["app"], *store);
     check("stop after switch preserves reset", stopped.offset_ == 13 && stopped.resetNext_);
-    saved["app"].erase("reset"); saved["sup"].erase("reset");
-    store->saveCursor(saved);
-    store->preparePush(saved);
+    check("stop without acceptance reapplies spool floor", store->records().from() == 2 && fs::last_write_time(last) == lastTime);
+    auto reopen = [&] {
+        // Remove the wishes to check whether the last accepted folders ask for them again.
+        saved["app"].erase("reset"); saved["sup"].erase("reset");
+        store->saveCursor(saved);
+        store->records().closeClean();
+        store.reset();
+        store = makeStore();
+        saved = store->loadCursor();
+        store->preparePush(saved);
+    };
+    reopen();
+    check("no acceptance restores both reset wishes and floor", jsafe::boolean(saved["app"], "reset") &&
+          jsafe::boolean(saved["sup"], "reset") && store->records().from() == 2);
+    store->acceptedId("position-app", PushKind::Records);
+    check("records acceptance only changes records id", lastIds() == Json{{"logs", "other"}, {"records", store->records().id()}});
+    fs::last_write_time(last, lastTime);
+    store->acceptedId("position-app", PushKind::Records);
+    check("same records id not rewritten", fs::last_write_time(last) == lastTime);
+    reopen();
+    check("records acceptance removes floor but keeps both resets", store->records().from() == 1 &&
+          jsafe::boolean(saved["app"], "reset") && jsafe::boolean(saved["sup"], "reset"));
+    store->acceptedId("position-app", PushKind::Logs);
+    check("logs acceptance changes logs id", lastIds() == Json{{"logs", store->records().id()}, {"records", store->records().id()}});
+    fs::last_write_time(last, lastTime);
+    store->acceptedId("position-app", PushKind::Logs);
+    check("same logs id not rewritten", fs::last_write_time(last) == lastTime);
+    reopen();
     check("same folder needs neither reset nor spool floor", !saved["app"].contains("reset") &&
           !saved["sup"].contains("reset") && store->records().from() == 1);
+    string oldId = store->records().id();
+    store->records().newId();
+    store->acceptedId("position-app", PushKind::Records);
+    check("acceptance uses current spool id", store->records().id() != oldId &&
+          lastIds() == Json{{"logs", oldId}, {"records", store->records().id()}});
+    store->acceptedId("position-app", PushKind::Logs);
+    check("logs acceptance uses current spool id", lastIds() == Json{{"logs", store->records().id()}, {"records", store->records().id()}});
     fs::remove(last);
     store->preparePush(saved);
     check("missing last folder adds no reset", !saved["app"].contains("reset"));
@@ -971,7 +1022,7 @@ struct PushSender::Core {
         case RecReply::Stored:
         case RecReply::Partial: {
             noteServerTakesUs();
-            store.acceptedId(options.appId);
+            store.acceptedId(options.appId, PushKind::Records);
             batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
             maxAccepted = max(maxAccepted, r.sent);
             oversize.takenRequest((int64_t)r.sent);

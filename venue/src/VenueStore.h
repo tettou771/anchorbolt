@@ -93,6 +93,8 @@ struct LogSpan {
     int64_t base = 0, end = 0;
 };
 
+enum class PushKind { Logs, Records };
+
 class VenueStore {
 public:
     virtual ~VenueStore() = default;
@@ -127,7 +129,7 @@ public:
     virtual string readLog(const string& name, int64_t& off, int64_t max) = 0;
     // The server holds `name` up to `end` (the memory store frees it).
     virtual void logDelivered(const string&, int64_t) {}
-    // True when no cursor has ever confirmed these logs:
+    // True when neither a cursor nor an accepted id has been saved:
     // the shippers then send from the start and ask the server for a reset.
     virtual bool logsStartFresh() const = 0;
     // Delete log files older than keepDays; `protect` maps a prefix to the
@@ -140,8 +142,8 @@ public:
     virtual string cursorLocation() const = 0;
     // Before sending: persist resets when returning to a previously used folder.
     virtual void preparePush(Json&) {}
-    // The server took something under this app id.
-    virtual void acceptedId(const string&) {}
+    // The server took logs or records under this app id.
+    virtual void acceptedId(const string&, PushKind) {}
 
     // The record spool (created on first use: only a venue with a server has one).
     virtual RecordStore& records() = 0;

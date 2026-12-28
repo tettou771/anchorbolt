@@ -1101,23 +1101,31 @@ public:
 
     bool logsStartFresh() const override {
         error_code ec;
-        return !fs::exists(cursorPath_, ec) && !ec;
+        return !fs::exists(cursorPath_, ec) && !ec && !readLogFolderMark(dir_).contains("id");
     }
 
-    void acceptedId(const string& id) override {
+    void acceptedId(const string& id, PushKind kind) override {
         if (!idSaved_) idSaved_ = setLogFolderId(dir_, id);
+        if (lastLogFolder_.empty()) return;
+        const char* key = kind == PushKind::Logs ? "logs" : "records";
+        const string self = records().id();
+        if (jsafe::str(lastSent_, key) == self) return;
+        Json now = lastSent_;
+        now[key] = self;
+        if (fileutil::writeAtomic(lastLogFolder_, now.dump() + "\n")) lastSent_ = std::move(now);
     }
 
     void preparePush(Json& saved) override {
         if (lastLogFolder_.empty()) return;
         // A folder is named by its spool's id: no path that JSON might not hold.
         const string self = records().id();
-        string data, previous;
+        string data;
+        lastSent_ = Json::object();
         if (fileutil::readSecretFile(lastLogFolder_, 4096, data) == fileutil::ReadResult::Ok)
-            previous = jsafe::str(jsafe::parse(data), "spool");
-        if (previous == self) return;
-        if (!previous.empty()) {
-            records().resumeAfterAck();
+            if (Json j = jsafe::parse(data); j.is_object()) lastSent_ = std::move(j);
+        auto logs = jsafe::str(lastSent_, "logs"), recs = jsafe::str(lastSent_, "records");
+        if (!recs.empty() && recs != self) records().resumeAfterAck();
+        if (!logs.empty() && logs != self) {
             bool confirmed = false;
             for (const char* source : {"app", "sup"}) {
                 const auto& c = jsafe::object(saved, source);
@@ -1126,9 +1134,8 @@ public:
                     confirmed = true;
                 }
             }
-            if (confirmed && !saveCursor(saved)) return; // Keep the switch detectable until the wish is durable.
+            if (confirmed) saveCursor(saved);
         }
-        fileutil::writeAtomic(lastLogFolder_, Json{{"spool", self}}.dump() + "\n");
     }
 
     // Delete our own daily files older than keepDays. Only touches names we
@@ -1199,6 +1206,7 @@ private:
 
     const fs::path dir_, cursorPath_, lastLogFolder_;
     bool idSaved_ = false;
+    Json lastSent_ = Json::object();   // last-log-folder.json: whose logs and records the server follows
     const int spoolKeepDays_;
     const int64_t spoolMaxBytes_;
     const string initialId_;
