@@ -385,10 +385,12 @@ read as missing):
 - every `b` is below a seq the venue has shown: the highest one the server holds
   or has settled for this `spool`, or the highest record in this request.
 
-Seqs below `from` that the server never received and that no `gone` declared were
-records the venue dropped. They are told once, as a server-made `note` event of
-the app (`origin: "server"`, no notification, no badge): `up to 1049 records (seq
-51..1099) never reached this server and are no longer on the venue`. "Up to",
+Seqs below `from` that the server does not count as received and that no `gone`
+declared are records the venue no longer sends. They are told once, as a
+server-made `note` event of the app (`origin: "server"`, no notification, no
+badge): `up to 1049 records (seq 51..1099) are not counted as received here, and
+the venue does not send them any more`. That can include records the server had
+received before another spool of the same app took this one's place. "Up to",
 because a skipped number that was not declared may be among them. Declared seqs
 make no note. The first request of a spool makes none either. An app gets at most
 one such note per 10 minutes; what comes in between is added up into the next

@@ -638,8 +638,8 @@ if [ "$D3_ROWS_OK" -ne 0 ]; then
     result FAIL "d3. clean restart: $D3_ROWS (saved stop: $D3_STOP)"
 elif tail -n +"$((D3_START_LINES + 1))" "$T/start.log" | grep -qF "[records] spool continues at seq"; then
     result FAIL "d3. clean restart logged skipped seqs: $D3_ROWS"
-elif tail -n +"$((D3_SERVE_LINES + 1))" "$T/serve.log" | grep -qE "'smoke': records .* are not stored here and no longer on the venue"; then
-    result FAIL "d3. clean restart left records missing from both venue and server: $D3_ROWS"
+elif tail -n +"$((D3_SERVE_LINES + 1))" "$T/serve.log" | grep -qE "'smoke': records .* are not counted as received here, and the venue does not send them any more"; then
+    result FAIL "d3. clean restart left records not counted as received and no longer sent: $D3_ROWS"
 else
     result PASS "d3. clean restart keeps $D3_SEGMENT, writes seq $D3_BOUND, and loses no records"
 fi
@@ -734,7 +734,7 @@ elif mode == 'upgraded':
     seqs = [r['seq'] for r in received if r.get('sp') == tag]
     expected = [r['seq'] for p in paths for r in rows(p) if r['kind'] in ('heartbeat', 'event')]
     assert expected and sorted(seqs) == sorted(expected) and len(set(seqs)) == len(seqs)
-    assert not any(r.get('event') == 'note' and 'never reached this server' in r.get('text', '') for r in received)
+    assert not any(r.get('event') == 'note' and 'not counted as received here' in r.get('text', '') for r in received)
 elif mode in ('baseline', 'ready'):
     pos, directory = position()
     have = pos.get('have', [])
@@ -752,9 +752,9 @@ elif mode in ('baseline', 'ready'):
         state = next(a for a in get('/api/apps') if a['id'] == app)
         settled = state.get('settled', {})
         notes = [r for p in directory.glob('alert-*.jsonl') for r in rows(p)
-                 if r.get('event') == 'note' and 'never reached this server' in r.get('text', '')]
+                 if r.get('event') == 'note' and 'not counted as received here' in r.get('text', '')]
         api_notes = [r for r in get('/api/alert/' + app)['alerts']
-                     if r.get('event') == 'note' and 'never reached this server' in r.get('text', '')]
+                     if r.get('event') == 'note' and 'not counted as received here' in r.get('text', '')]
         kind = sys.argv[6]
         if kind in ('loss', 'cap', 'refused'):
             assert settled.get('from', 0) > 0 and notes and api_notes, (settled, notes, api_notes)
@@ -2349,7 +2349,7 @@ sys.path.insert(0, wire)
 from abwire import frame, proto_fields
 root = pathlib.Path(root)
 spool = "gone-test"
-plural = " never reached this server and are no longer on the venue"
+plural = " are not counted as received here, and the venue does not send them any more"
 notes = ["up to 7 records (2 ranges in seq 26..34)" + plural,
          "up to 2 records (seq 36..37)" + plural]
 
@@ -2446,7 +2446,7 @@ def verify(expected, count, api_events=None, api_notes=None, settled=None):
     for ev, seqs, wanted_notes in ((disk_ev, expected, notes[:count]), (api_ev, api_events, api_notes)):
         actual = [r["text"] for r in ev if r["text"].startswith("gone-gaps-")]
         assert collections.Counter(actual) == collections.Counter(f"gone-gaps-{s}" for s in seqs if s % 2 == 0), actual
-        missing = [r for r in ev if "never reached this server" in r["text"]]
+        missing = [r for r in ev if "not counted as received here" in r["text"]]
         assert collections.Counter(r["text"] for r in missing) == collections.Counter(wanted_notes), missing
         assert all(r["event"] == "note" and r.get("origin") == "server" for r in missing), missing
     app = next(a for a in get("/api/apps") if a["id"] == "gaps")
@@ -2531,7 +2531,7 @@ elif mode == "final":
     assert snapshot() == before, "final resend changed positions"
     verify(held + [35, 40], 2, [], [], settled={"from": 0, "gone": 0, "ranges": 2})
     for ev in (rows("gapfirst", "alert"), get("/api/alert/gapfirst")["alerts"]):
-        assert not any("never reached this server" in r["text"] for r in ev), ev
+        assert not any("not counted as received here" in r["text"] for r in ev), ev
     position(1, [[3, 3]], app="gapother", credential=other)
 elif mode == "ranges":
     evens = list(range(2, 8193, 2))
@@ -2643,7 +2643,7 @@ p_gone ranges
 p_gone large-seed
 stop_serve TERM                     # drain the sink before checking it
 expect "missing-record notes never reach the notification sink" \
-    "$(grep -c 'never reached this server' "$T/notify.jsonl")" '^0$'
+    "$(grep -c 'not counted as received here' "$T/notify.jsonl")" '^0$'
 expect "one warning above half the range cap" \
     "$(grep -cF "'gapranges': received records are in " "$T/serve.log")" '^1$'
 expect "one warning for records left out" \
