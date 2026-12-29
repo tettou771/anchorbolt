@@ -1186,7 +1186,10 @@ an `alert` event records it, and the app is started again. The same
 happens when the command has not finished after 20 s (on Linux this needs the `timeout` tool), or succeeds but the
 system has not stopped the supervisor 120 s later. On Windows the supervisor asks, once
 the app is down, to be told last of this shutdown: a program that holds it up is asked
-first, and when the shutdown is cancelled the app is started again. The heartbeat's
+first, and when the shutdown is cancelled the app is started again. If the app then
+ends 3 times within 10 s, it is started again every 30 s until it runs longer (a
+shutdown may still be waiting for a decision at the screen); a `note` event says so.
+The heartbeat's
 `venue.caps.reboot` says whether the platform has a reboot command and the operator
 of the machine has not refused it; the dashboard shows the button only
 then and only when the server sends `reboot`.

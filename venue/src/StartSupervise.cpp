@@ -67,6 +67,7 @@ enum class RestartCause {
 struct RestartReason {
     RestartCause cause;
     string text;
+    bool appEnded() const { return cause == RestartCause::EndedBySignal || cause == RestartCause::ExitedByItself; }
 };
 
 RestartReason makeRestartReason(RestartCause cause, const string& how = "",
@@ -90,6 +91,12 @@ RestartReason makeRestartReason(RestartCause cause, const string& how = "",
 constexpr array<int, 1> kRestartWaitSec{2};
 constexpr int kForkRetrySec = 5;   // before another try when the app could not be forked
 
+// After a reboot that did not happen the shutdown may still be pending: a
+// person has to decide at the screen of a program that holds it up. An app
+// that ends this soon this often is then started at a slower pace, until a
+// run lasts longer.
+constexpr int kAfterRebootShortSec = 10, kAfterRebootShortRuns = 3, kAfterRebootWaitSec = 30;
+
 int restartWaitSec(int restarts) {   // counted from 1
     return kRestartWaitSec[min((size_t)(restarts - 1), kRestartWaitSec.size() - 1)];
 }
@@ -101,6 +108,8 @@ struct SuperviseState {
     string& pruneDay;
     int restarts = 0;
     uint64_t rollbackFailureGeneration = 0;
+    bool afterFailedReboot = false;   // no longer run of the app since
+    int shortRuns = 0;                // in a row, counted only then
     // The stop event, once. Recorded (spooled with fsync) and on its way to
     // the server BEFORE the app is stopped and the sinks are flushed: an OS
     // that ends the process part-way through the stop path still finds it.
@@ -170,10 +179,20 @@ struct SuperviseState {
 
     void restart(const optional<RestartReason>& reason) {
         ++restarts;
-        const int waitSec = restartWaitSec(restarts);
+        const bool slow = afterFailedReboot && shortRuns >= kAfterRebootShortRuns && reason && reason->appEnded();
+        const int waitSec = slow ? kAfterRebootWaitSec : restartWaitSec(restarts);
+        if (slow && shortRuns == kAfterRebootShortRuns) {
+            string msg = "the app ended " + to_string(shortRuns) + " times within " +
+                         to_string(kAfterRebootShortSec) + " s after a reboot that did not happen; it is started again every " +
+                         to_string(waitSec) + " s until it runs longer";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+            if (in.push) in.push->alert("note", msg);
+        }
         logNotice("anchorbolt") << "restarting app (#" << restarts << ") in " << waitSec << "s";
         eventLog("restarting app (#" + to_string(restarts) + ")");
-        waitWithInbox(waitSec);
+        // What an operator asks for does not wait for the slower pace.
+        waitWithInbox(waitSec, [&] { return slow && (g_restartRequested || g_rebootRequested); });
         if (!g_stop)
             if (StopReason r = systemGoingDown(); r != kStopUnknown) requestStop(r);
         // Fire only if we are actually going to respawn — if g_stop arrived
@@ -782,6 +801,8 @@ struct AppRun {
             state.waitWithInbox(waitSec);
             if (g_stop) return true;
             fail = "the machine did not go down within " + to_string(waitSec) + " s";
+            state.afterFailedReboot = true;
+            state.shortRuns = 0;
 #ifdef _WIN32
             // Told last, we were not asked about a shutdown that another
             // program held up, nor told of its end. SM_SHUTTINGDOWN then says
@@ -919,6 +940,12 @@ SuperviseResult superviseApp(SuperviseInputs& in) {
         if (run.stopForShutdown(end)) break;
         if (end == RunEnd::Reboot && run.reboot()) break;
         run.rollbackUpdate();
+        if (state.afterFailedReboot && end != RunEnd::Reboot) {
+            if (chrono::steady_clock::now() - run.bootAt >= chrono::seconds(kAfterRebootShortSec))
+                state.afterFailedReboot = false;
+            else if (run.restartReason && run.restartReason->appEnded())
+                ++state.shortRuns;
+        }
         state.restart(run.restartReason);
     }
     state.recordStop();

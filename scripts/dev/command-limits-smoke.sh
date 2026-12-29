@@ -1347,6 +1347,47 @@ else
     rm -f "$MARK" "$ENTRY_CONFIG"
 fi
 
+log "6f0. an app that keeps ending after a reboot that did not happen"
+mkdir -p "$T/short-app"
+cat > "$T/short-app/app" <<'SHORT'
+#!/bin/sh
+echo $$ > "$APP_PIDFILE"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
+if [ -e "$SHORT_RUNS" ]; then echo run >> "$SHORT_RUNS"; exit 3; fi
+exec sleep 600
+SHORT
+chmod +x "$T/short-app/app"
+export SHORT_RUNS=$T/short-runs
+SHORT_TEXT='the app ended 3 times within 10 s after a reboot that did not happen; it is started again every 30 s until it runs longer'
+short_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e '.[] | select(.id == "smoke-short") | .live == true' >/dev/null; }
+short_cmd() { curl -s --max-time 60 -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke-short"; }
+short_notes() {
+    curl -sf --max-time 2 "$URL/api/alert/smoke-short" |
+        jq -e --arg text "$SHORT_TEXT" '[.alerts[] | select(.event == "note" and .text == $text)] | length == 1' >/dev/null
+}
+short_count() { [ "$(wc -l < "$SHORT_RUNS" 2>/dev/null)" -ge "$1" ]; }
+SHORT_TOKEN=$("$SBIN" token agent new smoke-short --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+rm -f "$T/app.pid"
+ANCHORBOLT_REBOOT_CMD=true ANCHORBOLT_TEST_REBOOT_WAIT_SEC=2 "$BIN" start -p "$T/short-app/app" --log-dir "$VLOG" \
+    --watchdog-timeout 3 --port "$MCP_PORT" --server "$URL" --token "$SHORT_TOKEN" --no-screenshots >> "$T/start.log" 2>&1 &
+START_PID=$!; ab_track_pid "$START_PID"
+check "6f0. venue connects" ab_wait_until 30 short_state
+: > "$SHORT_RUNS"
+r=$(short_cmd '{"action":"reboot"}')
+check "6f0. reboot accepted" jq -e '.ok == true' <<<"$r"
+check "6f0. started again three times at the usual pace" ab_wait_until 25 short_count 3
+check "6f0. one note" ab_wait_until 8 short_notes
+sleep 6
+check "6f0. no fourth start in the longer pause" [ "$(wc -l < "$SHORT_RUNS")" -eq 3 ]
+rm -f "$SHORT_RUNS"   # from now on it runs
+old=$(app_pid)
+r=$(short_cmd '{"action":"restart"}')
+check "6f0. restart accepted in the longer pause" jq -e '.ok == true' <<<"$r"
+short_new() { [ "$(app_pid)" != "$old" ] && kill -0 "$(app_pid)" 2>/dev/null; }
+check "6f0. a restart does not wait for the pause" ab_wait_until 5 short_new
+check "6f0. still one note" short_notes
+stop_venue
+
 log "6f. update during reboot wait, and reboot during update"
 printf '%s\n' '{"noScreenshots":true,"update":["sleep 10"]}' > "$ENTRY_CONFIG"
 : > "$T/start.log"
