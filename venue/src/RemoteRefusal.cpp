@@ -188,6 +188,12 @@ string refusalNote(const StartOptions& opt) {
 // Invoked by deny-selftest, which CI runs on Linux, macOS and Windows.
 static int updateFirstRunSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
     int skipped = 0;
+    for (const auto& [said, name] : vector<pair<string, string>>{
+             {"", ""}, {"1a2b3c4\n", "1a2b3c4"}, {"1a2b3c4\r\n", "1a2b3c4"}, {"1a2b3c4 \t\n", "1a2b3c4"},
+             {"1a2b3c4\nsecond\nthird\n", "1a2b3c4"}, {"\nsecond\n", ""},
+             {string(63, 'a') + "\n", string(63, 'a')}, {string(70000, 'b'), string(63, 'b')},
+             {string(62, 'c') + "  \n", string(62, 'c')}})
+        expect("commit name is one short line (" + to_string(said.size()) + " bytes)", commitName(said) == name);
     for (int grace : {0, 20, 120, 299, 300, 301, 600, 2147483647})
         expect("update wait seconds for grace " + to_string(grace),
             updateWaitSec(grace) == (grace <= 300 ? 600 : 2 * int64_t(grace)));

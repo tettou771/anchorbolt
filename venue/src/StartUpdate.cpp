@@ -272,6 +272,14 @@ string quotePath(const string& s) {
 #endif
 }
 
+// The first line of what git said, at most 63 bytes: it goes into every
+// heartbeat and into event texts.
+string commitName(string out) {
+    out.resize(min(out.size(), min(out.find_first_of("\r\n"), (size_t)63)));
+    while (!out.empty() && isspace((unsigned char)out.back())) out.pop_back();
+    return out;
+}
+
 // Current commit of the project (short hash), for the fleet dashboard —
 // "which app runs which version" at a glance. Empty if not a git checkout.
 string gitHash(const string& projectDir) {
@@ -291,8 +299,7 @@ string gitHash(const string& projectDir) {
     if (fgets(buf, sizeof(buf), f)) out = buf;
     pclose(f);
 #endif
-    while (!out.empty() && isspace((unsigned char)out.back())) out.pop_back();
-    return out;
+    return commitName(out);
 }
 
 // The directory git/trusscli operate in: the ancestor above bin/ (trusscli

@@ -335,6 +335,7 @@ constexpr int kRebootWaitSec = 120;     // reboot accepted but we are still runn
                                         // after this, it did not happen
 
 // StartUpdate.cpp
+string commitName(string out);
 string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
 struct UpdateStart { bool ok; string text; };
