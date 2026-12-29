@@ -1201,7 +1201,7 @@ does not go down:
 
 | `start` was started | when the reboot does not happen |
 |---|---|
-| by Task Scheduler, without a window | it keeps running and starts the app again after 120 s |
+| by Task Scheduler, as a task of the signed-in user (*Run only when user is logged on*) | it keeps running and starts the app again after 120 s (seen on Windows 11) |
 | in a classic console window (`conhost`) | the same, but the window closes with the shutdown request; `start` goes on without it |
 | in Windows Terminal | the terminal closes its tabs with the shutdown request, and `start` ends with them (`stop … console closed`). The app stays down until `start` is started again |
 
