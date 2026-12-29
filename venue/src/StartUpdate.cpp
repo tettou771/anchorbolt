@@ -276,17 +276,21 @@ string quotePath(const string& s) {
 // "which app runs which version" at a glance. Empty if not a git checkout.
 string gitHash(const string& projectDir) {
     if (projectDir.empty()) return "";
+    string out;
 #ifdef _WIN32
-    string cmd = "git -C " + quotePath(projectDir) + " rev-parse --short HEAD 2>nul";
+    // In a hidden console of its own and with a limit: a child in the console
+    // of start waits without end when the window's host is gone, and this runs
+    // before every start of the app.
+    if (sysutil::runLimited("git -C " + quotePath(projectDir) + " rev-parse --short HEAD 2>nul", 5, out) != 0)
+        return "";
 #else
     string cmd = "git -C " + quotePath(projectDir) + " rev-parse --short HEAD 2>/dev/null";
-#endif
     FILE* f = popen(cmd.c_str(), "r");
     if (!f) return "";
     char buf[64] = {};
-    string out;
     if (fgets(buf, sizeof(buf), f)) out = buf;
     pclose(f);
+#endif
     while (!out.empty() && isspace((unsigned char)out.back())) out.pop_back();
     return out;
 }
