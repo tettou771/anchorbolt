@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Log folder ownership, resets, crashes, old-layout isolation, and two binaries
-# sharing one token, including exact webhook delivery (Linux/macOS).
+# sharing one token, including equal-length log delivery across renewed reset
+# modes and exact webhook delivery (Linux/macOS).
 # Usage: log-folders-smoke.sh VENUE [VENUE_0_16_0_OR_OLDER]
 # KEEP=1 retains fixtures and diagnostics. Tokens are never printed.
 set +x
@@ -570,4 +571,38 @@ check 'm. returning A adds no conflict note' py concurrent-notices "$CASE"
 stop_server
 check 'm. webhook bounds after server drain' py verify-webhooks "$CASE" concurrent
 stop_hook
+
+log 'n. two starts with one token, logs of equal length'
+new_case n
+start_server
+export ANCHORBOLT_TEST_OTHER_START_SEC=20
+start_app a "$A" a-equal 40 '' "$MCP_A" 1
+PID_A=$START_PID RUN_A=$RUN
+start_app a "$B" b-equal 40 '' "$MCP_B" 1
+PID_B=$START_PID RUN_B=$RUN
+target=40
+grow_equal_logs() {
+    target=$((target + 2))
+    printf '%s\n' "$target" > "$RUN_A/target.next"; mv "$RUN_A/target.next" "$RUN_A/target"
+    printf '%s\n' "$target" > "$RUN_B/target.next"; mv "$RUN_B/target.next" "$RUN_B/target"
+}
+equal_notices_ready() {
+    grow_equal_logs
+    grep -qF 'another start sends for this app with the same token' "$RUN_A/console.log" &&
+        grep -qF 'another start sends for this app with the same token' "$RUN_B/console.log"
+}
+AB_WAIT_STEP=1 require 'n. both starts detect the shared token while logs grow' ab_wait_until 90 equal_notices_ready
+FIRST=$((target + 6))
+for second in {1..45}; do
+    sleep 1
+    grow_equal_logs
+done
+require 'n. A wrote the final target' ab_wait_until 30 py ready "$RUN_A" "$target"
+require 'n. B wrote the final target' ab_wait_until 30 py ready "$RUN_B" "$target"
+stop_app "$PID_A" "$RUN_A"
+stop_app "$PID_B" "$RUN_B"
+unset ANCHORBOLT_TEST_OTHER_START_SEC
+check 'n. both apps wrote lines of equal length' py equal-line-lengths "$RUN_A" "$RUN_B"
+check 'n. every line after both notices is stored exactly once' py verify-suffix "$CASE" a "$FIRST" "$RUN_A" "$RUN_B"
+stop_server
 [ "$FAILS" -eq 0 ]

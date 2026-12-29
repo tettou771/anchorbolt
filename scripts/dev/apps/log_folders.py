@@ -57,7 +57,7 @@ def app():
         stamp = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(pid)],
                                         env=dict(os.environ, LC_ALL='C'), text=True).strip()
         f.write('%d %s\n' % (pid, stamp))
-    owner, run = os.environ['LF_APP'], directory.name + '-' + str(pid)
+    owner, run = os.environ['LF_APP'], directory.name + '-%07d' % pid
     output = os.environ.get('TRUSSC_LOG_FILE')
     write(directory / 'current.json', dict(pid=pid, run=run, file=output or ''))
     start = time.monotonic()
@@ -276,6 +276,35 @@ def concurrent_notices(case):
     require(len(notes) == 2, 'expected exactly one spooled note for each concurrent start')
 
 
+def equal_line_lengths(runs):
+    lengths = set()
+    for run in runs:
+        manifests = [read(p) for p in run.glob('emitted-*.json')]
+        require(len(manifests) == 1 and manifests[0]['lines'], run.name + ': expected one start with emitted lines')
+        lengths.update(len(line.encode()) for line in manifests[0]['lines'])
+    require(len(lengths) == 1, 'app lines have unequal byte lengths: ' + str(sorted(lengths)))
+
+
+def verify_suffix(case, owner, first, runs):
+    actual = collections.Counter(r['text'] for r in server_rows(case, owner)['log'] if r['src'] == 'app')
+    problems = []
+    for run in runs:
+        manifests = [read(p) for p in run.glob('emitted-*.json')]
+        require(len(manifests) == 1, run.name + ': expected one start')
+        emitted = manifests[0]['lines']
+        require(1 <= first <= len(emitted), run.name + ': no lines in the required suffix')
+        missing, repeated = [], []
+        for number, line in enumerate(emitted[first - 1:], first):
+            if actual[line] == 0:
+                missing.append(number)
+            elif actual[line] != 1:
+                repeated.append(number)
+        if missing or repeated:
+            problems.append('%s: missing line numbers %s; repeated line numbers %s' % (run.name, missing, repeated))
+    require(not problems, '; '.join(problems))
+    print('each start has every line from %d on exactly once' % first)
+
+
 def inventory(root, excluded):
     result = {}
     for p in sorted(root.rglob('*')):
@@ -318,6 +347,10 @@ def main(args):
         verify_webhooks(Path(args[0]), 3 if args[1:] == ['concurrent'] else 1)
     elif mode == 'concurrent-notices':
         concurrent_notices(Path(args[0]))
+    elif mode == 'equal-line-lengths':
+        equal_line_lengths(list(map(Path, args)))
+    elif mode == 'verify-suffix':
+        verify_suffix(Path(args[0]), args[1], int(args[2]), list(map(Path, args[3:])))
     elif mode == 'shared-folders':
         case, owner = Path(args[0]), args[1]
         wanted = {str(Path(p)): owner for p in args[2:]}
