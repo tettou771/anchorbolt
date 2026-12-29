@@ -490,8 +490,12 @@ share one `--log-dir`.
 - The price: a server that is emptied, or goes back to an older copy, twice within
   2 minutes looks the same. Then the second loss is not filled again: neither the
   records the server had confirmed, nor the log lines between its older position and
-  the venue's. They stay on the venue's disk as usual, but `start` does not send them
-  later by itself.
+  the venue's. `start` does not send them later by itself. The log lines stay on the
+  venue's disk for `--log-keep` days, as usual. The records do not: confirmed ones are
+  deleted from the spool with their segment, as usual, so only those in the newest
+  segment, or in one that also holds unconfirmed records, are still there. When the PC
+  slept between the two losses, or its clock was set by more than 5 seconds, the second
+  one counts as a first one: what the server lacks and the venue still has is sent again.
 - When no folder can be made below `--log-dir` (for example because the disk is full),
   the logs of this run go to the state directory. So they do when `<binary>-<hash>/` or
   its `logs*` folder there is a link, or is less protected than `<dir>` itself: made by
