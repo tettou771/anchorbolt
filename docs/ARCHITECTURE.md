@@ -1135,7 +1135,7 @@ An app without a health endpoint that ends by itself sooner than the boot grace
 
 An update asked for while a first-run check is open waits for its result before it
 makes a backup; the command's answer says so. Roll back and reboot work during the
-wait; a Roll back during the wait cancels the waiting update. After a
+wait; a Roll back during the wait cancels the waiting update, with a `note` event. After a
 restore that failed it does not wait: the backup stays as it is, and the update runs.
 It also goes on that way, with a `note` event, when the check is still open after 3
 restarts, or after 10 minutes or twice the boot grace, whichever is longer. On Windows

@@ -391,6 +391,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     lock_guard<mutex> lock(g_updateMutex);
                     if (g_updateWaitCancelled) {
                         eventLog("[update] cancelled by a Roll back before it began");
+                        queueSuperviseEvent("note", "the waiting update was cancelled by a Roll back before it began");
                         return;
                     }
                     bool restarts = g_updateWaitRestarts >= kUpdateWaitRestarts;

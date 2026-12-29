@@ -2000,6 +2000,8 @@ except (StopIteration, AssertionError):
     check "6h2. manual rollback cancels the waiting update" ab_wait_until 5 rollback_cancelled
     check "6h2. manual rollback old binary healthy after cancelling" ab_wait_until 12 rollback_healthy
     check "6h2. cancelled update ran no step" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. cancelled update sends a note" ab_wait_until 8 rollback_event note \
+        'the waiting update was cancelled by a Roll back before it began' 1
     check "6h2. manual rollback leaves the old binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
     r=$(cmd '{"action":"update"}')
     check "6h2. an update after the cancelled one is accepted" jq -e '.ok == true' <<<"$r"
