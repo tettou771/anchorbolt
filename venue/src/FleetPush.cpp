@@ -1128,7 +1128,16 @@ struct PushSender::Core {
     void run() {
         unique_lock<mutex> lock(mu);
         for (;;) {
-            cv.wait(lock, [&] { return stopping || hasWork(); });
+            auto ready = [&] { return stopping || hasWork(); };
+            while (!cv.wait_for(lock, chrono::seconds(kIdleRetrySec), ready)) {
+                lock.unlock();
+                bool unsent = unsentRecords();
+                lock.lock();
+                // One cycle as the loop would start it: a request that fails
+                // ends it, and the waits after a refusal (retryAt) hold.
+                if (unsent) recordsDue = true;
+                logsDue = true;   // nothing new in the files: no request
+            }
             if (stopping) break;
             step(lock);
         }
@@ -1140,6 +1149,9 @@ struct PushSender::Core {
         finished = true;
         cv.notify_all();
     }
+
+    // The sender's own thread only: the ranges are its own.
+    bool unsentRecords() const { return done.contiguous() < spool.lastSeq(); }
 
     bool hasWork() const {
         return recordsDue || recActive || pruneDays > 0 ||
@@ -1693,6 +1705,9 @@ struct PushSender::Core {
 
     static constexpr int kMaxBacklogPerCycle = 50;
     static constexpr int kSlowRetrySec = 60;
+    // Without a word from the supervision loop, which starts a cycle at every
+    // poll: it waits for a reboot, or something holds it up.
+    static constexpr int kIdleRetrySec = 10;
 
     VenueStore& store;
     const StartOptions options;  // refusal settings
@@ -1815,6 +1830,7 @@ bool recordPositionSelftest(const fs::path& root) {
     check("record sign invalidates both last-folder kinds", jsafe::parse(lastData) ==
           Json{{"logs", spool.id()}, {"records", spool.id()}});
     check("first forgetting leaves log reset modes off", !core.appShip.resetMode() && !core.supShip.resetMode());
+    check("records beyond the confirmed ones are unsent", core.unsentRecords());
     check("first forgetting follows server", core.signs.last && !core.signs.active() && core.acked == 0 &&
           core.done.r == ranges({{5, 5}}).r && spool.from() == 1 && spool.lastSeq() == 12);
     reply(5, ranges({{10, 10}}), {1, 2, 3, 4, 10});
@@ -1891,6 +1907,7 @@ bool recordPositionSelftest(const fs::path& root) {
     reply(4, ranges({{5, 1000000}}), {4});
     uint64_t last = spool.lastSeq();
     check("keep ack absorbs clipped ahead only through last sequence", core.acked == last && core.ackedSnap == last);
+    check("everything confirmed leaves nothing unsent", !core.unsentRecords());
     spool.add("event", {{"text", "made after the oversized view"}});
     remaining = spool.backlog(core.done, 100);
     check("later record is still offered by backlog", remaining.size() == 1 && remaining.front().seq == last + 1);
