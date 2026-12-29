@@ -1196,6 +1196,19 @@ When the app is back after a reboot that did not happen and then ends 3 times wi
 shutdown may still be pending. A `note` event says so once, and a restart or reboot
 that is asked for does not wait.
 
+On Windows it depends on where `start` runs whether it is still there when the machine
+does not go down:
+
+| `start` was started | when the reboot does not happen |
+|---|---|
+| by Task Scheduler, without a window | it keeps running and starts the app again after 120 s |
+| in a classic console window (`conhost`) | the same, but the window closes with the shutdown request; `start` goes on without it |
+| in Windows Terminal | the terminal closes its tabs with the shutdown request, and `start` ends with them (`stop … console closed`). The app stays down until `start` is started again |
+
+For a PC that nobody attends, start it by Task Scheduler
+([its settings](#shutdown-per-platform), at the end of that section). When Windows gives up a shutdown it can leave the session locked;
+it then refuses the next reboot until somebody unlocks it.
+
 **Afterwards.** Whether the app runs again after the reboot depends on how the
 machine is set up to start it; that is up to whoever administers it, and `start`
 does not check it. `anchorbolt autostart on` is one way on Linux: its entry starts

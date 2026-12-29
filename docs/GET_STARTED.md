@@ -632,7 +632,9 @@ failure ends it at once, and it is not started again when power returns),
 *Conditions → Start the task only if the computer is on AC power* (a sign-in
 on battery does not start it), and *Settings → Stop the task if it runs longer
 than* (3 days). A shutdown that is cancelled after it began leaves the venue
-stopped: start it again. What each platform tells the supervisor at shutdown, and what hibernation and
+stopped: start it again. After a remote reboot that does not happen, a `start` from Task
+Scheduler brings the app back; one in a Windows Terminal window ends with the window
+([Remote reboot](ARCHITECTURE.md#remote-reboot)). What each platform tells the supervisor at shutdown, and what hibernation and
 a forced shutdown look like on the dashboard:
 [Architecture](ARCHITECTURE.md#shutdown-per-platform).
 
