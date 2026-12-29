@@ -299,10 +299,10 @@ for when in pending accepted; do
         check 'f. reset wish saved before any reply' ab_wait_until 30 py reset "$FOLDER" pending
     else
         require 'f. first batch accepted and reset cleared' ab_wait_until 30 py reset "$FOLDER" accepted
-        accepted_at=$(python3 -I -c 'import time; print(time.monotonic())')
+        accepted_at=$SECONDS   # one clock, this shell's: whole seconds, so 6 are at least 5
         beat
         # Time since acceptance is the condition under test, not a readiness delay.
-        require 'f. five-second crash window' ab_wait_until 8 py elapsed "$accepted_at" 5
+        require 'f. five-second crash window' ab_wait_until 9 eval '[ "$((SECONDS - accepted_at))" -ge 6 ]'
     fi
     crash_app "$START_PID"
     if [ "$when" = pending ]; then

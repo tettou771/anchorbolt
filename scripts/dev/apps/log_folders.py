@@ -412,8 +412,6 @@ def main(args):
         require(files[0].name == pos['file'], 'day changed during smoke')
         size = files[0].stat().st_size
         require(size < pos['end'] if relation == 'shorter' else size > pos['end'], 'file size did not cross server position')
-    elif mode == 'elapsed':
-        require(time.monotonic() >= float(args[0]) + float(args[1]), 'time window not elapsed')
     elif mode == 'seed':
         directory, app_path, url, token_file, owner = args
         directory = Path(directory)

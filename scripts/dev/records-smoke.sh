@@ -1732,7 +1732,7 @@ def healthy():
     phase = (root / 'phase').read_text().strip()
     if phase in ('initial', 'resumed'):
         stamps = [r['arrival'] for r in samples if r.get('phase') == phase and 'seq' in r]
-        assert stamps and time.monotonic() - stamps[-1] <= 15, (phase, stamps)
+        assert stamps and time.time() - stamps[-1] <= 15, (phase, stamps)
 
 if mode == 'watch':
     seen = set()
@@ -1745,7 +1745,7 @@ if mode == 'watch':
             for row in rows(p):
                 if row['seq'] not in seen:
                     seen.add(row['seq'])
-                    new.append(dict(phase=phase, seq=row['seq'], arrival=now))
+                    new.append(dict(phase=phase, seq=row['seq'], arrival=time.time()))   # read by another process
         if now >= next_api:
             next_api = now + 1
             try:

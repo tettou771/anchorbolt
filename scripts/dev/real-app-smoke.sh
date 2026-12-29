@@ -83,7 +83,7 @@ fi
 
 T=$(capture mktemp -d "${TMPDIR:-/tmp}/ab-real-apps.XXXXXX") || exit 2
 T=$(cd "$T" && pwd)
-STARTED=$(python3 -I -c 'import time; print(time.monotonic())')
+STARTED=$SECONDS
 SERVE_PID= START_A= START_B= XVFB_A_PID= XVFB_B_PID=
 FAILS=0
 RESULTS=()
@@ -144,7 +144,7 @@ finish() {
     trap - EXIT
     echo 'summary:'
     printf '  %s\n' ${RESULTS[@]+"${RESULTS[@]}"}
-    python3 -I -c 'import sys,time; print("elapsed: %.1f s" % (time.monotonic()-float(sys.argv[1])))' "$STARTED"
+    echo "elapsed: $((SECONDS - STARTED)) s"
     if [ "$FAILS" -gt 0 ]; then echo "FAILED: $FAILS of ${#RESULTS[@]}"; exit 1; fi
     echo "ok: ${#RESULTS[@]} passed"
     exit 0

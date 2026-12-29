@@ -422,11 +422,11 @@ no_summary && result PASS '5a. no summary before burst' || result FAIL '5a. unex
 BURST_WINDOW_SEC=10
 BURST_MAX_SEC=7
 BURST_OK=1
-BURST_START=$(python3 -I -c 'import time; print(time.monotonic())')
+BURST_START=$(python3 -I -c 'import time; print(time.time())')   # monotonic() is per process on some Pythons
 for i in 1 2 3 4 5; do send "burst n$i" || BURST_OK=0; sleep 0.05; done
 for i in 1 2 3 4; do send --alert "burst a$i" || BURST_OK=0; sleep 0.05; done
 for i in 6 7 8; do send "burst n$i" || BURST_OK=0; sleep 0.05; done
-BURST_SEC=$(python3 -I -c 'import sys, time; print("%.3f" % (time.monotonic() - float(sys.argv[1])))' "$BURST_START")
+BURST_SEC=$(python3 -I -c 'import sys, time; print("%.3f" % (time.time() - float(sys.argv[1])))' "$BURST_START")
 log "5b. burst took ${BURST_SEC}s (at most ${BURST_MAX_SEC} s to fit the ${BURST_WINDOW_SEC} s window)"
 SUMMARY='7 messages not shown (limit 5/min): 4 alert, 3 note'
 burst_rows() {
