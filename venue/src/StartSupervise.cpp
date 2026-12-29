@@ -240,6 +240,20 @@ struct AppRun {
             state.waitWithInbox(0.1);
             return LaunchResult::Retry;
         }
+        // Nothing to start while a build has the binary away: no preparation
+        // either. The build may put a new one there before it is over.
+        auto binaryAway = [&] {
+            lock_guard<mutex> lock(g_updateMutex);
+            error_code ec;
+            return g_updateBinaryAway && !fs::exists(opt.runPath, ec);
+        };
+        if (binaryAway()) {
+            string msg = "app not started while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+            state.waitWithInbox(kForkRetrySec);
+            return LaunchResult::Retry;
+        }
 #endif
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
@@ -277,14 +291,14 @@ struct AppRun {
 #endif
         // Claim the check for this spawn. No file work under the state lock.
 #ifdef _WIN32
-        bool binaryAway;
+        bool building;   // an update has or had the binary away for its build
 #endif
         {
             lock_guard<mutex> lock(g_updateMutex);
             audit = g_updateVerify.exchange(false);
             generation = g_updateGeneration;
 #ifdef _WIN32
-            binaryAway = g_updateBinaryAway;
+            building = g_updateBinaryAway;
 #endif
         }
         if (g_stop) return LaunchResult::StopAsked;
@@ -302,7 +316,7 @@ struct AppRun {
                 return LaunchResult::StopAsked;
             }
             // An update has the binary away for its build: not a bad path.
-            if (binaryAway) {
+            if (building) {
                 string msg = "app failed to launch while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
                 logWarning("anchorbolt") << msg;
                 eventLog(msg);
