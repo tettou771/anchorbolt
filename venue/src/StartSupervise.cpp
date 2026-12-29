@@ -296,6 +296,9 @@ struct AppRun {
         {
             lock_guard<mutex> lock(g_updateMutex);
             audit = g_updateVerify.exchange(false);
+            // This start is the restart that was asked for until now (whoever
+            // asks has put the binary in place before).
+            g_restartRequested = false;
             generation = g_updateGeneration;
 #ifdef _WIN32
             building = g_updateBinaryAway;

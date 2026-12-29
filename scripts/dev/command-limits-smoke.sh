@@ -367,6 +367,22 @@ else
 fi
 rm -f "$MARK"
 
+log "2a2. a restart asked for while the app is being started again"
+start_venue "$T/reboot-ok"
+old=$(app_pid)
+restarts_before=$(venue_log | grep -Fc 'remote restart requested; terminating app')
+check "2a2. kill the smoke's own app" ab_kill_pid KILL "$old"
+app_exit_seen() { venue_log | tail -5 | grep -Fq 'restarting app (#1)'; }
+check "2a2. the exit is seen" ab_wait_until 10 app_exit_seen
+r=$(cmd '{"action":"restart"}')
+check "2a2. restart accepted during the pause" jq -e '.ok == true' <<<"$r"
+new=$(wait_app "$old")
+sleep 5
+check "2a2. the app is started once" [ "$(app_pid)" = "$new" ]
+check "2a2. the new app is not stopped for it" \
+    [ "$(venue_log | grep -Fc 'remote restart requested; terminating app')" = "$restarts_before" ]
+stop_venue
+
 log "2b. reboot command fails"
 start_venue "$T/reboot-fail"
 old=$(app_pid)
