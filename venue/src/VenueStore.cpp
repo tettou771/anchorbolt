@@ -1107,6 +1107,10 @@ public:
     void acceptedId(const string& id, PushKind kind) override {
         if (!idSaved_) idSaved_ = setLogFolderId(dir_, id);
         if (lastLogFolder_.empty()) return;
+        if (lastSentStale_[(int)kind]) {
+            readLastSent();
+            lastSentStale_[(int)kind] = false;
+        }
         const char* key = kind == PushKind::Logs ? "logs" : "records";
         const string self = records().id();
         if (jsafe::str(lastSent_, key) == self) return;
@@ -1115,16 +1119,14 @@ public:
         if (fileutil::writeAtomic(lastLogFolder_, now.dump() + "\n")) lastSent_ = std::move(now);
     }
 
-    void forgetLastSent() override { lastSent_ = Json::object(); }
+    void forgetLastSent() override { lastSentStale_[0] = lastSentStale_[1] = true; }
 
     void preparePush(Json& saved) override {
         if (lastLogFolder_.empty()) return;
         // A folder is named by its spool's id: no path that JSON might not hold.
         const string self = records().id();
-        string data;
-        lastSent_ = Json::object();
-        if (fileutil::readSecretFile(lastLogFolder_, 4096, data) == fileutil::ReadResult::Ok)
-            if (Json j = jsafe::parse(data); j.is_object()) lastSent_ = std::move(j);
+        readLastSent();
+        lastSentStale_[0] = lastSentStale_[1] = false;
         auto logs = jsafe::str(lastSent_, "logs"), recs = jsafe::str(lastSent_, "records");
         if (!recs.empty() && recs != self) records().resumeAfterAck(records().savedAcked());
         if (!logs.empty() && logs != self) {
@@ -1202,6 +1204,13 @@ public:
     }
 
 private:
+    void readLastSent() {
+        string data;
+        lastSent_ = Json::object();
+        if (fileutil::readSecretFile(lastLogFolder_, 4096, data) == fileutil::ReadResult::Ok)
+            if (Json j = jsafe::parse(data); j.is_object()) lastSent_ = move(j);
+    }
+
     static string dayFile(const string& prefix) {
         return prefix + localStamp("%Y-%m-%d") + ".log";
     }
@@ -1209,6 +1218,8 @@ private:
     const fs::path dir_, cursorPath_, lastLogFolder_;
     bool idSaved_ = false;
     Json lastSent_ = Json::object();   // The token's last accepted log and record spool ids.
+    // Re-read once per kind after a sign: another start can write between their first acceptances.
+    bool lastSentStale_[2] = {};
     const int spoolKeepDays_;
     const int64_t spoolMaxBytes_;
     const string initialId_;

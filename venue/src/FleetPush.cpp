@@ -86,28 +86,57 @@ struct OutRec {
 // still there, the next sign falls into the window and nothing is sent again.
 constexpr auto kSignWindow = chrono::minutes(2);
 constexpr auto kSignMode = kSignWindow / 2;
+// Ordinary correction moves the system clock by milliseconds in two minutes.
+// More than this is sleep or a clock step: follow the server, at worst sending again.
+constexpr auto kSignClockTolerance = chrono::seconds(5);
 constexpr size_t kMaxKeptRanges = 1000;   // Bound confirmations retained across competing server views.
 
+struct SignTime {
+    chrono::steady_clock::time_point steady;
+    chrono::system_clock::time_point system;
+};
+
 namespace detail {
-thread_local function<chrono::steady_clock::time_point()> signNowForTest;
+thread_local function<SignTime()> signNowForTest;
 }
 
-static auto signNow() {
-    return detail::signNowForTest ? detail::signNowForTest() : chrono::steady_clock::now();
+static SignTime signNow() {
+    return detail::signNowForTest ? detail::signNowForTest() :
+        SignTime{chrono::steady_clock::now(), chrono::system_clock::now()};
 }
 
+// Signs stay recent and modes stay on only while both elapsed times agree.
+// The same code applies whether steady counts sleep (Windows, macOS) or not (Linux).
 struct SignMode {
     chrono::milliseconds window = kSignWindow, mode = kSignMode;
-    optional<chrono::steady_clock::time_point> last;
+    optional<SignTime> last;
     chrono::steady_clock::time_point until{};
 
-    bool active() const { return signNow() < until; }
-    bool recent() const { return last && signNow() - *last <= window; }
+    bool active() const {
+        auto now = signNow();
+        return now.steady < until && clocksAgree(now);
+    }
+    bool recent() const { return recent(signNow()); }
     bool sign(bool force = false) {
-        bool together = force || recent();
-        last = signNow();
-        if (together) until = *last + mode;
+        auto now = signNow();
+        bool together = force || recent(now);
+        last = now;
+        until = together ? last->steady + mode : chrono::steady_clock::time_point{};
         return together;
+    }
+
+private:
+    bool clocksAgree(const SignTime& now) const {
+        if (!last) return false;
+        // Convert before subtracting so even large clock steps cannot overflow ticks.
+        using Milliseconds = chrono::duration<long double, milli>;
+        auto steady = Milliseconds(now.steady.time_since_epoch()) - Milliseconds(last->steady.time_since_epoch());
+        auto system = Milliseconds(now.system.time_since_epoch()) - Milliseconds(last->system.time_since_epoch());
+        auto difference = system - steady;
+        return difference >= -kSignClockTolerance && difference <= kSignClockTolerance;
+    }
+    bool recent(const SignTime& now) const {
+        return last && now.steady - last->steady <= window && clocksAgree(now);
     }
 };
 
@@ -686,10 +715,13 @@ bool cursorSaveSelftest() {
 }
 
 struct SignClockForTest {
-    chrono::steady_clock::time_point now{};
-    function<chrono::steady_clock::time_point()> previous =
+    SignTime now{};
+    function<SignTime()> previous =
         exchange(detail::signNowForTest, [this] { return now; });
     ~SignClockForTest() { detail::signNowForTest = move(previous); }
+    void pass(chrono::milliseconds d) { now.steady += d; now.system += d; }
+    void step(chrono::milliseconds d) { now.system += d; }
+    void sleep(chrono::milliseconds d) { step(d); }
 };
 
 bool recordPositionSelftest(const fs::path& root);
@@ -789,13 +821,13 @@ bool logPositionSelftest(const fs::path& root) {
               race.acked_ == LogPos(oldest, 27) && !race.resetNext_ && !race.inflight_ && race.takeSaveNow());
 
         check("ahead sign enables reset mode", race.resetMode());
-        clock.now += kSignMode;
+        clock.pass(kSignMode);
         check("reset mode ends at its deadline", !race.resetMode() && !race.resetNext_);
         race.inflight_ = LogBatch{oldest, 27, 34, {"next"}};
         race.moveTo(*store, active, {oldest, 6});
         check("behind shortly after ahead reset mode ends resumes resets", race.resetMode() && race.offset_ == 27);
         race.accepted(*store);
-        clock.now += kSignWindow + chrono::milliseconds(1);
+        clock.pass(kSignWindow + chrono::milliseconds(1));
         race.moveTo(*store, active, {oldest, 6});
         check("behind outside ahead window follows server", !race.resetMode() && race.offset_ == 6);
 
@@ -814,7 +846,7 @@ bool logPositionSelftest(const fs::path& root) {
               Json{{"logs", store->records().id()}, {"records", store->records().id()}});
         check("first behind position moves", back.offset_ == 6 && back.acked_ == LogPos(sup, 6) &&
               !back.inflight_ && !back.resetNext_);
-        clock.now += kSignWindow + chrono::milliseconds(1);
+        clock.pass(kSignWindow + chrono::milliseconds(1));
         back.inflight_ = LogBatch{sup, 6, 13, {"second"}};
         back.accepted(*store);
         back.inflight_ = LogBatch{sup, 13, 19, {"third"}};
@@ -823,7 +855,7 @@ bool logPositionSelftest(const fs::path& root) {
         back.inflight_ = LogBatch{sup, 6, 13, {"second"}};
         back.accepted(*store);
         back.inflight_ = LogBatch{sup, 13, 19, {"third"}};
-        clock.now += chrono::seconds(1);
+        clock.pass(chrono::seconds(1));
         own = back.cursorJson(); own["reset"] = true;
         batch = frozen(back);
         back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
@@ -831,11 +863,11 @@ bool logPositionSelftest(const fs::path& root) {
         check("second behind position keeps cursor, frozen batch and reset", back.cursorJson() == own &&
               frozen(back) == batch && back.takeSaveNow() && back.resetMode());
         back.accepted(*store);
-        clock.now += kSignMode;
+        clock.pass(kSignMode);
         check("behind reset mode ends", !back.resetMode() && !back.resetNext_);
 
         back.otherStart();
-        clock.now += kSignMode;
+        clock.pass(kSignMode);
         back.inflight_ = LogBatch{sup, 19, 26, {"fourth"}};
         back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
         check("record keep sign counts toward a later behind position", back.offset_ == 19 && back.resetMode());
@@ -860,6 +892,85 @@ bool logPositionSelftest(const fs::path& root) {
             string phrase = "[log] the fleet server's position for the " + src + " log is another start's (";
             auto first = events.find(phrase);
             check("one conflict event per source", first != string::npos && events.find(phrase, first + 1) == string::npos);
+        }
+
+        // Each case starts with its own sign history and confirmed position.
+        for (auto step : {chrono::milliseconds(1000), chrono::milliseconds(-1000),
+                          chrono::milliseconds(5000), chrono::milliseconds(-5000),
+                          chrono::milliseconds(5001), chrono::milliseconds(-5001),
+                          chrono::milliseconds(600000), chrono::milliseconds(-3600000)}) {
+            SignClockForTest clock;
+            LogShipper s("app", "app-");
+            s.init(saved["app"], *store);
+            auto accept = [&] {
+                s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+                s.accepted(*store);
+            };
+            accept();
+            s.moveTo(*store, active, {oldest, 6});
+            accept();
+            clock.pass(chrono::seconds(1));
+            clock.step(step);
+            s.moveTo(*store, active, {oldest, 6});
+            bool close = step >= -kSignClockTolerance && step <= kSignClockTolerance;
+            check("second behind respects clock tolerance in either direction",
+                  s.resetMode() == close && s.resetNext_ == close && s.offset_ == (close ? 13 : 6));
+        }
+        for (bool backwards : {false, true}) {
+            SignClockForTest clock;
+            LogShipper s("app", "app-");
+            s.init(saved["app"], *store);
+            auto accept = [&] {
+                s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+                s.accepted(*store);
+            };
+            accept();
+            s.moveTo(*store, active, {oldest, 6});
+            accept();
+            clock.pass(chrono::seconds(1));
+            s.moveTo(*store, active, {oldest, 6});
+            check("close behind signs enable mode before clock change", s.resetMode());
+            accept();
+            if (backwards) clock.step(-chrono::hours(1));
+            else clock.sleep(chrono::minutes(10));
+            check("sleep or backwards step ends log reset mode", !s.resetMode());
+            s.moveTo(*store, active, {oldest, 6});
+            check("first sign after clock change follows without reviving mode",
+                  !s.resetMode() && !s.resetNext_ && s.offset_ == 6);
+            accept();
+            clock.pass(chrono::seconds(1));
+            s.moveTo(*store, active, {oldest, 6});
+            check("next close sign after clock change enables reset mode again", s.resetMode() && s.offset_ == 13);
+        }
+        {
+            SignClockForTest clock;
+            LogShipper s("app", "app-");
+            s.init(saved["app"], *store);
+            s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+            s.accepted(*store);
+            s.moveTo(*store, active, {oldest, 6});
+            s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+            s.accepted(*store);
+            clock.pass(chrono::minutes(10));
+            s.moveTo(*store, active, {oldest, 6});
+            check("sleep counted by both clocks follows server", !s.resetMode() && !s.resetNext_ && s.offset_ == 6);
+
+            // Another start can write both kinds after the sign, before our acceptance.
+            fileutil::writeAtomic(last, Json{{"logs", "other-l"}, {"records", "other-r"}}.dump());
+            store->acceptedId("position-app", PushKind::Records);
+            check("records acceptance after sign preserves other start's logs id", rewritten() ==
+                  Json{{"logs", "other-l"}, {"records", store->records().id()}});
+            store->acceptedId("position-app", PushKind::Logs);
+            check("logs acceptance after sign completes both own ids", rewritten() ==
+                  Json{{"logs", store->records().id()}, {"records", store->records().id()}});
+
+            // Another start can write between the first acceptances of the two kinds.
+            s.moveTo(*store, active, {oldest, 0});
+            store->acceptedId("position-app", PushKind::Logs);
+            fileutil::writeAtomic(last, Json{{"logs", "other-l"}, {"records", "other-r"}}.dump());
+            store->acceptedId("position-app", PushKind::Records);
+            check("records acceptance after logs rereads other start's ids", rewritten() ==
+                  Json{{"logs", "other-l"}, {"records", store->records().id()}});
         }
     }
 
@@ -1424,6 +1535,8 @@ struct PushSender::Core {
         for (const auto& rec : batch) sent.add(rec.seq);
         if (forgottenSpool(done, from, sent, view)) {
             store.forgetLastSent();
+            // Release the old floor before a fresh sign makes the window recent again.
+            if (!signs.recent()) spool.resumeAfterAck(0);
             if (signs.sign()) {
                 appShip.otherStart();
                 supShip.otherStart();
@@ -1704,13 +1817,13 @@ bool recordPositionSelftest(const fs::path& root) {
     check("first forgetting follows server", core.signs.last && !core.signs.active() && core.acked == 0 &&
           core.done.r == ranges({{5, 5}}).r && spool.from() == 1 && spool.lastSeq() == 12);
     reply(5, ranges({{10, 10}}), {1, 2, 3, 4, 10});
-    clock.now += chrono::milliseconds(1);
+    clock.pass(chrono::milliseconds(1));
     reply(0, ranges({{6, 6}}), {6});
     check("second forgetting enables both log reset modes", core.appShip.resetMode() && core.supShip.resetMode());
     check("second forgetting keeps done and contiguous ack", core.signs.active() && core.acked == 6 &&
           core.ackedSnap == 6 && core.done.r == ranges({{1, 6}, {10, 10}}).r);
     check("floor uses current ack instead of saved ack", spool.savedAcked() == 0 && spool.from() == 7);
-    clock.now += core.signs.mode + chrono::milliseconds(1);
+    clock.pass(core.signs.mode + chrono::milliseconds(1));
     check("keep and log reset modes expire together", !core.signs.active() &&
           !core.appShip.resetMode() && !core.supShip.resetMode());
     reply(0, ranges({{7, 7}}), {7});
@@ -1743,18 +1856,18 @@ bool recordPositionSelftest(const fs::path& root) {
     check("save current ack", spool.save(core.acked));
     PushSender::Core restarted(options, *store);
     check("new run starts with saved ack and fresh signs", restarted.acked == 10 && !restarted.signs.last && !restarted.signs.active());
-    clock.now += core.signs.mode;
+    clock.pass(core.signs.mode);
     reply(10, {}, {});
     check("expired keep mode follows the server; the floor stays while signs are recent", !core.signs.active() &&
           core.acked == 10 && core.done.r == ranges({{1, 10}}).r && spool.from() == 11);
-    clock.now += core.signs.window + chrono::milliseconds(1);
+    clock.pass(core.signs.window + chrono::milliseconds(1));
     reply(10, {}, {});
     check("floor is gone once the window is over", spool.from() == 1);
     reply(0, ranges({{11, 11}}), {11});
     remaining = spool.backlog(core.done, 100);
     check("forgetting outside window sends everything still here again", !core.signs.active() && core.acked == 0 &&
           !remaining.empty() && remaining.front().seq == 1 && !core.appShip.resetMode() && !core.supShip.resetMode());
-    clock.now += core.signs.window + chrono::milliseconds(1);
+    clock.pass(core.signs.window + chrono::milliseconds(1));
     reply(0, ranges({{12, 12}}), {12});
     check("two isolated forgettings never enable keep mode", !core.signs.active() &&
           core.acked == 0 && core.done.r == ranges({{12, 12}}).r);
@@ -1784,6 +1897,45 @@ bool recordPositionSelftest(const fs::path& root) {
     check("more than 1000 kept ranges follows server again", !core.signs.active() && core.acked == 0 &&
           core.done.r == ranges({{2, 2}, {2002, 2002}}).r && spool.from() == 1);
     spool.closeClean();
+
+    for (const string change : {"sleep", "backwards", "both"}) {
+        SignClockForTest clock;
+        auto folder = root / change;
+        unique_ptr<VenueStore> store(newDiskStore(folder, 3, 1048576, "clock-" + change,
+                                                folder / "last-log-folder.json"));
+        RestoreStore restore{exchange(g_store, store.get())};
+        auto& spool = store->records();
+        for (int i = 1; i <= 12; ++i) spool.add("event", {{"text", to_string(i)}});
+        PushSender::Core core(options, *store);
+        auto reply = [&](uint64_t seq, records::RangeSet ahead) {
+            RecReply r;
+            r.kind = RecReply::Stored;
+            r.spool = spool.id();
+            r.seq = seq;
+            r.ahead = ahead;
+            core.applyServerView(r, spool.id(), spool.from(), {}, {});
+        };
+        reply(4, ranges({{10, 10}}));
+        reply(0, ranges({{5, 5}}));
+        reply(5, ranges({{10, 10}}));
+        clock.pass(chrono::seconds(1));
+        reply(0, ranges({{6, 6}}));
+        check("clock test starts with keep mode and a resend floor",
+              core.signs.active() && core.acked == 6 && spool.from() == 7);
+        if (change == "sleep") clock.sleep(chrono::minutes(10));
+        else if (change == "backwards") clock.step(-chrono::hours(1));
+        else clock.pass(chrono::minutes(10));
+        check("clock change ends keep and both log reset modes", !core.signs.active() &&
+              !core.appShip.resetMode() && !core.supShip.resetMode());
+        reply(0, {});
+        auto offered = spool.backlog(core.done, 100);
+        bool all = offered.size() == spool.lastSeq();
+        for (size_t i = 0; i < offered.size(); ++i) all = all && offered[i].seq == i + 1;
+        check("empty server after clock change releases floor and offers every retained record",
+              !core.signs.active() && core.acked == 0 && core.ackedSnap == 0 &&
+              core.done.r.empty() && spool.from() == 1 && all);
+        spool.closeClean();
+    }
     return ok;
 }
 
