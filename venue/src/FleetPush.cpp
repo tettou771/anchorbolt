@@ -78,6 +78,84 @@ struct OutRec {
     string body;
 };
 
+// Signs that another start sends for this app (the server has forgotten our
+// spool, or holds a log position that is not ours). Two starts replace each
+// other with every report, a few seconds apart; a server that is restored or
+// emptied twice is so minutes or more apart. Two signs within the window
+// switch the modes on, for half of it: when they end with the other start
+// still there, the next sign falls into the window and nothing is sent again.
+constexpr auto kSignWindow = chrono::minutes(2);
+constexpr auto kSignMode = kSignWindow / 2;
+// Ordinary correction moves the system clock by milliseconds in two minutes.
+// More than this is sleep or a clock step: follow the server, at worst sending again.
+constexpr auto kSignClockTolerance = chrono::seconds(5);
+constexpr size_t kMaxKeptRanges = 1000;   // Bound confirmations retained across competing server views.
+
+struct SignTime {
+    chrono::steady_clock::time_point steady;
+    chrono::system_clock::time_point system;
+};
+
+namespace detail {
+thread_local function<SignTime()> signNowForTest;
+}
+
+static SignTime signNow() {
+    return detail::signNowForTest ? detail::signNowForTest() :
+        SignTime{chrono::steady_clock::now(), chrono::system_clock::now()};
+}
+
+// Signs stay recent and modes stay on only while both elapsed times agree.
+// The same code applies whether steady counts sleep (Windows, macOS) or not (Linux).
+struct SignMode {
+    chrono::milliseconds window = kSignWindow, mode = kSignMode;
+    optional<SignTime> last;
+    chrono::steady_clock::time_point until{};
+
+    bool active() const {
+        auto now = signNow();
+        return now.steady < until && clocksAgree(now);
+    }
+    bool recent() const { return recent(signNow()); }
+    bool sign(bool force = false) {
+        auto now = signNow();
+        bool together = force || recent(now);
+        last = now;
+        until = together ? last->steady + mode : chrono::steady_clock::time_point{};
+        return together;
+    }
+
+private:
+    bool clocksAgree(const SignTime& now) const {
+        if (!last) return false;
+        // Convert before subtracting so even large clock steps cannot overflow ticks.
+        using Milliseconds = chrono::duration<long double, milli>;
+        auto steady = Milliseconds(now.steady.time_since_epoch()) - Milliseconds(last->steady.time_since_epoch());
+        auto system = Milliseconds(now.system.time_since_epoch()) - Milliseconds(last->system.time_since_epoch());
+        auto difference = system - steady;
+        return difference >= -kSignClockTolerance && difference <= kSignClockTolerance;
+    }
+    bool recent(const SignTime& now) const {
+        return last && now.steady - last->steady <= window && clocksAgree(now);
+    }
+};
+
+// A restored copy still covers some older confirmations; a forgotten spool covers none.
+static bool forgottenSpool(const records::RangeSet& done, uint64_t from,
+                           const records::RangeSet& batch, const records::RangeSet& view) {
+    bool had = false;
+    for (auto [a, b] : done.r) {
+        a = max(a, from);
+        if (a > b || batch.countIn(a, b) == b - a + 1) continue;
+        had = true;
+        for (auto [c, d] : view.r) {
+            uint64_t lo = max(a, c), hi = min(b, d);
+            if (lo <= hi && batch.countIn(lo, hi) < hi - lo + 1) return false;
+        }
+    }
+    return had;
+}
+
 // Best-effort push to the fleet server. Failures never affect supervision;
 // reachability changes are logged once, not per attempt. Lives on the
 // PushSender thread only (no locking of its own).
@@ -242,6 +320,11 @@ public:
         }
     }
 
+    // Repeated record forgetting also makes each log batch a reset for a while.
+    void otherStart() { signs_.sign(true); }
+    bool resetMode() const { return signs_.active(); }
+    void signWindow(chrono::milliseconds window) { signs_.window = window; signs_.mode = window / 2; }
+
     // A new cycle: allow up to kMaxBatchesPerCycle more batches (the pace a
     // big backlog drains at, as before the sender thread).
     void nudge() { budget_ = kMaxBatchesPerCycle; }
@@ -257,10 +340,10 @@ public:
         if (!inflight_) inflight_ = nextBatch(store, active);
         if (!inflight_) { budget_ = 0; return; }   // drained
         --budget_;
-        LogReply r = push.logs(src_, *inflight_, acked_, resetNext_);
+        LogReply r = push.logs(src_, *inflight_, acked_, resetNext_ || resetMode());
         bool smallTaken = false;
         if (r.kind == LogReply::TooLarge && inflight_->lines.size() == 1 && (smallTaken = takesSmall(push)))
-            r = push.logs(src_, *inflight_, acked_, resetNext_);
+            r = push.logs(src_, *inflight_, acked_, resetNext_ || resetMode());
         if (r.kind != LogReply::Refused && r.status > 0 && refused_) {
             refused_ = false;
             eventLog("[log] server accepts " + src_ + " log uploads again");
@@ -366,6 +449,7 @@ public:
 private:
     friend bool logPositionSelftest(const fs::path& root);
     void accepted(VenueStore& store) {
+        acceptedThisRun_ = true;
         saveNow_ |= resetNext_;
         offset_ = inflight_->end;
         acked_ = LogPos{inflight_->file, inflight_->end};
@@ -428,11 +512,11 @@ private:
         budget_ = 0;
     }
 
-    // One of our log file names: the prefix, ".log", no path separators.
+    // One of our log file names: the prefix, ".log", in between only what we use.
     bool ours(const string& n) const {
         return n.rfind(prefix_, 0) == 0 && n.size() > 4 &&
                n.compare(n.size() - 4, 4, ".log") == 0 &&
-               n.find_first_of("/\\") == string::npos;
+               n.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") == string::npos;
     }
 
     // The server holds `pos` for this source, not what we sent as prev:
@@ -442,18 +526,30 @@ private:
     // the server to accept it as a reset. The cursor's file is what
     // pruneLogs protects, so files to be re-sent stay on disk.
     void moveTo(VenueStore& store, const string& active, const LogPos& pos) {
+        const string& pf = pos.first;
+        bool mine = ours(pf);
+        string shown = mine ? pf : "a file that is not ours";
+        if (acceptedThisRun_ && acked_ && pos != *acked_) {
+            store.forgetLastSent();
+            if (signs_.sign(pos > *acked_)) {
+                // A reset is always accepted, so this frozen batch cannot loop on Moved.
+                resetNext_ = saveNow_ = dirty_ = true;
+                if (!exchange(otherStartSaid_, true))
+                    eventLog("[log] the fleet server's position for the " + src_ + " log is another start's (" +
+                             shown + ":" + to_string(pos.second) + "); continuing at our own");
+                return;
+            }
+        }
         string was = file_ + ":" + to_string(offset_);
         inflight_.reset();
         maxLines_ = kMaxBatchLines;
-        const string& pf = pos.first;
-        bool mine = ours(pf);
         optional<LogSpan> span = mine ? store.logSpan(pf) : nullopt;
         dirty_ = true;
         if (span && pos.second >= span->base && span->end >= pos.second) {
             file_ = pf;
             offset_ = pos.second;
             acked_ = pos;
-            eventLog("[log] server holds the " + src_ + " log up to " + pf + ":" +
+            eventLog("[log] server holds the " + src_ + " log up to " + shown + ":" +
                      to_string(pos.second) + " (cursor was " + was + "); resuming from there");
             return;
         }
@@ -470,7 +566,7 @@ private:
         offset_ = bspan ? bspan->base : 0;
         acked_.reset();
         resetNext_ = saveNow_ = true;
-        eventLog("[log] server holds the " + src_ + " log up to " + pf + ":" +
+        eventLog("[log] server holds the " + src_ + " log up to " + shown + ":" +
                  to_string(pos.second) + ", which this machine no longer has (cursor was " +
                  was + "); resending from the start of " + best + " as a reset");
     }
@@ -566,6 +662,8 @@ private:
     optional<LogPos> acked_;       // the server's position as last confirmed (prev)
     bool saveNow_ = false;        // reset transitions are persisted immediately
     bool resetNext_ = false;       // next batch does not continue acked_
+    SignMode signs_;
+    bool acceptedThisRun_ = false, otherStartSaid_ = false;   // see moveTo
     bool refused_ = false;         // 401/403 state (logged once per change)
     string rejectedSaid_;          // 400/415: the reply last logged ("" = none)
     size_t maxLines_ = kMaxBatchLines;  // lines per batch (smaller after a 413)
@@ -616,8 +714,21 @@ bool cursorSaveSelftest() {
     return !saved.needed(false, 3, state);
 }
 
+struct SignClockForTest {
+    SignTime now{};
+    function<SignTime()> previous =
+        exchange(detail::signNowForTest, [this] { return now; });
+    ~SignClockForTest() { detail::signNowForTest = move(previous); }
+    void pass(chrono::milliseconds d) { now.steady += d; now.system += d; }
+    void step(chrono::milliseconds d) { now.system += d; }
+    void sleep(chrono::milliseconds d) { step(d); }
+};
+
+bool recordPositionSelftest(const fs::path& root);
+
 // Exercises persistence and reset transitions without a server or network.
 bool logPositionSelftest(const fs::path& root) {
+    SignClockForTest clock;
     bool ok = true;
     auto check = [&](const char* name, bool value) {
         if (!value) { cerr << "FAIL log-position: " << name << endl; ok = false; }
@@ -664,6 +775,204 @@ bool logPositionSelftest(const fs::path& root) {
           missing.offset_ == 6 && !missing.resetNext_);
     missing.moveTo(*store, store->activeLog("app-"), {oldest, 6});
     check("server corrects missing cursor", missing.file_ == oldest && missing.offset_ == 6 && !missing.resetNext_);
+
+    {
+        struct RestoreStore {
+            VenueStore* previous;
+            ~RestoreStore() { g_store = previous; }
+        } restore{exchange(g_store, store.get())};
+        const string active = store->activeLog("app-");
+        auto frozen = [](const LogShipper& s) {
+            return s.inflight_ ? Json{{"file", s.inflight_->file}, {"start", s.inflight_->start},
+                                     {"end", s.inflight_->end}, {"lines", s.inflight_->lines}} : Json();
+        };
+        LogShipper race("app", "app-");
+        race.init(saved["app"], *store);
+        race.inflight_ = LogBatch{oldest, 13, 20, {"own next line"}};
+        race.accepted(*store);
+        race.inflight_ = LogBatch{oldest, 20, 27, {"own pending line"}};
+        auto own = race.cursorJson();
+        own["reset"] = true;
+        auto batch = frozen(race);
+        race.clearDirty();
+        store->acceptedId("position-app", PushKind::Logs);
+        store->acceptedId("position-app", PushKind::Records);
+        fileutil::writeAtomic(last, "{}");
+        race.moveTo(*store, active, {"z-foreign\ninjected-ahead.log", 100});
+        auto rewritten = [&] {
+            string data;
+            fileutil::readSecretFile(last, 4096, data);
+            return jsafe::parse(data);
+        };
+        store->acceptedId("position-app", PushKind::Logs);
+        check("ahead sign makes next log acceptance rewrite last folder", jsafe::str(rewritten(), "logs") == store->records().id());
+        store->acceptedId("position-app", PushKind::Records);
+        check("ahead sign makes next record acceptance rewrite last folder", jsafe::str(rewritten(), "records") == store->records().id());
+        check("ahead position keeps cursor and frozen batch, adds reset", race.cursorJson() == own &&
+              frozen(race) == batch && race.dirty() && race.takeSaveNow());
+        race.moveTo(*store, active, {"app-2099-01-01.log", 1});
+        check("ahead file also keeps cursor and reset wish", race.cursorJson() == own && frozen(race) == batch);
+        store->saveCursor({{"app", race.cursorJson()}});
+        LogShipper retry("app", "app-");
+        retry.init(store->loadCursor()["app"], *store);
+        check("reset wish survives restart", retry.cursorJson() == own && !retry.acceptedThisRun_);
+        race.accepted(*store);
+        check("accepting reset advances own cursor and clears wish", race.offset_ == 27 &&
+              race.acked_ == LogPos(oldest, 27) && !race.resetNext_ && !race.inflight_ && race.takeSaveNow());
+
+        check("ahead sign enables reset mode", race.resetMode());
+        clock.pass(kSignMode);
+        check("reset mode ends at its deadline", !race.resetMode() && !race.resetNext_);
+        race.inflight_ = LogBatch{oldest, 27, 34, {"next"}};
+        race.moveTo(*store, active, {oldest, 6});
+        check("behind shortly after ahead reset mode ends resumes resets", race.resetMode() && race.offset_ == 27);
+        race.accepted(*store);
+        clock.pass(kSignWindow + chrono::milliseconds(1));
+        race.moveTo(*store, active, {oldest, 6});
+        check("behind outside ahead window follows server", !race.resetMode() && race.offset_ == 6);
+
+        LogShipper back("sup", "anchorbolt-");
+        const string sup = "anchorbolt-2000-01-01.log";
+        fileutil::writeAtomic(folder / sup, "first\nsecond\n");
+        back.init({{"file", sup}, {"offset", 0}}, *store);
+        back.inflight_ = LogBatch{sup, 0, 13, {"first", "second"}};
+        back.accepted(*store);
+        back.inflight_ = LogBatch{sup, 13, 19, {"third"}};
+        fileutil::writeAtomic(last, "{}");
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
+        store->acceptedId("position-app", PushKind::Logs);
+        store->acceptedId("position-app", PushKind::Records);
+        check("first behind also invalidates both last-folder kinds", rewritten() ==
+              Json{{"logs", store->records().id()}, {"records", store->records().id()}});
+        check("first behind position moves", back.offset_ == 6 && back.acked_ == LogPos(sup, 6) &&
+              !back.inflight_ && !back.resetNext_);
+        clock.pass(kSignWindow + chrono::milliseconds(1));
+        back.inflight_ = LogBatch{sup, 6, 13, {"second"}};
+        back.accepted(*store);
+        back.inflight_ = LogBatch{sup, 13, 19, {"third"}};
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
+        check("behind-behind outside window follows again", back.offset_ == 6 && !back.resetMode() && !back.resetNext_);
+        back.inflight_ = LogBatch{sup, 6, 13, {"second"}};
+        back.accepted(*store);
+        back.inflight_ = LogBatch{sup, 13, 19, {"third"}};
+        clock.pass(chrono::seconds(1));
+        own = back.cursorJson(); own["reset"] = true;
+        batch = frozen(back);
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 0});
+        check("second behind position keeps cursor, frozen batch and reset", back.cursorJson() == own &&
+              frozen(back) == batch && back.takeSaveNow() && back.resetMode());
+        back.accepted(*store);
+        clock.pass(kSignMode);
+        check("behind reset mode ends", !back.resetMode() && !back.resetNext_);
+
+        back.otherStart();
+        clock.pass(kSignMode);
+        back.inflight_ = LogBatch{sup, 19, 26, {"fourth"}};
+        back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
+        check("record keep sign counts toward a later behind position", back.offset_ == 19 && back.resetMode());
+
+        LogShipper before("app", "app-");
+        before.init(saved["app"], *store);
+        before.moveTo(*store, active, {"app-2000-01-02.log", 6});
+        check("before acceptance ahead still moves", before.file_ == "app-2000-01-02.log" && before.offset_ == 6);
+        before.moveTo(*store, active, {oldest, 6});
+        before.moveTo(*store, active, {oldest, 0});
+        check("before acceptance repeated behind still moves", before.file_ == oldest && before.offset_ == 0 &&
+              !before.resetNext_ && !before.signs_.last);
+        const string foreign = "app-foreign\ninjected-follow.log";
+        check("line break is not our file name", !before.ours(foreign));
+        before.moveTo(*store, active, {foreign, 6});
+        int64_t at = 0;
+        string events = store->readLog(store->activeLog("anchorbolt-"), at, 65536);
+        check("foreign names never reach either event path", events.find("injected-") == string::npos &&
+              events.find("a file that is not ours:100") != string::npos &&
+              events.find("a file that is not ours:6") != string::npos);
+        for (const string src : {"app", "sup"}) {
+            string phrase = "[log] the fleet server's position for the " + src + " log is another start's (";
+            auto first = events.find(phrase);
+            check("one conflict event per source", first != string::npos && events.find(phrase, first + 1) == string::npos);
+        }
+
+        // Each case starts with its own sign history and confirmed position.
+        for (auto step : {chrono::milliseconds(1000), chrono::milliseconds(-1000),
+                          chrono::milliseconds(5000), chrono::milliseconds(-5000),
+                          chrono::milliseconds(5001), chrono::milliseconds(-5001),
+                          chrono::milliseconds(600000), chrono::milliseconds(-3600000)}) {
+            SignClockForTest clock;
+            LogShipper s("app", "app-");
+            s.init(saved["app"], *store);
+            auto accept = [&] {
+                s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+                s.accepted(*store);
+            };
+            accept();
+            s.moveTo(*store, active, {oldest, 6});
+            accept();
+            clock.pass(chrono::seconds(1));
+            clock.step(step);
+            s.moveTo(*store, active, {oldest, 6});
+            bool close = step >= -kSignClockTolerance && step <= kSignClockTolerance;
+            check("second behind respects clock tolerance in either direction",
+                  s.resetMode() == close && s.resetNext_ == close && s.offset_ == (close ? 13 : 6));
+        }
+        for (bool backwards : {false, true}) {
+            SignClockForTest clock;
+            LogShipper s("app", "app-");
+            s.init(saved["app"], *store);
+            auto accept = [&] {
+                s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+                s.accepted(*store);
+            };
+            accept();
+            s.moveTo(*store, active, {oldest, 6});
+            accept();
+            clock.pass(chrono::seconds(1));
+            s.moveTo(*store, active, {oldest, 6});
+            check("close behind signs enable mode before clock change", s.resetMode());
+            accept();
+            if (backwards) clock.step(-chrono::hours(1));
+            else clock.sleep(chrono::minutes(10));
+            check("sleep or backwards step ends log reset mode", !s.resetMode());
+            s.moveTo(*store, active, {oldest, 6});
+            check("first sign after clock change follows without reviving mode",
+                  !s.resetMode() && !s.resetNext_ && s.offset_ == 6);
+            accept();
+            clock.pass(chrono::seconds(1));
+            s.moveTo(*store, active, {oldest, 6});
+            check("next close sign after clock change enables reset mode again", s.resetMode() && s.offset_ == 13);
+        }
+        {
+            SignClockForTest clock;
+            LogShipper s("app", "app-");
+            s.init(saved["app"], *store);
+            s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+            s.accepted(*store);
+            s.moveTo(*store, active, {oldest, 6});
+            s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+            s.accepted(*store);
+            clock.pass(chrono::minutes(10));
+            s.moveTo(*store, active, {oldest, 6});
+            check("sleep counted by both clocks follows server", !s.resetMode() && !s.resetNext_ && s.offset_ == 6);
+
+            // Another start can write both kinds after the sign, before our acceptance.
+            fileutil::writeAtomic(last, Json{{"logs", "other-l"}, {"records", "other-r"}}.dump());
+            store->acceptedId("position-app", PushKind::Records);
+            check("records acceptance after sign preserves other start's logs id", rewritten() ==
+                  Json{{"logs", "other-l"}, {"records", store->records().id()}});
+            store->acceptedId("position-app", PushKind::Logs);
+            check("logs acceptance after sign completes both own ids", rewritten() ==
+                  Json{{"logs", store->records().id()}, {"records", store->records().id()}});
+
+            // Another start can write between the first acceptances of the two kinds.
+            s.moveTo(*store, active, {oldest, 0});
+            store->acceptedId("position-app", PushKind::Logs);
+            fileutil::writeAtomic(last, Json{{"logs", "other-l"}, {"records", "other-r"}}.dump());
+            store->acceptedId("position-app", PushKind::Records);
+            check("records acceptance after logs rereads other start's ids", rewritten() ==
+                  Json{{"logs", "other-l"}, {"records", store->records().id()}});
+        }
+    }
 
     // Both sources keep their own confirmed positions when another folder sent.
     saved["sup"] = {{"file", "anchorbolt-2000-01-01.log"}, {"offset", 7},
@@ -748,7 +1057,7 @@ bool logPositionSelftest(const fs::path& root) {
     store->preparePush(saved);
     check("unreadable last folder adds no reset", !saved["app"].contains("reset"));
     store->records().closeClean();
-    return ok;
+    return recordPositionSelftest(root / "records") && ok;
 }
 
 struct PushSender::Core {
@@ -768,6 +1077,17 @@ struct PushSender::Core {
             long n = strtol(value, &end, 10);
             if (end != value && !*end && n > 0 && n <= 3600) hour = (int)n;
         }
+        // Test hook: shorten the window and keep/reset mode together.
+        if (const char* value = getenv("ANCHORBOLT_TEST_OTHER_START_SEC")) {
+            char* end = nullptr;
+            long n = strtol(value, &end, 10);
+            if (end != value && !*end && n >= 2 && n <= 600) {
+                signs.window = chrono::seconds(n);
+                signs.mode = signs.window / 2;
+            }
+        }
+        appShip.signWindow(signs.window);
+        supShip.signWindow(signs.window);
         oversize = OversizeImages(hour);
         oversize.load(jsafe::object(saved, "oversize"), unixMs());
         cursorSnap = cursorJson();
@@ -1054,7 +1374,7 @@ struct PushSender::Core {
                 }
             }
             if (live && r.kind == RecReply::Partial) order.skipLive = true;
-            applyServerView(r, id, gone, batch);
+            applyServerView(r, id, from, gone, batch);
             oversizeEvent(imageEvent);
             updateCovered();
             return r.kind == RecReply::Stored;   // 507: the rest goes next cycle
@@ -1181,10 +1501,9 @@ struct PushSender::Core {
         return false;
     }
 
-    // Take the server's position as the truth: it may be ahead of what we
-    // saved (our position is saved lazily) or behind it (its data folder
-    // was restored from an older copy: what we still have goes again).
-    void applyServerView(const RecReply& r, const string& id, const records::RangeSet& gone,
+    // Follow restores; nearby forgettings keep this run's confirmations temporarily
+    // so competing starts do not keep resending their whole spools.
+    void applyServerView(const RecReply& r, const string& id, uint64_t from, const records::RangeSet& gone,
                          const vector<SpoolRec>& batch) {
         if (*r.spool != id) return;   // answer for an identity we no longer use
         uint64_t last = spool.lastSeq();
@@ -1209,8 +1528,35 @@ struct PushSender::Core {
             updateCovered();
             return;
         }
-        if (r.seq < acked) {
-            uint64_t from = spool.from();
+        // Only numbers made here count: kept ones would settle records made later.
+        records::RangeSet view, sent;
+        for (auto [a, b] : r.ahead.r) view.add(a, min(b, last));
+        if (r.seq > 0) view.add(1, r.seq);
+        for (const auto& rec : batch) sent.add(rec.seq);
+        if (forgottenSpool(done, from, sent, view)) {
+            store.forgetLastSent();
+            // Release the old floor before a fresh sign makes the window recent again.
+            if (!signs.recent()) spool.resumeAfterAck(0);
+            if (signs.sign()) {
+                appShip.otherStart();
+                supShip.otherStart();
+                if (!exchange(otherStartSaid, true)) {
+                    string msg = "another start sends for this app with the same token: the fleet server follows only one of them at a time, so some of what they send can be stored twice or be missing there. Give every app a token of its own";
+                    logWarning("anchorbolt") << msg;
+                    eventLog(msg);
+                    spool.add("event", {{"event", "note"}, {"text", msg}});
+                }
+            }
+        }
+        bool keep = signs.active();
+        if (keep) {
+            for (auto [a, b] : view.r) done.add(a, b);
+            if (done.r.size() > kMaxKeptRanges) {
+                signs = {signs.window, signs.mode};
+                keep = false;
+            }
+        }
+        if (!keep && r.seq < acked) {
             string msg = "[records] the fleet server holds records only up to " + to_string(r.seq) +
                          " (it had confirmed " + to_string(acked) + "); " +
                          (from <= r.seq + 1
@@ -1227,9 +1573,12 @@ struct PushSender::Core {
             eventLog("[records] the fleet server refused " + to_string(refused) +
                              " record(s) (see its log); not sent again");
         }
-        done = r.ahead;
-        if (r.seq > 0) done.add(1, r.seq);
-        acked = r.seq;
+        if (!keep) done = move(view);
+        acked = keep ? done.contiguous() : r.seq;
+        // The floor outlives keep mode until the window is over: with the other
+        // start still there, the next sign finds everything confirmed below it.
+        if (keep) spool.resumeAfterAck(acked);
+        else if (!signs.recent()) spool.resumeAfterAck(0);
         ackedSnap = acked;
         spool.settleSkipped(done, gone, r.kind == RecReply::Stored);
         spool.settle(acked);
@@ -1379,7 +1728,9 @@ struct PushSender::Core {
     int backlogBudget = 0;         // backlog requests left this cycle
     RecordOrder order;
     chrono::steady_clock::time_point retryAt{};   // no record request before this
-    records::RangeSet done;        // seqs the server holds (its last reply)
+    records::RangeSet done;        // confirmed seqs; kept across replies after repeated forgetting
+    SignMode signs;
+    bool otherStartSaid = false;   // one warning and note per run
     uint64_t acked = 0;            // ...every seq up to this one
     bool refusedWarned = false;
     string rejectedSaid;           // 400/413/415: the reply last logged ("" = none)
@@ -1405,6 +1756,188 @@ struct PushSender::Core {
         coveredSnap = c.contiguous();
     }
 };
+
+bool recordPositionSelftest(const fs::path& root) {
+    SignClockForTest clock;
+    bool ok = true;
+    auto check = [&](const char* name, bool value) {
+        if (!value) { cerr << "FAIL record-position: " << name << endl; ok = false; }
+    };
+    auto ranges = [](initializer_list<pair<uint64_t, uint64_t>> values) {
+        records::RangeSet out;
+        for (auto [a, b] : values) out.add(a, b);
+        return out;
+    };
+    auto done = ranges({{1, 8}, {12, 16}});
+    auto batch = ranges({{9, 11}});
+    check("forgotten spool", forgottenSpool(done, 1, batch, batch));
+    check("restored older copy", !forgottenSpool(done, 1, batch, ranges({{1, 3}, {9, 11}})));
+    check("nothing confirmed", !forgottenSpool({}, 1, batch, batch));
+    check("only this batch confirmed", !forgottenSpool(batch, 1, batch, {}));
+    check("confirmations below request floor ignored", !forgottenSpool(done, 17, batch, {}));
+    check("batch overlap excluded from old confirmations", forgottenSpool(done, 5, ranges({{5, 8}}), ranges({{1, 8}})));
+    check("batch covers all eligible confirmations", !forgottenSpool(done, 5, ranges({{5, 8}, {12, 16}}), {}));
+    check("ahead range still covers older confirmations", !forgottenSpool(done, 5, batch, ranges({{15, 20}})));
+    check("disjoint ahead ranges mean forgotten", forgottenSpool(done, 5, batch, ranges({{9, 11}, {17, 20}})));
+    check("only overlap with this batch does not count", forgottenSpool(done, 5, ranges({{12, 14}}), ranges({{12, 14}})));
+
+    auto lastFolder = root / "last-log-folder.json";
+    unique_ptr<VenueStore> store(newDiskStore(root, 3, 1048576, "record-position-test", lastFolder));
+    struct RestoreStore {
+        VenueStore* previous;
+        ~RestoreStore() { g_store = previous; }
+    } restore{exchange(g_store, store.get())};
+    auto& spool = store->records();
+    for (int i = 1; i <= 12; ++i) spool.add("event", {{"event", "test"}, {"text", to_string(i)}});
+    StartOptions options;
+    PushSender::Core core(options, *store);
+    RecReply r;
+    r.kind = RecReply::Stored;
+    r.spool = spool.id();
+    auto reply = [&](uint64_t seq, records::RangeSet ahead, initializer_list<uint64_t> sent) {
+        vector<SpoolRec> records;
+        for (auto s : sent) { SpoolRec rec; rec.seq = s; records.push_back(rec); }
+        r.seq = seq;
+        r.ahead = ahead;
+        core.applyServerView(r, spool.id(), spool.from(), {}, records);
+    };
+    reply(4, ranges({{10, 10}}), {1, 2, 3, 4, 10});
+    check("initial confirmations", core.acked == 4 && core.done.r == ranges({{1, 4}, {10, 10}}).r);
+    store->acceptedId("position-app", PushKind::Logs);
+    store->acceptedId("position-app", PushKind::Records);
+    fileutil::writeAtomic(lastFolder, "{}");
+    reply(0, ranges({{5, 5}}), {5});
+    store->acceptedId("position-app", PushKind::Logs);
+    store->acceptedId("position-app", PushKind::Records);
+    string lastData;
+    fileutil::readSecretFile(lastFolder, 4096, lastData);
+    check("record sign invalidates both last-folder kinds", jsafe::parse(lastData) ==
+          Json{{"logs", spool.id()}, {"records", spool.id()}});
+    check("first forgetting leaves log reset modes off", !core.appShip.resetMode() && !core.supShip.resetMode());
+    check("first forgetting follows server", core.signs.last && !core.signs.active() && core.acked == 0 &&
+          core.done.r == ranges({{5, 5}}).r && spool.from() == 1 && spool.lastSeq() == 12);
+    reply(5, ranges({{10, 10}}), {1, 2, 3, 4, 10});
+    clock.pass(chrono::milliseconds(1));
+    reply(0, ranges({{6, 6}}), {6});
+    check("second forgetting enables both log reset modes", core.appShip.resetMode() && core.supShip.resetMode());
+    check("second forgetting keeps done and contiguous ack", core.signs.active() && core.acked == 6 &&
+          core.ackedSnap == 6 && core.done.r == ranges({{1, 6}, {10, 10}}).r);
+    check("floor uses current ack instead of saved ack", spool.savedAcked() == 0 && spool.from() == 7);
+    clock.pass(core.signs.mode + chrono::milliseconds(1));
+    check("keep and log reset modes expire together", !core.signs.active() &&
+          !core.appShip.resetMode() && !core.supShip.resetMode());
+    reply(0, ranges({{7, 7}}), {7});
+    check("third forgetting just after mode ends keeps confirmations immediately", core.signs.active() &&
+          core.acked == 7 && core.done.r == ranges({{1, 7}, {10, 10}}).r && spool.from() == 8);
+    auto afterThird = spool.backlog(core.done, 100);
+    check("third forgetting offers no confirmed record again", afterThird.size() == 5 && afterThird.front().seq == 8);
+    r.kind = RecReply::Partial;
+    reply(3, ranges({{8, 8}}), {8, 9});
+    check("later replies never shrink done or ack", core.acked == 8 && spool.from() == 9 &&
+          core.done.r == ranges({{1, 8}, {10, 10}}).r);
+    reply(0, ranges({{9, 9}}), {9});
+    check("contiguous ack absorbs ahead range", core.acked == 10 && spool.from() == 11);
+    auto remaining = spool.backlog(core.done, 100);
+    check("confirmed records are not selected again", remaining.size() == 3 && remaining[0].seq == 11);
+    const string warning = "another start sends for this app with the same token: the fleet server follows only one of them at a time, so some of what they send can be stored twice or be missing there. Give every app a token of its own";
+    int notes = 0;
+    for (const auto& rec : spool.backlog({}, 100)) {
+        Json data = jsafe::object(jsafe::parse(rec.line), "data");
+        if (jsafe::str(data, "event") == "note") {
+            ++notes;
+            check("note uses exact path-free text", jsafe::str(data, "text") == warning);
+        }
+    }
+    check("exactly one note per run", notes == 1 && spool.lastSeq() == 13);
+    int64_t at = 0;
+    string events = store->readLog(store->activeLog("anchorbolt-"), at, 65536);
+    auto first = events.find(warning);
+    check("exactly one supervisor warning", first != string::npos && events.find(warning, first + 1) == string::npos);
+    check("save current ack", spool.save(core.acked));
+    PushSender::Core restarted(options, *store);
+    check("new run starts with saved ack and fresh signs", restarted.acked == 10 && !restarted.signs.last && !restarted.signs.active());
+    clock.pass(core.signs.mode);
+    reply(10, {}, {});
+    check("expired keep mode follows the server; the floor stays while signs are recent", !core.signs.active() &&
+          core.acked == 10 && core.done.r == ranges({{1, 10}}).r && spool.from() == 11);
+    clock.pass(core.signs.window + chrono::milliseconds(1));
+    reply(10, {}, {});
+    check("floor is gone once the window is over", spool.from() == 1);
+    reply(0, ranges({{11, 11}}), {11});
+    remaining = spool.backlog(core.done, 100);
+    check("forgetting outside window sends everything still here again", !core.signs.active() && core.acked == 0 &&
+          !remaining.empty() && remaining.front().seq == 1 && !core.appShip.resetMode() && !core.supShip.resetMode());
+    clock.pass(core.signs.window + chrono::milliseconds(1));
+    reply(0, ranges({{12, 12}}), {12});
+    check("two isolated forgettings never enable keep mode", !core.signs.active() &&
+          core.acked == 0 && core.done.r == ranges({{12, 12}}).r);
+
+    reply(4, ranges({{5, 1000000}}), {4});
+    check("ahead crossing last sequence is clipped before following", core.acked == 4 &&
+          core.done.r == ranges({{1, spool.lastSeq()}}).r);
+    core.signs.sign(true);
+    reply(4, ranges({{5, 1000000}}), {4});
+    uint64_t last = spool.lastSeq();
+    check("keep ack absorbs clipped ahead only through last sequence", core.acked == last && core.ackedSnap == last);
+    spool.add("event", {{"text", "made after the oversized view"}});
+    remaining = spool.backlog(core.done, 100);
+    check("later record is still offered by backlog", remaining.size() == 1 && remaining.front().seq == last + 1);
+    string id = spool.id();
+    reply(last + 2, {}, {});
+    check("a position above the last record still means a new identity", spool.id() != id && core.acked == 0 && core.done.r.empty());
+    r.spool = spool.id();
+
+    for (int i = 0; i < 2002; ++i) spool.add("event", {{"text", "range limit"}});
+    core.done.clear();
+    for (uint64_t seq = 2; seq <= 2000; seq += 2) core.done.add(seq);
+    core.signs.sign(true);
+    reply(0, ranges({{2, 2}}), {});
+    check("keep mode allows 1000 ranges", core.signs.active() && core.done.r.size() == kMaxKeptRanges);
+    reply(0, ranges({{2, 2}, {2002, 2002}}), {});
+    check("more than 1000 kept ranges follows server again", !core.signs.active() && core.acked == 0 &&
+          core.done.r == ranges({{2, 2}, {2002, 2002}}).r && spool.from() == 1);
+    spool.closeClean();
+
+    for (const string change : {"sleep", "backwards", "both"}) {
+        SignClockForTest clock;
+        auto folder = root / change;
+        unique_ptr<VenueStore> store(newDiskStore(folder, 3, 1048576, "clock-" + change,
+                                                folder / "last-log-folder.json"));
+        RestoreStore restore{exchange(g_store, store.get())};
+        auto& spool = store->records();
+        for (int i = 1; i <= 12; ++i) spool.add("event", {{"text", to_string(i)}});
+        PushSender::Core core(options, *store);
+        auto reply = [&](uint64_t seq, records::RangeSet ahead) {
+            RecReply r;
+            r.kind = RecReply::Stored;
+            r.spool = spool.id();
+            r.seq = seq;
+            r.ahead = ahead;
+            core.applyServerView(r, spool.id(), spool.from(), {}, {});
+        };
+        reply(4, ranges({{10, 10}}));
+        reply(0, ranges({{5, 5}}));
+        reply(5, ranges({{10, 10}}));
+        clock.pass(chrono::seconds(1));
+        reply(0, ranges({{6, 6}}));
+        check("clock test starts with keep mode and a resend floor",
+              core.signs.active() && core.acked == 6 && spool.from() == 7);
+        if (change == "sleep") clock.sleep(chrono::minutes(10));
+        else if (change == "backwards") clock.step(-chrono::hours(1));
+        else clock.pass(chrono::minutes(10));
+        check("clock change ends keep and both log reset modes", !core.signs.active() &&
+              !core.appShip.resetMode() && !core.supShip.resetMode());
+        reply(0, {});
+        auto offered = spool.backlog(core.done, 100);
+        bool all = offered.size() == spool.lastSeq();
+        for (size_t i = 0; i < offered.size(); ++i) all = all && offered[i].seq == i + 1;
+        check("empty server after clock change releases floor and offers every retained record",
+              !core.signs.active() && core.acked == 0 && core.ackedSnap == 0 &&
+              core.done.r.empty() && spool.from() == 1 && all);
+        spool.closeClean();
+    }
+    return ok;
+}
 
 PushSender::PushSender(const StartOptions& opt, VenueStore& store)
     : core_(make_shared<Core>(opt, store)) {

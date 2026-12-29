@@ -55,8 +55,8 @@ public:
     virtual uint64_t from() const = 0;
     // The position the server confirmed, as saved last time (0 = none).
     virtual uint64_t savedAcked() const = 0;
-    // A different folder has sent since this spool last ran.
-    virtual void resumeAfterAck() {}
+    // Set the resend floor after another folder sent; zero follows the server again.
+    virtual void resumeAfterAck(uint64_t /*acked*/) {}
     // The newest records the server does not hold yet (live first), at most
     // maxRecs of them (BatchPacker).
     virtual vector<SpoolRec> live(const records::RangeSet& done, size_t maxRecs) = 0;
@@ -144,6 +144,8 @@ public:
     virtual void preparePush(Json&) {}
     // The server took logs or records under this app id.
     virtual void acceptedId(const string&, PushKind) {}
+    // Another sender or a restore: persist each kind on its next acceptance.
+    virtual void forgetLastSent() {}
 
     // The record spool (created on first use: only a venue with a server has one).
     virtual RecordStore& records() = 0;
