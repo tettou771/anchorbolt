@@ -242,12 +242,12 @@ struct AppRun {
         }
         // Nothing to start while a build has the binary away: no preparation
         // either. The build may put a new one there before it is over.
-        auto binaryAway = [&] {
+        bool away;
+        {
             lock_guard<mutex> lock(g_updateMutex);
-            error_code ec;
-            return g_updateBinaryAway && !fs::exists(opt.runPath, ec);
-        };
-        if (binaryAway()) {
+            away = g_updateBinaryAway;
+        }
+        if (error_code ec; away && !fs::exists(opt.runPath, ec)) {
             string msg = "app not started while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
             logWarning("anchorbolt") << msg;
             eventLog(msg);
@@ -752,7 +752,14 @@ struct AppRun {
                       : "could not ask Windows to tell this supervisor last of the shutdown (error " +
                             to_string(GetLastError()) + ")");
         struct ToldFirstAgain {
-            ~ToldFirstAgain() { if (!g_stop) askToBeToldOfShutdown(kShutdownToldFirst); }
+            ~ToldFirstAgain() {
+                if (g_stop || askToBeToldOfShutdown(kShutdownToldFirst)) return;
+                DWORD error = GetLastError();
+                string msg = "could not ask Windows to tell this supervisor first of a shutdown again (error " +
+                             to_string(error) + "): at the next one Windows may end the app before this supervisor";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+            }
         } toldFirstAgain;
 #endif
         string fail = runReboot();
