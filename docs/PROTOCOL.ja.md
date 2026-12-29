@@ -364,10 +364,12 @@ request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 - どの `b` も、venue が見せた seq より小さい：この `spool` で server が持つ
   （または済みにした）一番大きい seq か、この request の一番大きい record
 
-`from` より前で、server が1度も受け取らず、`gone` で宣言もされていない seq は、venue
-が捨てた record です。server が書く `note` の event として1回だけ app の一覧に出します
-（`origin: "server"`、通知と badge は無し）：`up to 1049 records (seq 51..1099) never
-reached this server and are no longer on the venue`。「up to」と書くのは、宣言されて
+`from` より前で、server が受信済みに数えておらず、`gone` で宣言もされていない seq は、venue
+がもう送らない record です。server が書く `note` の event として1回だけ app の一覧に出します
+（`origin: "server"`、通知と badge は無し）：`up to 1049 records (seq 51..1099) are
+not counted as received here, and the venue does not send them any more`。
+同じ app の別の spool に置き換わって venue の spool を忘れる前に、server が受け取った
+record も含むことがあります。「up to」と書くのは、宣言されて
 いない飛んだ番号が混ざる事があるからです。宣言された seq は note になりません。spool の
 最初の request でも出しません。app ごとに10分に1回までで、その間の分は次の
 1件に足すか、serve が止まる時に書きます。どちらも server の log に行が出ます（`gone` は

@@ -187,7 +187,7 @@ IngestReply ingestRecords(const fs::path& dataDir, const string& id, const strin
         uint64_t c = ing->have.contiguous();
         if (c > 0)
             logWarning("anchorbolt") << "'" << id << "': records " << c + 1 << ".." << from - 1
-                                     << " are not stored here and no longer on the venue";
+                                     << " are not counted as received here, and the venue does not send them any more";
         recgaps::settle(ing->have, 1, from - 1, dropped);
         posDirty = noRow = true;
     }

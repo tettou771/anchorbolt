@@ -153,9 +153,10 @@ optional<string> Missing::take(int64_t steadyMs, bool flush) {
         if (gap.hi != gap.lo) text += ".." + to_string(gap.hi);
         text += ")";
     }
-    text += " never reached this server and ";
-    text += gap.count == 1 ? "is" : "are";
-    text += " no longer on the venue";
+    text += gap.count == 1 ? " is" : " are";
+    text += " not counted as received here, and the venue does not send ";
+    text += gap.count == 1 ? "it" : "them";
+    text += " any more";
     gap = {};
     severalSpools = false;
     lastMs = steadyMs;
@@ -360,7 +361,7 @@ int cmdSelftest(const vector<string>& args) {
     fits({{10, 10}, {20, 20}, {30, 30}}, 31, {{40, 40}}, 2, true, "from reduces over-full set");
     fits({{UINT64_MAX, UINT64_MAX}}, UINT64_MAX, {}, 1, true, "from at max");
 
-    const string plural = " never reached this server and are no longer on the venue";
+    const string plural = " are not counted as received here, and the venue does not send them any more";
     Missing m;
     m.add("s", Gap{0, 1, 1, 1});
     check(!m.take(0, true), "zero adds nothing");
@@ -374,7 +375,7 @@ int cmdSelftest(const vector<string>& args) {
     check(m.take(600000) == optional<string>("up to 12 records (3 ranges in seq 51..1099)" + plural), "summed at ten minutes");
     check(!m.take(1200000), "taken only once");
     m.add("s", Gap{1, 1, 51, 51});
-    check(m.take(600001, true) == optional<string>("up to 1 record (seq 51) never reached this server and is no longer on the venue"), "flush singular");
+    check(m.take(600001, true) == optional<string>("up to 1 record (seq 51) is not counted as received here, and the venue does not send it any more"), "flush singular");
     check(!m.take(600002, true), "flush only once");
     m.add("s", Gap{6, 1, 51, 56}); m.add("t", Gap{6, 1, 1094, 1099});
     check(m.take(600003, true) == optional<string>("up to 12 records" + plural), "two spools");

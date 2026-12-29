@@ -245,7 +245,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 time.sleep(0.2)
                 code = 3 if run == 4 else 1
                 with open(os.environ["APP_PIDFILE"] + ".exit-" + str(os.getpid()), "w") as f:
-                    json.dump({"at": time.monotonic(), "code": code}, f)
+                    json.dump({"at": time.time(), "code": code}, f)   # read by another process
                 os._exit(code)
 
 class Server(http.server.ThreadingHTTPServer):
@@ -491,7 +491,7 @@ for repetition in range(1, 5):
     pid = launches()[repetition - 1]
     event = wait_for(lambda: exited(pid), 30)
     wait_for(lambda: len(launches()) > repetition, 30)
-    elapsed = time.monotonic() - event["at"]
+    elapsed = time.time() - event["at"]
     code = 3 if repetition == 4 else 1
     print(f"  run {repetition}, pid {pid}, exit {event['code']}: {elapsed:.3f} s to next launch", flush=True)
     ok = ok and (elapsed <= 2.8 or not in_memory) and event["code"] == code

@@ -294,7 +294,7 @@ bool wideArguments(vector<string>& args, vector<wstring>& wide) {
         original.push_back(argv[i]);
     }
     LocalFree(argv);
-    if (ok) { args = move(converted); wide = move(original); }
+    if (ok) { args = std::move(converted); wide = std::move(original); }
     return ok;
 }
 #endif

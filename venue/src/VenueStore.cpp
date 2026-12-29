@@ -1208,7 +1208,7 @@ private:
         string data;
         lastSent_ = Json::object();
         if (fileutil::readSecretFile(lastLogFolder_, 4096, data) == fileutil::ReadResult::Ok)
-            if (Json j = jsafe::parse(data); j.is_object()) lastSent_ = move(j);
+            if (Json j = jsafe::parse(data); j.is_object()) lastSent_ = std::move(j);
     }
 
     static string dayFile(const string& prefix) {

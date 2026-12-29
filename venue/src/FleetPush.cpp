@@ -82,8 +82,8 @@ struct OutRec {
 // spool, or holds a log position that is not ours). Two starts replace each
 // other with every report, a few seconds apart; a server that is restored or
 // emptied twice is so minutes or more apart. Two signs within the window
-// switch the modes on, for half of it: when they end with the other start
-// still there, the next sign falls into the window and nothing is sent again.
+// switch record keep mode on for half of it and log reset mode for all of it:
+// the next record sign falls into the window and nothing is sent again.
 constexpr auto kSignWindow = chrono::minutes(2);
 constexpr auto kSignMode = kSignWindow / 2;
 // Ordinary correction moves the system clock by milliseconds in two minutes.
@@ -323,7 +323,7 @@ public:
     // Repeated record forgetting also makes each log batch a reset for a while.
     void otherStart() { signs_.sign(true); }
     bool resetMode() const { return signs_.active(); }
-    void signWindow(chrono::milliseconds window) { signs_.window = window; signs_.mode = window / 2; }
+    void signWindow(chrono::milliseconds window) { signs_.window = signs_.mode = window; }
 
     // A new cycle: allow up to kMaxBatchesPerCycle more batches (the pace a
     // big backlog drains at, as before the sender thread).
@@ -662,7 +662,8 @@ private:
     optional<LogPos> acked_;       // the server's position as last confirmed (prev)
     bool saveNow_ = false;        // reset transitions are persisted immediately
     bool resetNext_ = false;       // next batch does not continue acked_
-    SignMode signs_;
+    // Accepted resets give no signs; wait for records to renew them after keep mode ends.
+    SignMode signs_{kSignWindow, kSignWindow};
     bool acceptedThisRun_ = false, otherStartSaid_ = false;   // see moveTo
     bool refused_ = false;         // 401/403 state (logged once per change)
     string rejectedSaid_;          // 400/415: the reply last logged ("" = none)
@@ -718,7 +719,7 @@ struct SignClockForTest {
     SignTime now{};
     function<SignTime()> previous =
         exchange(detail::signNowForTest, [this] { return now; });
-    ~SignClockForTest() { detail::signNowForTest = move(previous); }
+    ~SignClockForTest() { detail::signNowForTest = std::move(previous); }
     void pass(chrono::milliseconds d) { now.steady += d; now.system += d; }
     void step(chrono::milliseconds d) { now.system += d; }
     void sleep(chrono::milliseconds d) { step(d); }
@@ -821,7 +822,7 @@ bool logPositionSelftest(const fs::path& root) {
               race.acked_ == LogPos(oldest, 27) && !race.resetNext_ && !race.inflight_ && race.takeSaveNow());
 
         check("ahead sign enables reset mode", race.resetMode());
-        clock.pass(kSignMode);
+        clock.pass(kSignWindow);
         check("reset mode ends at its deadline", !race.resetMode() && !race.resetNext_);
         race.inflight_ = LogBatch{oldest, 27, 34, {"next"}};
         race.moveTo(*store, active, {oldest, 6});
@@ -863,11 +864,11 @@ bool logPositionSelftest(const fs::path& root) {
         check("second behind position keeps cursor, frozen batch and reset", back.cursorJson() == own &&
               frozen(back) == batch && back.takeSaveNow() && back.resetMode());
         back.accepted(*store);
-        clock.pass(kSignMode);
+        clock.pass(kSignWindow);
         check("behind reset mode ends", !back.resetMode() && !back.resetNext_);
 
         back.otherStart();
-        clock.pass(kSignMode);
+        clock.pass(kSignWindow);
         back.inflight_ = LogBatch{sup, 19, 26, {"fourth"}};
         back.moveTo(*store, store->activeLog("anchorbolt-"), {sup, 6});
         check("record keep sign counts toward a later behind position", back.offset_ == 19 && back.resetMode());
@@ -1573,7 +1574,7 @@ struct PushSender::Core {
             eventLog("[records] the fleet server refused " + to_string(refused) +
                              " record(s) (see its log); not sent again");
         }
-        if (!keep) done = move(view);
+        if (!keep) done = std::move(view);
         acked = keep ? done.contiguous() : r.seq;
         // The floor outlives keep mode until the window is over: with the other
         // start still there, the next sign finds everything confirmed below it.
@@ -1823,10 +1824,15 @@ bool recordPositionSelftest(const fs::path& root) {
     check("second forgetting keeps done and contiguous ack", core.signs.active() && core.acked == 6 &&
           core.ackedSnap == 6 && core.done.r == ranges({{1, 6}, {10, 10}}).r);
     check("floor uses current ack instead of saved ack", spool.savedAcked() == 0 && spool.from() == 7);
-    clock.pass(core.signs.mode + chrono::milliseconds(1));
-    check("keep and log reset modes expire together", !core.signs.active() &&
-          !core.appShip.resetMode() && !core.supShip.resetMode());
+    clock.pass(core.signs.mode);
+    check("log reset modes outlast keep mode", !core.signs.active() &&
+          core.appShip.resetMode() && core.supShip.resetMode());
+    clock.pass(chrono::milliseconds(1));
+    check("log reset modes stay on until the next record sign", !core.signs.active() && core.signs.recent() &&
+          core.appShip.resetMode() && core.supShip.resetMode());
     reply(0, ranges({{7, 7}}), {7});
+    check("next record sign renews both log reset modes without a gap",
+          core.appShip.resetMode() && core.supShip.resetMode());
     check("third forgetting just after mode ends keeps confirmations immediately", core.signs.active() &&
           core.acked == 7 && core.done.r == ranges({{1, 7}, {10, 10}}).r && spool.from() == 8);
     auto afterThird = spool.backlog(core.done, 100);
@@ -1857,9 +1863,15 @@ bool recordPositionSelftest(const fs::path& root) {
     PushSender::Core restarted(options, *store);
     check("new run starts with saved ack and fresh signs", restarted.acked == 10 && !restarted.signs.last && !restarted.signs.active());
     clock.pass(core.signs.mode);
+    check("renewed log reset modes outlast keep mode and the original log deadline", !core.signs.active() &&
+          core.appShip.resetMode() && core.supShip.resetMode());
     reply(10, {}, {});
     check("expired keep mode follows the server; the floor stays while signs are recent", !core.signs.active() &&
           core.acked == 10 && core.done.r == ranges({{1, 10}}).r && spool.from() == 11);
+    clock.pass(core.signs.window - core.signs.mode - chrono::milliseconds(1));
+    check("renewed log reset modes last a whole window", core.appShip.resetMode() && core.supShip.resetMode());
+    clock.pass(chrono::milliseconds(1));
+    check("both log reset modes end at the renewed window deadline", !core.appShip.resetMode() && !core.supShip.resetMode());
     clock.pass(core.signs.window + chrono::milliseconds(1));
     reply(10, {}, {});
     check("floor is gone once the window is over", spool.from() == 1);
