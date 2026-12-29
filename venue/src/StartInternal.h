@@ -231,7 +231,7 @@ extern mutex g_appMcpTokenMutex;
 extern string g_appMcpToken;
 extern atomic<bool> g_appMcp401Logged;
 extern atomic<bool> g_mismatchSaid;
-extern string g_updateFailedAt;
+extern bool g_updateFailed;
 extern atomic<int> g_outputReaders;
 #ifdef _WIN32
 extern atomic<bool> g_sessionWindowQuitting;

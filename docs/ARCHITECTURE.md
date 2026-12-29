@@ -1150,8 +1150,8 @@ tries again every 5 s until the build is over.
 Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app, its binary or the backup (pressing Update
 "just in case" is free, and Roll back still goes to the older binary); and a
-failed attempt remembers the commit it failed at, so a retry on the same commit
-runs fully instead of being skipped. After a rollback, by hand or by the first-run
+failed attempt is remembered, so the next Update runs fully instead of being skipped
+even when nothing is new. After a rollback, by hand or by the first-run
 check, the next Update builds even when nothing is new, until `start` ends or an update
 has finished: a Roll back is not kept against the next Update, which installs the
 project's current commit again. The agent reports the project's git commit
@@ -1186,13 +1186,15 @@ an `alert` event records it, and the app is started again. The same
 happens when the command has not finished after 20 s (on Linux this needs the `timeout` tool), or succeeds but the
 system has not stopped the supervisor 120 s later. On Windows the supervisor asks, once
 the app is down, to be told last of this shutdown: a program that holds it up is asked
-first, and when the shutdown is cancelled the app is started again. If the app then
-ends 3 times within 10 s, it is started again every 30 s until it runs longer (a
-shutdown may still be waiting for a decision at the screen); a `note` event says so.
-The heartbeat's
+first, and when the shutdown is cancelled the app is started again. The heartbeat's
 `venue.caps.reboot` says whether the platform has a reboot command and the operator
 of the machine has not refused it; the dashboard shows the button only
 then and only when the server sends `reboot`.
+
+When the app is back after a reboot that did not happen and then ends 3 times within
+10 s, it is started again every 30 s until it runs longer, on every platform: the
+shutdown may still be pending. A `note` event says so once, and a restart or reboot
+that is asked for does not wait.
 
 **Afterwards.** Whether the app runs again after the reboot depends on how the
 machine is set up to start it; that is up to whoever administers it, and `start`

@@ -2226,6 +2226,7 @@ else
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >> trusscli-ran
+if [ "$1" = build ] && [ -e "$FAIL_BUILD" ]; then touch "$HIDE_COMMIT"; exit 1; fi
 if [ "$1" = build ]; then
     rm -f bin/app
     cp next-app bin/app
@@ -2233,7 +2234,11 @@ if [ "$1" = build ]; then
     touch build-ran
 fi
 DEFAULTCLI
-    chmod +x "$T/default-tools/trusscli"
+    # The real git, but the commit cannot be looked up while the file is there.
+    printf '#!/bin/sh\ncase " $* " in *" rev-parse "*) [ ! -e "$HIDE_COMMIT" ] || exit 1 ;; esac\nexec "%s" "$@"\n' \
+        "$(command -v git)" > "$T/default-tools/git"
+    chmod +x "$T/default-tools/trusscli" "$T/default-tools/git"
+    export FAIL_BUILD=$T/fail-build HIDE_COMMIT=$T/hide-commit
     jq -n --arg wrapper "$ROLL_PROJECT/run-child" --arg fake "$T/app/mcpapp" \
         --arg project "$ROLL_PROJECT" \
         '{args:["--noprofile","--norc",$wrapper,$fake,$project]}' > "$ROLL_PROJECT/anchorbolt.json"
@@ -2339,6 +2344,22 @@ DEFAULTCLI
     check "6h2. a finished update ends the rebuilding" ab_wait_until 8 default_skipped_again
     check "6h2. already up to date again builds nothing" test ! -e "$ROLL_PROJECT/build-ran"
     check "6h2. already up to date again keeps pid" [ "$(app_pid)" = "$old" ]
+
+    # A build that failed is tried again, also when its commit is not known.
+    check "6h2. default remote advances to a failing build" default_advance failing
+    : > "$FAIL_BUILD"
+    r=$(cmd '{"action":"update"}')
+    default_failed() { [ "$(first_log_count '[update] update FAILED (exit 1): trusscli build')" = 1 ]; }
+    check "6h2. failing default build fails" ab_wait_until 10 default_failed
+    check "6h2. the commit was hidden when it failed" test -e "$HIDE_COMMIT"
+    sleep 1
+    rm -f "$FAIL_BUILD" "$HIDE_COMMIT"
+    FAILED_AGAIN='but the last update failed: building again'
+    again_before=$(first_log_count "$FAILED_AGAIN")
+    r=$(cmd '{"action":"update"}')
+    check "6h2. update after a failed one builds with nothing new" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. it says why" [ "$(first_log_count "$FAILED_AGAIN")" = "$((again_before + 1))" ]
+    check "6h2. update after a failed one verified" ab_wait_until 15 rollback_event update 'update verified:' 5
     stop_venue
     ROLL_PROJECT=$DEFAULT_SOURCE
 fi

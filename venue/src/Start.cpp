@@ -224,11 +224,12 @@ AppConnBudget g_appConns;
 // (noteServerTakesUs).
 atomic<bool> g_mismatchSaid{false};
 
-// A pipeline that failed remembers the commit it failed AT: a retry on the
-// same commit must not be short-circuited by the "already up to date" skip,
-// or a transient build failure (disk full etc.) could never be retried.
+// The last pipeline failed: the binary is not what the project builds now, so
+// a retry must not be short-circuited by the "already up to date" skip, or a
+// transient build failure (disk full etc.) could never be retried. Whichever
+// commit it was: a lookup of it could fail as well.
 // Single writer: only one update thread runs at a time (g_updateRunning).
-string g_updateFailedAt;
+bool g_updateFailed = false;
 
 // The store `start` runs with; set once in cmdStart, never destroyed
 // (a detached sender thread may still log at exit).

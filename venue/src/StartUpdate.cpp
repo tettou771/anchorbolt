@@ -528,7 +528,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 if (same && rolledBack)
                     eventLog("[update] nothing new in the project (" + gitAfter +
                              "), but the binary was rolled back: building again");
-                else if (same && gitAfter != g_updateFailedAt) {
+                else if (same && g_updateFailed)
+                    eventLog("[update] nothing new in the project (" + gitAfter +
+                             "), but the last update failed: building again");
+                else if (same) {
                     eventLog("[update] already up to date (" + gitAfter +
                                      "); nothing to do, app keeps running");
                     return;
@@ -560,7 +563,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             }
         }
         if (ok) {
-            g_updateFailedAt.clear();
+            g_updateFailed = false;
             eventLog("[update] pipeline succeeded; restarting onto the new binary");
             lock_guard<mutex> lock(g_updateMutex);
             ++g_updateGeneration;
@@ -573,7 +576,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             g_updateVerify = true;
             g_restartRequested = true;
         } else {
-            g_updateFailedAt = gitHash(opt.projectDir);
+            g_updateFailed = true;
             restoreIfMissing();
         }
     };
