@@ -719,7 +719,7 @@ struct SignClockForTest {
     SignTime now{};
     function<SignTime()> previous =
         exchange(detail::signNowForTest, [this] { return now; });
-    ~SignClockForTest() { detail::signNowForTest = move(previous); }
+    ~SignClockForTest() { detail::signNowForTest = std::move(previous); }
     void pass(chrono::milliseconds d) { now.steady += d; now.system += d; }
     void step(chrono::milliseconds d) { now.system += d; }
     void sleep(chrono::milliseconds d) { step(d); }
@@ -1574,7 +1574,7 @@ struct PushSender::Core {
             eventLog("[records] the fleet server refused " + to_string(refused) +
                              " record(s) (see its log); not sent again");
         }
-        if (!keep) done = move(view);
+        if (!keep) done = std::move(view);
         acked = keep ? done.contiguous() : r.seq;
         // The floor outlives keep mode until the window is over: with the other
         // start still there, the next sign finds everything confirmed below it.
