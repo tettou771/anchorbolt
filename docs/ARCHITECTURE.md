@@ -1181,7 +1181,8 @@ offline that follows is the quiet kind) and gives the server up to 3 s to
 confirm it, then runs the reboot command — `systemctl reboot` on Linux,
 `shutdown /r /t 0` on Windows.
 If the command fails, the reply carries its output (`not permitted: ...` when Linux
-refused it), an `alert` event records it, and the app is started again. The same
+refused it; on Windows, `Windows refused the restart because the PC is locked` when it is),
+an `alert` event records it, and the app is started again. The same
 happens when the command has not finished after 20 s (on Linux this needs the `timeout` tool), or succeeds but the
 system has not stopped the supervisor 120 s later. On Windows the supervisor asks, once
 the app is down, to be told last of this shutdown: a program that holds it up is asked

@@ -764,6 +764,10 @@ int cmdDenySelftest(const vector<string>&) {
     expect("app args preserved", appArgs.appArgs == vector<string>{"--deny-call"});
     expect("Windows reboot command", windowsRebootCommand("C:\\Windows\\System32") ==
            "\"C:\\Windows\\System32\\shutdown.exe\" /r /t 0");
+    expect("reboot failure of a locked PC goes by the exit code", rebootFailure("cmd", 1271, "\x83\x52(1271)") ==
+           "Windows refused the restart because the PC is locked");
+    expect("other reboot failure says what the command said", rebootFailure("cmd", 5, "Access is denied.(5)") ==
+           "'cmd' failed: Access is denied.(5)" && rebootFailure("cmd", 1, "") == "'cmd' failed");
     expect("Windows reboot command with space", windowsRebootCommand("C:\\Windows Dir\\System32") ==
            "\"C:\\Windows Dir\\System32\\shutdown.exe\" /r /t 0");
 

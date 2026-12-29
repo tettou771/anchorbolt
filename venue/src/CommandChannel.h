@@ -73,5 +73,6 @@ string windowsRebootCommand(const string& directory);
 bool rebootSupported();
 string rebootCommand(string* error = nullptr);
 string runReboot();
+string rebootFailure(const string& cmd, int status, const string& out);
 
 } // namespace startimpl
