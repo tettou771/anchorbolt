@@ -1115,8 +1115,14 @@ An app without a health endpoint that ends by itself sooner than the boot grace
 
 An update asked for while a first-run check is open waits for its result before it
 makes a backup; the command's answer says so. Roll back and reboot work during the
-wait. After a restore that failed it does not wait: the backup stays as it is, and
-the update runs.
+wait; a Roll back during the wait cancels the waiting update. After a
+restore that failed it does not wait: the backup stays as it is, and the update runs.
+It also goes on that way, with a `note` event, when the check is still open after 3
+restarts, or after 10 minutes or twice the boot grace, whichever is longer. On Windows
+the binary of the last update is then renamed to `<binary>.old` for the build.
+
+On Windows the app cannot be started while a build has its binary renamed away: `start`
+tries again every 5 s until the build is over.
 
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
 (Windows) are temporary names beside the binary; do not keep files of these names there.
@@ -1125,7 +1131,10 @@ Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app, its binary or the backup (pressing Update
 "just in case" is free, and Roll back still goes to the older binary); and a
 failed attempt remembers the commit it failed at, so a retry on the same commit
-runs fully instead of being skipped. The agent reports the project's git commit
+runs fully instead of being skipped. After a rollback, by hand or by the first-run
+check, the next Update builds even when nothing is new, until `start` ends or an update
+has finished: a Roll back is not kept against the next Update, which installs the
+project's current commit again. The agent reports the project's git commit
 under `venue.git` on every heartbeat, so the wall shows which app runs which version.
 
 It is remote code execution by definition, so it is gated on the operator role

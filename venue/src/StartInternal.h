@@ -213,6 +213,9 @@ extern atomic<bool> g_updateVerify;
 extern uint64_t g_updateGeneration;
 extern bool g_updateBackupMade;
 extern bool g_updateCheckOpen, g_updateWaiting, g_updateRestoreFailed;
+extern unsigned g_updateWaitRestarts;
+extern bool g_updateWaitCancelled;
+extern bool g_updateBinaryAway, g_updateRolledBack;
 extern atomic<uint64_t> g_appLaunch;
 extern atomic<int> g_appWinW, g_appWinH;
 extern atomic<int> g_appFps;
@@ -336,9 +339,13 @@ string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
 struct UpdateStart { bool ok; string text; };
 UpdateStart startUpdateJob(const StartOptions& opt);
-// Alerts of other threads, sent by the supervision loop.
-void queueSuperviseAlert(const string& text);
-vector<string> takeSuperviseAlerts();
+constexpr unsigned kUpdateWaitRestarts = 3;
+constexpr int kUpdateWaitMinSec = 600;
+int64_t updateWaitSec(int graceSec);
+// Events of other threads, sent by the supervision loop.
+struct SuperviseEvent { string kind, text; };
+void queueSuperviseEvent(const string& kind, const string& text);
+vector<SuperviseEvent> takeSuperviseEvents();
 enum class BackupStatus { Kept, NothingToKeep, Failed };
 struct BinaryBackup { BackupStatus status; string reason; };
 BinaryBackup stageCurrentBinary(const fs::path& binary);
@@ -351,6 +358,7 @@ FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, b
 bool restorePreviousBinary(const fs::path& binary, string& reason);
 // Windows rename sequence, also exercised on POSIX with injected failures.
 using RollbackRename = function<void(const fs::path&, const fs::path&, error_code&)>;
+bool moveBinaryAsideWindows(const fs::path& binary, string& reason, const RollbackRename& rename);
 BinaryBackup keepCurrentBinaryWindows(const fs::path& binary, const RollbackRename& rename);
 bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
                                   const RollbackRename& rename);

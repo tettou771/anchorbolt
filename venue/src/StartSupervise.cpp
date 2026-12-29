@@ -137,7 +137,10 @@ struct SuperviseState {
     }
 
     void pollInbox() {
-        for (const auto& text : takeSuperviseAlerts()) fireEvent("alert", text);
+        for (const auto& event : takeSuperviseEvents()) {
+            if (event.kind == "alert") fireEvent(event.kind, event.text);
+            else if (in.push) in.push->alert(event.kind, event.text);
+        }
         if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
         auto now = chrono::steady_clock::now();
         if (now - lastInboxPoll < chrono::seconds(opt.pollSec())) return;
@@ -273,10 +276,16 @@ struct AppRun {
         }
 #endif
         // Claim the check for this spawn. No file work under the state lock.
+#ifdef _WIN32
+        bool binaryAway;
+#endif
         {
             lock_guard<mutex> lock(g_updateMutex);
             audit = g_updateVerify.exchange(false);
             generation = g_updateGeneration;
+#ifdef _WIN32
+            binaryAway = g_updateBinaryAway;
+#endif
         }
         if (g_stop) return LaunchResult::StopAsked;
         proc = spawnApp(opt, logFile, g_store, launchToken);
@@ -291,6 +300,16 @@ struct AppRun {
                 eventLog("app not started again: the session is ending");
                 requestStop(r);
                 return LaunchResult::StopAsked;
+            }
+            // An update has the binary away for its build: not a bad path.
+            if (binaryAway) {
+                string msg = "app failed to launch while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+                firstRunEnd = FirstRunEnd::Restarted;   // says nothing about the binary
+                rollbackUpdate();
+                state.waitWithInbox(kForkRetrySec);
+                return LaunchResult::Retry;
             }
             if (audit) {
                 restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
@@ -769,7 +788,10 @@ struct AppRun {
             decision = firstRunDecision(audit && generation == g_updateGeneration,
                                         healthy, firstRunEnd, g_updateBackupMade);
             audit = false;
-            if (decision == FirstRunDecision::Pending) g_updateVerify = true;
+            if (decision == FirstRunDecision::Pending) {
+                g_updateVerify = true;
+                if (g_updateWaiting) ++g_updateWaitRestarts;
+            }
         }
         string text;
         if (decision == FirstRunDecision::Rollback) {
@@ -811,6 +833,7 @@ struct AppRun {
                     g_updateBackupMade = !restored;
                     g_updateVerify = !restored;
                     g_updateRestoreFailed = !restored;
+                    if (restored) g_updateRolledBack = true;
                 }
                 if (!restored) {
                     eventLog("[update] " + text);

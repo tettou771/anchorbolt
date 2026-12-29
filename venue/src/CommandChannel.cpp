@@ -541,9 +541,13 @@ struct CommandChannel::Core {
                     g_updateBackupMade = false;
                     g_updateCheckOpen = false;
                     g_updateRestoreFailed = false;
+                    g_updateRolledBack = true;
+                    g_updateWaitCancelled = g_updateWaiting;
                     g_restartRequested = true;
                     reply["ok"] = true;
-                    reply["result"] = {{"message", "previous binary restored; restarting"}};
+                    reply["result"] = {{"message", g_updateWaiting
+                        ? "previous binary restored; restarting. The waiting update was cancelled."
+                        : "previous binary restored; restarting"}};
                 }
             }
         } else if (action == "list_tools" || action == "call") {
