@@ -767,6 +767,24 @@ int cmdDenySelftest(const vector<string>&) {
     expect("Windows reboot command with space", windowsRebootCommand("C:\\Windows Dir\\System32") ==
            "\"C:\\Windows Dir\\System32\\shutdown.exe\" /r /t 0");
 
+#ifdef _WIN32
+    {
+        DWORD before = 0, beforeFlags = 0, level = 0, flags = 0;
+        expect("shutdown level is readable", GetProcessShutdownParameters(&before, &beforeFlags) != 0);
+        for (DWORD wanted : {kShutdownToldLast, kShutdownToldFirst, kShutdownToldLast})
+            expect("shutdown level can change while running " + to_string(wanted),
+                askToBeToldOfShutdown(wanted) && GetProcessShutdownParameters(&level, &flags) &&
+                level == wanted && flags == SHUTDOWN_NORETRY);
+        // Other applications are at 0x280.
+        expect("shutdown levels lie on both sides of the default",
+            kShutdownToldLast >= 0x100 && kShutdownToldLast < 0x280 && kShutdownToldFirst > 0x280 && kShutdownToldFirst <= 0x3FF);
+        SetProcessShutdownParameters(before, beforeFlags);
+    }
+#else
+    skipped += 5;
+    cout << "SKIP 5 shutdown order (Windows only)" << endl;
+#endif
+
     struct TempDir {
         fs::path path;
         ~TempDir() { if (!path.empty()) { error_code ec; fs::remove_all(path, ec); } }

@@ -731,6 +731,16 @@ struct AppRun {
         }
         state.fireEvent("stop", "reboot requested by " + by + ": app stopped, rebooting the machine");
         if (in.push) in.push->deliverNow(kRebootDeliverSec);
+#ifdef _WIN32
+        // The app is down, so nothing is left to do before the others.
+        bool last = askToBeToldOfShutdown(kShutdownToldLast);
+        eventLog(last ? "asked Windows to tell this supervisor last of the shutdown"
+                      : "could not ask Windows to tell this supervisor last of the shutdown (error " +
+                            to_string(GetLastError()) + ")");
+        struct ToldFirstAgain {
+            ~ToldFirstAgain() { if (!g_stop) askToBeToldOfShutdown(kShutdownToldFirst); }
+        } toldFirstAgain;
+#endif
         string fail = runReboot();
         if (fail.empty()) {
             logNotice("anchorbolt") << "reboot command accepted; waiting for the system to stop us";
@@ -748,6 +758,12 @@ struct AppRun {
             state.waitWithInbox(waitSec);
             if (g_stop) return true;
             fail = "the machine did not go down within " + to_string(waitSec) + " s";
+#ifdef _WIN32
+            // Told last, we were not asked about a shutdown that another
+            // program held up, nor told of its end. SM_SHUTTINGDOWN then says
+            // nothing until the next query, as after a cancel we heard of.
+            g_sessionEndCancelled = true;
+#endif
         } else if (in.channel) {
             in.channel->reply(cmdId, false, "reboot failed: " + fail + "; restarting the app");
         }

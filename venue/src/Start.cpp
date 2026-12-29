@@ -301,12 +301,7 @@ int cmdStart(const vector<string>& args) {
     // Console close / logoff / shutdown all funnel into the same clean stop
     // (consoleCtrl, SessionWatch).
     SetConsoleCtrlHandler(consoleCtrl, TRUE);
-    // At shutdown Windows notifies processes from the highest level down
-    // (applications: 0x100-0x3FF, default 0x280): at the top of that range we
-    // hear of it before the app we supervise does, so the stop is recorded
-    // and the app is closed by us, not ended under us first. NORETRY: if we
-    // overrun, Windows ends us without a dialog instead of waiting.
-    SetProcessShutdownParameters(0x3FF, SHUTDOWN_NORETRY);
+    askToBeToldOfShutdown(kShutdownToldFirst);
 #endif
     StartOptions opt;
     // Pre-pass: config file loads first so flags override it. Explicit

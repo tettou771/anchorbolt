@@ -1183,7 +1183,9 @@ confirm it, then runs the reboot command — `systemctl reboot` on Linux,
 If the command fails, the reply carries its output (`not permitted: ...` when Linux
 refused it), an `alert` event records it, and the app is started again. The same
 happens when the command has not finished after 20 s (on Linux this needs the `timeout` tool), or succeeds but the
-system has not stopped the supervisor 120 s later. The heartbeat's
+system has not stopped the supervisor 120 s later. On Windows the supervisor asks, once
+the app is down, to be told last of this shutdown: a program that holds it up is asked
+first, and when the shutdown is cancelled the app is started again. The heartbeat's
 `venue.caps.reboot` says whether the platform has a reboot command and the operator
 of the machine has not refused it; the dashboard shows the button only
 then and only when the server sends `reboot`.
@@ -2854,6 +2856,8 @@ stopped (`stop … system shutdown`, about a second after the shutdown began;
 seen on Windows 11), and nothing starts it again until the next sign-in or
 start of whatever launches it. After cancelling a shutdown, start the venue
 again, or sign out and in again if a sign-in task starts it.
+For a remote reboot the order is the other way round (*Remote reboot*), but only for
+the `start` that was asked: other venues on the same machine are told first as always.
 
 Not verified: Restart Manager during a real install (the row above is what the
 code does), Task Scheduler's 3-day limit, and shutdown on macOS and on a real

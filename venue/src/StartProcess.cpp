@@ -233,6 +233,11 @@ BOOL WINAPI consoleCtrl(DWORD type) {
     return TRUE;
 }
 
+bool askToBeToldOfShutdown(DWORD level) {
+    // NORETRY: if we overrun, Windows ends us without a dialog instead of waiting.
+    return SetProcessShutdownParameters(level, SHUTDOWN_NORETRY) != 0;
+}
+
 const wchar_t kSessionWindowClass[] = L"AnchorBoltVenueSession";
 constexpr UINT kSessionWindowQuit = WM_APP + 1;   // our own "end the thread"...
 
