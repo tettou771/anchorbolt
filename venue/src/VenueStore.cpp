@@ -574,7 +574,7 @@ public:
         g.bytes = (int64_t)data.size();
         fs::last_write_time(dir_ / g.name, s.modified, ec);
         g.firstAt = g.lastAt = fileAt(dir_ / g.name);
-        segs_.push_back(move(g));
+        segs_.push_back(std::move(g));
         cursorSeq_ = cursorFirst_ = 0;
         if (!wrote || ec || !detail::takeStep(detail::TakeStep::Written, s.file)) return false;
         return finishTakeLocked(segs_.back(), s.file.parent_path().parent_path());

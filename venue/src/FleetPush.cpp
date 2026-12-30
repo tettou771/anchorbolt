@@ -1105,7 +1105,7 @@ struct PushSender::Core {
     Core(const StartOptions& opt, VenueStore& st, function<void(const string&)> callback = {}, OlderFoldersOptions old = {})
         : store(st), options(opt), onIdentity(std::move(callback)), noScreenshots(opt.noScreenshots), spool(st.records()),
           push(opt.serverUrl, opt.identity, opt.token),
-          appShip("app", "app-"), supShip("sup", "anchorbolt-"), older(move(old)) {
+          appShip("app", "app-"), supShip("sup", "anchorbolt-"), older(std::move(old)) {
         push.onAccepted = [this](const string& id) { confirmIdentity(id); };
         // Restore each folder's own position before writing this run's logs.
         Json saved = store.loadCursor();
@@ -1233,7 +1233,7 @@ struct PushSender::Core {
             if (f->mark.contains("id") && !f->readableLogCursor()) { f->unsentLogs = false; continue; }
             auto ships = make_unique<OlderShips>(f.get(), first && followed == f.get(), spool);
             if (f->writeFailed) continue;
-            oldShips.push_back(move(ships));
+            oldShips.push_back(std::move(ships));
             first = false;
         }
         olderReady = true;
@@ -2289,7 +2289,7 @@ bool recordPositionSelftest(const fs::path& root) {
 }
 
 PushSender::PushSender(const StartOptions& opt, VenueStore& store, function<void(const string&)> onIdentity, OlderFoldersOptions older)
-    : core_(make_shared<Core>(opt, store, std::move(onIdentity), move(older))) {
+    : core_(make_shared<Core>(opt, store, std::move(onIdentity), std::move(older))) {
     thread_ = thread([c = core_]() { c->run(); });
 }
 

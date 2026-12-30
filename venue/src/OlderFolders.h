@@ -62,7 +62,7 @@ struct OlderFolder {
 
 class OlderFolders {
 public:
-    explicit OlderFolders(OlderFoldersOptions options = {}) : options(move(options)) {}
+    explicit OlderFolders(OlderFoldersOptions options = {}) : options(std::move(options)) {}
     void scan(const string& id, RecordStore& current, bool confirmed = true);
     void releaseFinished();
     void clear() { folders.clear(); candidate_ = waitingLogs = false; recordsSpool.clear(); }

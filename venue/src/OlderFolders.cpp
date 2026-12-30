@@ -22,7 +22,7 @@ void say(const string& line) {
 class OlderLogView final : public VenueStore {
 public:
     OlderLogView(const fs::path& folder, const Json& mark, string spool, const fs::path& last)
-        : folder_(folder), mark_(mark), spool_(move(spool)), last_(last) {}
+        : folder_(folder), mark_(mark), spool_(std::move(spool)), last_(last) {}
     string describe() const override { return folder_.string(); }
     void eventLine(const string&, bool) override {}
     string appLogTarget() override { return {}; }
@@ -147,7 +147,7 @@ bool readOlderSegment(OlderSegment& s, const records::RangeSet& held, int keepDa
             if (ec || bytes > INT64_MAX) continue;
             s.imageBytes += (int64_t)bytes;
         }
-        s.rows.push_back(move(row));
+        s.rows.push_back(std::move(row));
     }
     return in.eof() && !in.bad();
 }
@@ -179,7 +179,7 @@ vector<OlderSegment> OlderFolder::segments() {
             auto bytes = it->file_size(sizeError);
             // Allow 80 bytes for provenance per 200 source bytes, rounded up.
             s.estimate = sizeError || bytes > INT64_MAX / 2 ? INT64_MAX : (int64_t)(bytes + (bytes + 199) / 200 * 80);
-            out.push_back(move(s));
+            out.push_back(std::move(s));
         } else {
             auto name = it->path().filename().string();
             if (name.rfind("img-", 0) != 0 || name.size() < 9 || name.compare(name.size() - 4, 4, ".jpg") != 0) continue;
@@ -290,7 +290,7 @@ bool OlderFolder::takeOne(RecordStore& current, int keepDays) {
                 break;
             }
             room -= s.estimate;
-            selected.push_front(move(s));
+            selected.push_front(std::move(s));
         }
         if (all.empty() && readable && detail::takeStep(detail::TakeStep::BeforeJoined, path) && setLogFolderJoined(path)) {
             mark["joined"] = true;
@@ -299,7 +299,7 @@ bool OlderFolder::takeOne(RecordStore& current, int keepDays) {
         }
     }
     if (selected.empty()) return false;
-    auto s = move(selected.front());
+    auto s = std::move(selected.front());
     selected.pop_front();
     if (!readOlderSegment(s, held, keepDays)) {
         if (!exchange(readSaid, true)) say("[records] cannot read " + s.file.string() + "; leaving it in place");
@@ -381,7 +381,7 @@ void OlderFolders::scan(const string& id, RecordStore& current, bool confirmed) 
                 candidate_ = true;
                 releaseLogFolder(f->lock); // Release before inspecting the next folder.
             }
-            folders.push_back(move(f));
+            folders.push_back(std::move(f));
         }
         if (ec) passedOver = true;
     }

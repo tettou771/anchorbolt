@@ -27,11 +27,11 @@ struct UnreadableLog {
     fs::path path;
 #ifdef _WIN32
     HANDLE handle;
-    explicit UnreadableLog(fs::path p) : path(move(p)), handle(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+    explicit UnreadableLog(fs::path p) : path(std::move(p)), handle(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
     ~UnreadableLog() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
 #else
     fs::perms mode;
-    explicit UnreadableLog(fs::path p) : path(move(p)), mode(fs::status(path).permissions()) { fs::permissions(path, fs::perms::none); }
+    explicit UnreadableLog(fs::path p) : path(std::move(p)), mode(fs::status(path).permissions()) { fs::permissions(path, fs::perms::none); }
     ~UnreadableLog() { error_code ec; fs::permissions(path, mode, ec); }
 #endif
 };
@@ -47,7 +47,7 @@ struct Lock {
 struct Env {
     string key;
     optional<string> previous;
-    Env(string key, const string& value) : key(move(key)) {
+    Env(string key, const string& value) : key(std::move(key)) {
         if (auto p = getenv(this->key.c_str())) previous = p;
         set(value.c_str());
     }
@@ -149,7 +149,7 @@ struct Fleet {
                     row["body"] = items[i].bodyString();
                     row["spool"] = spool;
                     row["app"] = id;
-                    received.push_back(move(row));
+                    received.push_back(std::move(row));
                 }
                 reply["spool"] = app.spool;
                 reply["seq"] = app.have.contiguous();
