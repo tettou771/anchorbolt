@@ -10,6 +10,7 @@ struct Scratch {
         detail::takeForTest = {};
         detail::logFolderForTest = {};
         detail::senderPassForTest = {};
+        detail::olderTurnForTest = chrono::milliseconds(0);
         error_code ec; fs::remove_all(path, ec);
     }
 };
@@ -104,7 +105,7 @@ struct Fleet {
     thread worker;
     string url;
     mutex mu;
-    atomic<int> whoamiStatus{200}, identity{1}, asks{0}, queryStatus{200};
+    atomic<int> whoamiStatus{200}, identity{1}, asks{0}, queryStatus{200}, recordsStatus{200}, logStatus{200}, logDelay{0};
     atomic<bool> refuseFirst{false};
     struct App { string spool; records::RangeSet have; map<string, Json> pos; };
     map<string, App> apps;
@@ -133,6 +134,7 @@ struct Fleet {
                 head["count"] = items.size() - 1;
                 requests.push_back(head);
                 if (items.size() == 1 && queryStatus != 200) { res.status = queryStatus; return; }
+                if (recordsStatus != 200) { res.status = recordsStatus; return; }
                 string spool = jsafe::str(head, "spool");
                 if (app.spool != spool) { app.spool = spool; app.have.clear(); }
                 auto from = jsafe::u64(head, "from");
@@ -154,6 +156,8 @@ struct Fleet {
                 reply["ahead"] = app.have.aheadJson();
                 if (items.size() > 1 && afterRecords) afterRecords();
             } else {
+                if (logStatus != 200) { res.status = logStatus; return; }
+                if (logDelay) this_thread::sleep_for(chrono::milliseconds(logDelay));
                 auto j = jsafe::parse(req.body);
                 string src = jsafe::str(j, "src"), file = jsafe::str(j, "file");
                 int64_t end = jsafe::i64(j, "end");
@@ -732,7 +736,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
         }
         for (bool sameId : {false, true}) {
             Capture capture;
-            Fleet fleet; fleet.whoamiStatus = 503;
+            Fleet fleet; fleet.whoamiStatus = 503; fleet.recordsStatus = 503;
             auto opt = options(fleet);
             auto base = root / (sameId ? "confirm-saved" : "replace-saved"), first = base / "logs", second = base / "logs-2", current = base / "logs-3";
             auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
@@ -742,23 +746,23 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             folder(current, logFolderMark(fleet.url, opt.token), "confirm-current");
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "confirm-current"));
             PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "confirmed-live");
-            check("C2 retries with saved id", until([&] { return fleet.asks >= 2; }));
+            check("saved id tries current records", until([&] { lock_guard<mutex> lock(fleet.mu); return !fleet.requests.empty(); }));
             auto waiting = capture.lines();
-            check("C2 names the unconfirmed saved id once", occurrences(waiting, "the fleet server has not confirmed the app id 'app-one' yet:") == 1 &&
-                waiting.find("no app id from the fleet server yet") == string::npos);
+            check("saved id never asks or announces waiting", fleet.asks == 0 && waiting.find("app id") == string::npos);
             check("unconfirmed scan makes no other-id claim", waiting.find(", not sent") == string::npos);
             {
                 Lock a, b;
                 check("server wait leaves all older locks free", lockLogFolder(first, a.value) == FolderLock::Held &&
                     lockLogFolder(second, b.value) == FolderLock::Held);
             }
+            if (!sameId) opt.identity->refused("app-one");
+            fleet.recordsStatus = 200;
             fleet.identity = sameId ? 1 : 2; fleet.whoamiStatus = 200;
-            check("confirmed selection delivers correct older records", until([&] { return fleet.count(sameId ? "first-old" : "second-old") == 1; }));
+            if (sameId) sender.alert("note", "retry-confirmation");
+            check("confirmed selection delivers correct older records", until([&] { sender.shipLogs(); return fleet.count(sameId ? "first-old" : "second-old") == 1; }));
             check("current proceeds after confirmation", until([&] { return fleet.count("confirmed-live") == 1; }));
             auto rejected = sameId ? second : first;
             check("different-id notice after confirmation once", until([&] { return occurrences(capture.lines(), "stay in " + rejected.string() + ", not sent") == 1; }));
-            if (sameId) check("C2 confirmation says elapsed and kept sending once", occurrences(capture.lines(), "the fleet server confirmed the app id 'app-one' (after ") == 1 &&
-                capture.lines().find("); sending what was kept") != string::npos);
             auto finished = sameId ? first : second;
             check("records-only folder joined", until([&] { return jsafe::boolean(readLogFolderMark(finished), "joined"); }));
             Lock released;
@@ -775,7 +779,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             logs(old, "unreadable-app\n", "readable-sup\n"); logs(current, "current-app\n", "current-sup\n");
             UnreadableLog blocked(old / "app-2026-12-01.log");
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "unreadable-log-current"));
-            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.shipLogs();
+            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "confirm-logs"); sender.shipLogs();
             check("unreadable older log permits current logs", until([&] { return fleet.line("sup:current-sup") >= 0 && fleet.line("app:current-app") >= 0; }));
             check("unreadable older log says it stayed", occurrences(capture.lines(), "[log] some older log lines in " + old.string() + " cannot be read; they stay there") == 1 &&
                 capture.lines().find("[log] the older log lines in " + old.string() + " are sent") == string::npos);
@@ -785,7 +789,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             check("finished log folder released during run", lockLogFolder(old, released.value) == FolderLock::Held);
             sender.shutdown();
         }
-        // Refusals after the gate opens must exhaust both older log budgets.
+        // Refusals after confirmation must exhaust both older log budgets.
         {
             Fleet fleet; auto opt = options(fleet);
             auto base = root / "refused-logs", old = base / "logs", current = base / "logs-2";
@@ -801,7 +805,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             PushSender sender(opt, *store, {}, {current, base, {}, base});
             detail::senderPassForTest = {};
             sender.alert("note", "refusal-trigger"); sender.shipLogs();
-            check("older logs refused after confirmed gate", until([&] { return opt.identity->inDoubt() && fleet.asks >= 2; }));
+            check("older logs refused after confirmation", until([&] { return opt.identity->inDoubt() && fleet.asks >= 2; }));
             int before = passes;
             this_thread::sleep_for(chrono::seconds(1));
             check("401 sender passes stay small for one second", passes - before < 30);
@@ -848,9 +852,9 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             if (work == 2) check("scan count older accepted", until([&] { return fleet.count("count-old") == 1; }));
             sender.shutdown();
             check("folder read only in two scans across passes and acceptances", reads == 2 && passes > 2);
-            check("no extra identity request without eligible work", fleet.asks == (work == 2 ? 1 : 0));
+            check("no extra identity request without eligible work", fleet.asks == 0);
         }
-        // The local server also checks the real sender gate and log positions.
+        // The local server also checks record ordering and log positions.
         for (bool acceptedCurrent : {false, true}) {
             Fleet fleet;
             auto opt = options(fleet);
@@ -874,7 +878,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             sender.alert("note", "live"); sender.shipLogs();
             check("wire takeover delivered", until([&] { return fleet.count("wire-event") == 1 && fleet.count("wire-image") == 1 && fleet.line("sup:current-sup") >= 0; }));
             check("sender stopped", sender.shutdown());
-            check("query confirms token", fleet.asks >= 1);
+            check("accepted request confirms token without whoami", fleet.asks == 0);
             check("held rows not copied", fleet.count("saved-held") == 0 && fleet.count("server-next") == (acceptedCurrent ? 1 : 0) &&
                   fleet.count("server-ahead") == (acceptedCurrent ? 1 : 0));
             {
@@ -909,7 +913,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
                 for (const string src : {"app", "sup"}) fleet.apps["app-one"].pos[src] = {{"file", "app-2099-12-01.log"}, {"end", 9000}};
             }
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "log-current", lastLogFolderPath(base, cm)));
-            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.shipLogs();
+            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "confirm-logs"); sender.shipLogs();
             check("all log lengths delivered", until([&] { return fleet.line("sup:" + c) >= 0; }));
             sender.shutdown();
             for (const string src : {"app:", "sup:"}) {
@@ -934,7 +938,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
                 if (src == "sup") { opt.identity->refused("app-one"); fleet.whoamiStatus = 503; }
             };
             {
-                PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.shipLogs();
+                PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "confirm-logs"); sender.shipLogs();
                 check("older batch before stop", until([&] { return fleet.line("sup:old-s") >= 0; }));
                 check("stop between folders", sender.shutdown());
             }
@@ -945,7 +949,7 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             fleet.whoamiStatus = 200;
             store.reset(newDiskStore(current, 3, 0, "restart-new", lastLogFolderPath(base, cm)));
             {
-                PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.shipLogs();
+                PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "confirm-logs"); sender.shipLogs();
                 check("current resumes after restart", until([&] { return fleet.line("sup:new-s") >= 0; }));
                 sender.shutdown();
             }
@@ -973,10 +977,11 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             sender.shutdown();
             check("taken segment not sent after cap", fleet.count(string(1000, 't')) == 0);
         }
-        for (bool stop : {false, true}) {
+        {
+            Capture capture;
             Fleet fleet; fleet.queryStatus = 503;
             auto opt = options(fleet);
-            auto base = root / (stop ? "query-stop" : "query-retry"), old = base / "logs", current = base / "logs-2";
+            auto base = root / "query-failed", old = base / "logs", current = base / "logs-2";
             auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
             auto cm = logFolderMark(fleet.url, opt.token);
             folder(old, m, "retry-old", 2); segment(old, {event(1, "retry-old")});
@@ -984,16 +989,27 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             write(lastLogFolderPath(base, m), Json{{"records", "retry-old"}}.dump());
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "retry-new"));
             PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "retry-live");
-            check("query attempted", until([&] { lock_guard<mutex> lock(fleet.mu); return !fleet.requests.empty(); }));
-            this_thread::sleep_for(chrono::milliseconds(150));
-            { lock_guard<mutex> lock(fleet.mu); check("query retry holds current without spinning", fleet.requests.size() == 1 && fleet.received.empty()); }
-            if (!stop) {
-                fleet.queryStatus = 200;
-                check("query retried after five seconds", until([&] { return fleet.count("retry-old") == 1 && fleet.count("retry-live") == 1; }, 6500));
+            check("failed question never delays current record", until([&] { return fleet.count("retry-live") == 1; }, 1000));
+            check("older records follow failed question", until([&] { return fleet.count("retry-old") == 1; }));
+            sender.shutdown();
+            check("possible duplicates said once", occurrences(capture.lines(), "a few of them can be stored twice") == 1);
+            { lock_guard<mutex> lock(fleet.mu);
+                check("question never repeats after current accepted", count_if(fleet.requests.begin(), fleet.requests.end(), [](const auto& r) { return jsafe::str(r, "spool") == "retry-old"; }) == 1);
+                check("current directly follows failed question", fleet.requests.size() >= 2 && jsafe::str(fleet.requests[0], "spool") == "retry-old" && jsafe::str(fleet.requests[1], "spool") == "retry-new");
             }
-            auto before = chrono::steady_clock::now(); sender.shutdown();
-            check("stop interrupts gate wait", !stop || chrono::steady_clock::now() - before < chrono::seconds(1));
-            if (stop) check("question did not write last folder", !fs::exists(lastLogFolderPath(base, cm)));
+        }
+        {
+            Fleet fleet; auto opt = options(fleet);
+            auto base = root / "spool-without-id", old = base / "logs", current = base / "logs-2";
+            auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
+            folder(old, m, "no-id-old", 2); segment(old, {event(1, "no-id-old")}); write(old / "spool" / "spool.json", "{");
+            folder(current, logFolderMark(fleet.url, opt.token), "no-id-new");
+            logs(old, "no-id-app\n", "no-id-sup\n"); logs(current, "no-id-live\n", "no-id-live\n");
+            unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "no-id-new"));
+            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "no-id"); sender.shipLogs();
+            check("log lines beside an unreadable spool are sent", until([&] { return fleet.line("sup:no-id-live") >= 0; }) && fleet.line("app:no-id-app") >= 0);
+            sender.shutdown();
+            check("records of an unreadable spool stay", fleet.count("no-id-old") == 0 && fs::exists(old / "spool" / olderSegmentName(1)));
         }
         for (bool fresh : {false, true}) {
             Fleet fleet;
@@ -1004,26 +1020,11 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             folder(old, m, "cursor-old"); folder(current, cm, "cursor-new");
             logs(old, "untold\n", "untold-sup", false); logs(current, "current\n", "current-sup\n");
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "cursor-new"));
-            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.shipLogs();
+            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "confirm-logs"); sender.shipLogs();
             check("cursor decision permits current progress", until([&] { return fleet.line("sup:current-sup") >= 0; }));
             sender.shutdown();
             check("no cursor only fresh marks send", (fleet.line("app:untold") >= 0) == fresh && (fleet.line("sup:untold-sup") >= 0) == fresh);
             check("missing cursor leaves old files", fs::exists(old / "app-2026-12-01.log"));
-        }
-        {
-            Fleet fleet; fleet.whoamiStatus = 403;
-            auto opt = options(fleet);
-            auto base = root / "deferred", old = base / "logs", current = base / "logs-2";
-            auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
-            folder(old, m, "deferred-old", 2); segment(old, {event(1, "deferred-old")});
-            folder(current, logFolderMark(fleet.url, opt.token), "deferred-new");
-            unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "deferred-new"));
-            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "deferred-live");
-            check("terminal whoami allows current requests", until([&] { return fleet.count("deferred-live") == 1; }));
-            check("acceptance waits for next Id answer", fleet.count("deferred-old") == 0 && fs::exists(old / "spool" / olderSegmentName(1)));
-            fleet.whoamiStatus = 200;
-            check("next Id revisits older folders", until([&] { sender.shipLogs(); return fleet.count("deferred-old") == 1; }));
-            sender.shutdown();
         }
         {
             Fleet fleet; fleet.whoamiStatus = 503;
@@ -1031,19 +1032,165 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             auto base = root / "away", old = base / "logs", current = base / "logs-2";
             auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
             folder(old, m, "away-old", 2); segment(old, {event(1, "away-old")});
-            auto currentMark = logFolderMark(fleet.url, opt.token);
-            folder(current, currentMark, "away-new");
+            folder(current, logFolderMark(fleet.url, opt.token), "away-new");
+            logs(old, "away-old-app\n", "away-old-sup\n"); logs(current, "away-live-app\n", "away-live-sup\n");
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "away-new"));
             PushSender sender(opt, *store, {}, {current, base, {}, base});
             sender.alert("note", "away-live"); sender.shipLogs();
-            check("saved identity still asks", until([&] { return fleet.asks >= 2; }));
-            { lock_guard<mutex> lock(fleet.mu); check("away gate holds requests", fleet.requests.empty() && fleet.lines.empty()); }
-            auto before = chrono::steady_clock::now(); sender.deliverNow(3);
-            check("deliverNow returns at gate", chrono::steady_clock::now() - before < chrono::seconds(1));
-            fleet.identity = 2; fleet.whoamiStatus = 200;
-            check("other id proceeds with current", until([&] { return fleet.count("away-live") == 1; }));
+            check("saved id current arrives without whoami", until([&] { return fleet.count("away-live") == 1; }, 1000));
+            check("acceptance sends older records and all logs", until([&] { return fleet.count("away-old") == 1 && fleet.line("sup:away-live-sup") >= 0; }));
             sender.shutdown();
-            check("other id leaves old rows", fs::exists(old / "spool" / olderSegmentName(1)) && readLogFolderMark(old) == m && fleet.count("away-old") == 0);
+            check("whoami never requested for older folder", fleet.asks == 0);
+            lock_guard<mutex> lock(fleet.mu);
+            check("current event before takeover", fleet.received.size() == 2 && jsafe::str(fleet.received.front(), "body").find("away-live") != string::npos);
+            for (const string line : {"app:away-old-app", "sup:away-old-sup", "app:away-live-app", "sup:away-live-sup"})
+                check("away logs exactly once", count(fleet.lines.begin(), fleet.lines.end(), line) == 1);
+        }
+        {
+            Fleet fleet; fleet.queryStatus = fleet.recordsStatus = fleet.logStatus = 503;
+            auto opt = options(fleet);
+            auto base = root / "all-away", old = base / "logs", current = base / "logs-2";
+            auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
+            folder(old, m, "all-old", 3); segment(old, {event(1, "held-away"), event(2, "unsent-away")});
+            folder(current, logFolderMark(fleet.url, opt.token), "all-new");
+            logs(old, "all-old-app\n", "all-old-sup\n"); logs(current, "all-new-app\n", "all-new-sup\n");
+            write(lastLogFolderPath(base, m), Json{{"records", "all-old"}}.dump());
+            { lock_guard<mutex> lock(fleet.mu); fleet.apps["app-one"].spool = "all-old"; fleet.apps["app-one"].have.add(1); }
+            unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "all-new"));
+            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "all-live");
+            check("outage still tries question and current", until([&] { lock_guard<mutex> lock(fleet.mu); return fleet.requests.size() >= 2; }));
+            { Lock probe; check("outage retains no older lock", lockLogFolder(old, probe.value) == FolderLock::Held); }
+            fleet.queryStatus = fleet.recordsStatus = fleet.logStatus = 200;
+            sender.alert("note", "all-back"); sender.shipLogs();
+            check("recovery sends older and current", until([&] { return fleet.count("unsent-away") == 1 && fleet.count("all-live") == 1 && fleet.line("sup:all-new-sup") >= 0; }));
+            sender.shutdown();
+            check("question answer prevents held row repetition", fleet.count("held-away") == 0 && fleet.asks == 0);
+            lock_guard<mutex> lock(fleet.mu);
+            check("retried question immediately precedes accepted current", fleet.requests.size() >= 4 && jsafe::str(fleet.requests[2], "spool") == "all-old" && jsafe::str(fleet.requests[3], "spool") == "all-new");
+        }
+        {
+            Fleet fleet; fleet.recordsStatus = 503;
+            auto opt = options(fleet);
+            auto base = root / "records-away", old = base / "logs", current = base / "logs-2";
+            auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
+            folder(old, m, "logs-wait-old", 2); folder(current, logFolderMark(fleet.url, opt.token), "logs-wait-new");
+            segment(old, {event(1, "wait-old-record")});
+            write(lastLogFolderPath(base, m), Json{{"records", "logs-wait-old"}}.dump());
+            logs(old, "wait-old-app\n", "wait-old-sup\n"); logs(current, "wait-new-app\n", "wait-new-sup\n");
+            unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "logs-wait-new"));
+            detail::olderTurnForTest = chrono::milliseconds(300);
+            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "wait-live"); sender.shipLogs();
+            detail::olderTurnForTest = chrono::milliseconds(0);
+            check("records failure starts log clock", until([&] { lock_guard<mutex> lock(fleet.mu); return !fleet.requests.empty(); }));
+            this_thread::sleep_for(chrono::milliseconds(100));
+            check("current logs wait before deadline", fleet.line("app:wait-new-app") < 0 && fleet.line("sup:wait-new-sup") < 0);
+            check("current logs released after deadline", until([&] { sender.shipLogs(); return fleet.line("app:wait-new-app") >= 0 && fleet.line("sup:wait-new-sup") >= 0; }, 2000));
+            check("log acceptance confirms and opens older", until([&] { sender.shipLogs(); return fleet.line("sup:wait-old-sup") >= 0; }));
+            check("takeover waits while no records request is accepted", fs::exists(old / "spool" / olderSegmentName(1)));
+            fleet.recordsStatus = 200; sender.alert("note", "wait-back");
+            check("older record follows the first accepted request", until([&] { return fleet.count("wait-old-record") == 1; }));
+            sender.shutdown();
+            check("log confirmation never needs whoami", fleet.asks == 0);
+        }
+        for (bool restart : {false, true}) {
+            Capture capture;
+            Fleet fleet; fleet.logDelay = 25;
+            auto opt = options(fleet);
+            auto base = root / (restart ? "turn-restart" : "turns"), old = base / "logs", current = base / "logs-2";
+            auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
+            auto cm = logFolderMark(fleet.url, opt.token);
+            folder(old, m, "turn-old"); folder(current, cm, "turn-new");
+            string lines;
+            const int total = 6000;
+            for (int i = 0; i < total; ++i) lines += "old-" + to_string(i) + "\n";
+            logs(old, lines, lines); logs(current, "turn-live-app\n", "turn-live-sup\n");
+            unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "turn-new", lastLogFolderPath(base, cm)));
+            detail::olderTurnForTest = chrono::milliseconds(100);
+            {
+                PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "turn-live"); sender.shipLogs();
+                check("current log gets a turn before older finishes", until([&] { sender.shipLogs(); return fleet.line("sup:turn-live-sup") >= 0; }));
+                check("older tail remains when current arrives", fleet.line("app:old-5999") < 0 && fleet.line("sup:old-5999") < 0);
+                if (restart) fleet.logStatus = 503;
+                else check("later turns finish older logs", until([&] { sender.shipLogs(); return fleet.line("sup:old-5999") >= 0 && fleet.line("app:old-5999") >= 0; }, 10000));
+                sender.shutdown();
+            }
+            check("time limit announcement once", occurrences(capture.lines(), "older log lines have been going first for 10 minutes") == 1);
+            check("older folder named once over all turns", occurrences(capture.lines(), "[log] sending the older log lines in ") == 1);
+            if (restart) {
+                store.reset(newDiskStore(current, 3, 0, "turn-new", lastLogFolderPath(base, cm)));
+                fleet.logStatus = 200;
+                PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "turn-restarted"); sender.shipLogs();
+                check("restart finishes remaining turns", until([&] { sender.shipLogs(); return fleet.line("sup:old-5999") >= 0 && fleet.line("app:old-5999") >= 0; }, 10000));
+                sender.shutdown();
+            }
+            detail::olderTurnForTest = chrono::milliseconds(0);
+            lock_guard<mutex> lock(fleet.mu);
+            map<string, int> counts;
+            for (auto& line : fleet.lines) ++counts[line];
+            bool once = counts["app:turn-live-app"] == 1 && counts["sup:turn-live-sup"] == 1;
+            for (int i = 0; i < total; ++i) for (const string src : {"app:", "sup:"}) once &= counts[src + "old-" + to_string(i)] == 1;
+            check("every older and current line exactly once across turns", once);
+        }
+#ifndef _WIN32
+        if (geteuid() == 0) cout << "SKIP older-folders: unwritable folders as root\n";
+        else for (bool spoolOnly : {false, true}) {
+            Fleet fleet; auto opt = options(fleet);
+            auto base = root / (spoolOnly ? "unwritable-spool" : "unwritable-folder"), old = base / "logs", good = base / "logs-2", current = base / "logs-3";
+            auto m = logFolderMark(fleet.url, "old-token"); m["id"] = "app-one";
+            auto cm = logFolderMark(fleet.url, opt.token);
+            folder(old, m, "unwritable-old", 2); segment(old, {event(1, "unwritable-old")}); logs(old, "blocked-app\n", "blocked-sup\n");
+            folder(good, m, "writable-old", 2); segment(good, {event(1, "writable-old")}); logs(good, "good-app\n", "good-sup\n");
+            folder(current, cm, "writable-new"); logs(current, "live-app\n", "live-sup\n");
+            Lock createLock; lockLogFolder(old, createLock.value); releaseLogFolder(createLock.value);
+            auto blocked = spoolOnly ? old / "spool" : old;
+            auto mode = fs::status(blocked).permissions();
+            fs::permissions(blocked, fs::perms::owner_read | fs::perms::owner_exec);
+            auto snapshot = [&] {
+                map<string, string> files;
+                for (auto& e : fs::recursive_directory_iterator(old)) if (e.is_regular_file()) {
+                    ifstream in(e.path(), ios::binary); files[e.path().string()] = string(istreambuf_iterator<char>(in), {});
+                }
+                return files;
+            };
+            map<string, string> before;
+            for (int run = 0; run < 2; ++run) {
+                Capture capture;
+                unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "writable-new"));
+                PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "writable-live-" + to_string(run)); sender.shipLogs();
+                string phrase = "logs and records in " + old.string() + " stay there, not sent: cannot write there (";
+                check("unwritable folder says why once", until([&] { return occurrences(capture.lines(), phrase) == 1; }));
+                check("current records and logs pass unwritable folder", until([&] { return fleet.count("writable-live-" + to_string(run)) == 1 && fleet.line("sup:live-sup") >= 0; }));
+                check("writable neighbor still sent", until([&] { return fleet.count("writable-old") == 1 && fleet.line("sup:good-sup") >= 0; }));
+                sender.shutdown();
+                { lock_guard<mutex> lock(fleet.mu);
+                    check("unwritable note event once per run", count_if(fleet.received.begin(), fleet.received.end(), [&](const auto& r) {
+                        return jsafe::str(r, "event") == "note" && jsafe::str(r, "body").find(phrase) != string::npos;
+                    }) == run + 1);
+                }
+                check("unwritable folder sends no content", fleet.count("unwritable-old") == 0 && fleet.line("app:blocked-app") < 0 && fleet.line("sup:blocked-sup") < 0);
+                check("failed write leaves no pending current takeover", !store->records().takingFrom("unwritable-old"));
+                Lock probe; check("unwritable folder releases lock", lockLogFolder(old, probe.value) == FolderLock::Held);
+                if (run) check("second start changes no older content", before == snapshot());
+                before = snapshot();
+                store->records().closeClean();
+            }
+            fs::permissions(blocked, mode);
+        }
+#endif
+        for (bool disk : {false, true}) {
+            Capture capture;
+            Fleet fleet; fleet.whoamiStatus = 401;
+            auto opt = options(fleet); opt.identity = make_shared<AppIdentity>();
+            auto base = root / "empty-id", current = base / "logs";
+            unique_ptr<VenueStore> store;
+            if (disk) { folder(current, logFolderMark(fleet.url, opt.token), "empty-id"); store.reset(newDiskStore(current, 3, 0, "empty-id")); }
+            else store.reset(newMemoryStore(1048576, 3, true, "empty-id"));
+            PushSender sender(opt, *store, {}, disk ? OlderFoldersOptions{current, base, {}, base} : OlderFoldersOptions{});
+            check("401 empty-id wording", until([&] {
+                return occurrences(capture.lines(), string("; the app runs; records and logs are kept ") +
+                    (disk ? "in this token's log folder" : "in memory") + " and go out when the server accepts this token") == 1;
+            }));
+            sender.shutdown();
         }
         {
             Fleet fleet; auto opt = options(fleet);
@@ -1052,7 +1199,11 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             folder(old, m, "doubt-old", 3); folder(current, logFolderMark(fleet.url, opt.token), "doubt-new");
             segment(old, {event(1, "taken-before-doubt")}); segment(old, {event(2, "left-after-doubt")});
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "doubt-new"));
-            fleet.afterRecords = [&] { opt.identity->refused("app-one"); fleet.whoamiStatus = 503; };
+            fleet.afterRecords = [&] {
+                if (any_of(fleet.received.begin(), fleet.received.end(), [](const auto& r) { return jsafe::str(r, "body").find("taken-before-doubt") != string::npos; })) {
+                    opt.identity->refused("app-one"); fleet.whoamiStatus = 503;
+                }
+            };
             PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "first-current");
             check("renewed doubt still sends already taken rows", until([&] { return opt.identity->inDoubt() && fleet.count("taken-before-doubt") >= 1; }));
             sender.alert("note", "during-doubt");
@@ -1068,12 +1219,16 @@ int cmdOlderFoldersSelftest(const vector<string>& args) {
             folder(old, m, "change-old", 2); segment(old, {image(1, "imported-before-change")});
             folder(current, logFolderMark(fleet.url, opt.token), "change-new");
             unique_ptr<VenueStore> store(newDiskStore(current, 3, 0, "change-new"));
-            bool changed = false;
-            fleet.afterRecords = [&] {
-                if (!exchange(changed, true)) { fleet.identity = 2; opt.identity->refused("app-one"); }
+            detail::senderPassForTest = [&] {
+                detail::takeForTest = [&](auto step, const auto&) {
+                    if (step == detail::TakeStep::BeforeJoined) {
+                        fleet.identity = 2; fleet.refuseFirst = true; opt.identity->refused("app-one");
+                    }
+                    return true;
+                };
             };
-            store->records().add("event", {{"event", "note"}, {"text", "first-current"}});
-            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.shipLogs();
+            PushSender sender(opt, *store, {}, {current, base, {}, base}); sender.alert("note", "first-current"); sender.shipLogs();
+            detail::senderPassForTest = {};
             check("identity changes with imported backlog", until([&] { return opt.identity->id() == "app-two"; }));
             sender.alert("note", "second-current");
             check("current continues under changed id", until([&] { return fleet.count("second-current") == 1; }));

@@ -46,6 +46,9 @@ struct OlderFolder {
     fs::file_time_type newestLog = fs::file_time_type::min();
     bool tookSaid = false, fullSaid = false, expiredSaid = false, readSaid = false;
     size_t takenCount = 0, expiredCount = 0;
+    bool writeReady = false, writeFailed = false;
+    bool prepareRecords(RecordStore& current);
+    void cannotWrite(RecordStore& current);
     void report(int keepDays);
     deque<OlderSegment> selected;
     chrono::steady_clock::time_point nextTake{};
@@ -62,11 +65,13 @@ public:
     explicit OlderFolders(OlderFoldersOptions options = {}) : options(move(options)) {}
     void scan(const string& id, RecordStore& current, bool confirmed = true);
     void releaseFinished();
-    void clear() { folders.clear(); candidate_ = false; }
+    void clear() { folders.clear(); candidate_ = waitingLogs = false; recordsSpool.clear(); }
     bool available() const { return candidate_ || !folders.empty(); }
     // Only one server spool can be queried: the current token wins over old tokens.
     OlderFolder* followed(const char* kind, const string& currentSpool) const;
     bool takeOne(RecordStore& current, int keepDays);
+    string recordsSpool; // Looking scan remembers no lock, only the spool to ask about.
+    bool waitingLogs = false;
     OlderFoldersOptions options;
     vector<unique_ptr<OlderFolder>> folders;
 private:

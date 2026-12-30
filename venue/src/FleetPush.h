@@ -7,6 +7,7 @@
 namespace startimpl {
 namespace detail {
 inline thread_local function<void()> senderPassForTest;
+inline thread_local chrono::milliseconds olderTurnForTest{0};
 }
 
 

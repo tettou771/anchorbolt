@@ -153,14 +153,6 @@ bool readOlderSegment(OlderSegment& s, const records::RangeSet& held, int keepDa
 }
 bool removeOlderSegment(const OlderSegment& s) {
     error_code ec;
-    auto metaFile = s.file.parent_path() / "spool.json";
-    auto meta = readOlderJson(metaFile);
-    if (meta.is_object() && !jsafe::boolean(meta, "taken")) {
-        // Keep evidence of takeover across a stop after the last source segment
-        // is removed but before the folder is joined. Saved acked alone cannot.
-        meta["taken"] = true;
-        if (!fileutil::writeDurable(metaFile, dumpSafe(meta) + "\n")) return false;
-    }
     for (uint64_t seq : s.images) {
         fs::remove(s.file.parent_path() / ("img-" + to_string(seq) + ".jpg"), ec);
         if (ec) return false;
@@ -242,10 +234,37 @@ void OlderFolder::report(int keepDays) {
     if (expiredCount && !exchange(expiredSaid, true)) say("[records] " + to_string(expiredCount) + " records in " + path.string() +
         " are older than --spool-keep (" + to_string(keepDays) + " days): dropped");
 }
+void OlderFolder::cannotWrite(RecordStore& current) {
+#ifdef _WIN32
+    auto code = GetLastError();
+    string reason = code ? error_code(code, system_category()).message() : "write failed";
+#else
+    string reason = errno ? strerror(errno) : "write failed";
+#endif
+    if (exchange(writeFailed, true)) return;
+    string line = "logs and records in " + path.string() + " stay there, not sent: cannot write there (" + reason + ")";
+    say(line);
+    current.add("event", {{"event", "note"}, {"text", line}});
+    unsentLogs = unsentRecords = taking = false;
+    releaseLogFolder(lock);
+}
+bool OlderFolder::prepareRecords(RecordStore& current) {
+    if (writeFailed) return false;
+    if (writeReady || spool.empty() || (!unsentRecords && !taking) || jsafe::boolean(mark, "joined")) return true;
+    auto metaFile = path / "spool" / "spool.json";
+    auto meta = readOlderJson(metaFile);
+    // Persist takeover before copying anything, even after an interrupted take.
+    if (!meta.is_object()) return false;
+    meta["taken"] = true;
+    errno = 0;
+    if (!fileutil::writeDurable(metaFile, dumpSafe(meta) + "\n")) { cannotWrite(current); return false; }
+    return writeReady = true;
+}
 bool OlderFolder::takeOne(RecordStore& current, int keepDays) {
     if ((!unsentRecords && !taking) || jsafe::boolean(mark, "joined") || spool.empty()) return false;
     auto now = chrono::steady_clock::now();
     if (selected.empty() && now < nextTake) return false;
+    if (!prepareRecords(current)) return false;
     if (!current.recoverTaken(path, spool, &takenCount)) { nextTake = now + chrono::minutes(1); return false; }
     if (selected.empty()) {
         nextTake = now + chrono::minutes(1);
@@ -357,9 +376,10 @@ void OlderFolders::scan(const string& id, RecordStore& current, bool confirmed) 
                 if (confirmed) warn(path, f->mark);
                 continue;
             }
+            waitingLogs |= f->unsentLogs && (!f->mark.contains("id") || f->readableLogCursor());
             if (!confirmed) {
                 candidate_ = true;
-                continue; // Release this lock before inspecting the next folder.
+                releaseLogFolder(f->lock); // Release before inspecting the next folder.
             }
             folders.push_back(move(f));
         }
@@ -373,6 +393,8 @@ void OlderFolders::scan(const string& id, RecordStore& current, bool confirmed) 
         int an = logFolderNumber(a->path.filename().string(), false), bn = logFolderNumber(b->path.filename().string(), false);
         return an != bn ? an < bn : a->path.string() < b->path.string();
     });
+    if (auto f = followed("records", current.id()); f && (f->unsentRecords || f->taking)) recordsSpool = f->spool;
+    if (!confirmed) folders.clear(); // Only the spool id and presence of logs outlive the looking scan.
 }
 OlderFolder* OlderFolders::followed(const char* kind, const string& currentSpool) const {
     auto currentMark = readLogFolderMark(options.current);
@@ -388,6 +410,7 @@ OlderFolder* OlderFolders::followed(const char* kind, const string& currentSpool
     return found;
 }
 void OlderFolders::releaseFinished() {
+    for (auto& f : folders) if (f->writeFailed) unavailable_.insert(f->path);
     folders.erase(remove_if(folders.begin(), folders.end(), [](const auto& f) {
         return ((!f->unsentRecords && !f->taking) || jsafe::boolean(f->mark, "joined")) && !f->unsentLogs;
     }), folders.end());

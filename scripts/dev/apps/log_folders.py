@@ -279,7 +279,17 @@ def verify(case, exact, max_copies=1, only_owner=None):
         require(not foreign.intersection(counts), owner + ': foreign records')
         if exact and not (case / 'memory').exists():
             old_keys = {key_of(r) for r in old['records'] if 'sp' in r}
-            require(set(counts) == set(own_records) | old_keys, owner + ': unexpected records')
+            unknown = set(counts) - set(own_records) - old_keys
+            if aliases:
+                # Taking over closes the current segment: a heartbeat the server took just
+                # before can leave the disk between two captures. It names its app and run.
+                runs = {m['run'] for m in manifests if m['owner'] == owner}
+                beats = [r['health'] for r in actual['records'] if 'sp' in r and 'health' in r]
+                require(all(beats.count(b) == 1 for b in beats), owner + ': heartbeat stored twice')
+                apps = {key_of(r): r['health'].get('app', {}) for r in actual['records'] if 'health' in r}
+                unknown = {k for k in unknown if apps.get(k, {}).get('folderApp') != owner or
+                           apps[k].get('folderRun') not in runs}
+            require(not unknown and set(counts) >= set(own_records) | old_keys, owner + ': unexpected records')
         for manifest in manifests:
             if manifest['owner'] == owner:
                 # The short power-cut run may end before its first health poll.
