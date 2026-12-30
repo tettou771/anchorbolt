@@ -226,7 +226,7 @@ with `storage_full` on records).
 
 A 5xx is a problem on the server's side and says nothing about the token or the
 data: the venue keeps what it has and tries again later
-([below](#what-the-venue-does-on-each-reply)). Pair and whoami are not retried
+([below](#what-the-venue-does-on-each-reply)). Pair is not retried
 by the venue; start it again, or enter the code again.
 
 The venue tells a version mismatch **only** by `error == "version_mismatch"`,
@@ -319,9 +319,16 @@ or asks again (the prompt).
 
 ## POST /api/v/whoami
 
-Resolves the app id of an agent token, for a venue started with only a token.
-Called once, when a token is known and no app id is; the venue then saves
-the id.
+Resolves the app id of an agent token. The venue asks when it has a token but
+no known id, when the token differs from the saved one, or after a 401 or 403
+under the known id. Checks after a refusal happen at most once a minute,
+even when whoami confirms the same id and refusals continue.
+
+Without a known id, the venue asks again after 5, 10, 20, 40, then 60 s when
+there is no answer, a 5xx, 429 or 408; otherwise it asks every 60 s. Meanwhile
+the app runs, records stay in the spool and logs in the log folder, and the
+venue sends no other request to the server. The saved identity is written
+only after a valid answer.
 
 Request: `Authorization: Bearer <agent token>`, JSON:
 
@@ -336,11 +343,7 @@ Reply `200`: `{"ok": true, "proto": "0.16", "protoMin": "0.16",
 Errors: `version_mismatch` (checked before the token), `unauthorized` (an
 unknown or revoked token), `bad_request`, `too_large`,
 `unsupported_media_type`, `server_error` (the app registry cannot be read), and
-the 408 and 411 above. The venue
-prints `could not resolve the app id for this token: whoami failed (HTTP
-<status>): <why>` and exits 1; for a 404 the why is "this server has no
-/api/v venue endpoints: it runs an older AnchorBolt, or --server is not a
-fleet server".
+the 408 and 411 above.
 
 ## POST /api/v/&lt;app&gt;/records
 
@@ -741,7 +744,7 @@ own range.
 | 200 with a valid `proto` and `spool` | stored | takes `seq` / `ahead` as the truth, settles the spool, logs `refused`; if `seq` is past its own last seq it starts a new spool id |
 | 507 with `spool` | partial | the same for what got through; the rest goes next cycle |
 | `version_mismatch`, or 404 | mismatch | says it once (log and event log) and retries slowly; records stay spooled |
-| 401, 403 | refused | says once "check the agent token"; slowly |
+| 401, 403 | refused | says once "check the agent token"; slowly; also asks whoami, at most once a minute |
 | 413 | too large | a record that makes up over half the refused request goes alone next while the others go on without it; otherwise halves the records per request and tries again next cycle (doubles back after each success; the live window and the backlog keep separate counts, and the live window packs heartbeats and events before images). One record refused alone is **held** when the server has taken a request from this process and every one it took was smaller: it stays in the spool while the other records go on, and a reboot does not wait for it. Otherwise (nothing taken yet, or a request at least as big went through) nothing is held, all records wait 60 s, and the venue forgets what the server took: the path may have shrunk (a proxy's limit lowered), so the next request that goes through sets the measure again and the record is held on its next try if it is still too big. A held `thumb` or `image`: see [images too large for the path](#omitted-images). Any other held record waits on its own (60 s, doubling up to 1 h; at most 64 held) until the spool cap (`--spool-keep`, `--spool-max-mb`) drops it |
 | 400 (other codes), 415, a 200 that is not this shape | rejected | logs the error once per distinct reply; slowly; the batch is kept |
 | 5xx (no `spool`), 429, no answer | retry | next poll cycle |
@@ -753,7 +756,7 @@ own range.
 | 200 with `ok` and a valid `proto` | accepted | advances its cursor |
 | `log_moved` (409) with `pos` | moved | moves its cursor to `pos` (back or forward); if that spot is gone locally, resends from the oldest file not older than it, as a reset |
 | `version_mismatch`, or 404 | mismatch | says it once; slowly; the batch is kept |
-| 401, 403 | refused | says once; slowly |
+| 401, 403 | refused | says once; slowly; also asks whoami, at most once a minute |
 | 413 | too large | halves the lines per batch and rebuilds it; a single line refused: the venue asks with a batch that has no `lines` and an empty `file`, and if the server answers that itself (200, 409 or another error in its JSON) sends the line once more; it is dropped only when it is refused again and its request is bigger than every request the server took from this process (logged with its size; the next batch is a reset); else (the small one is refused, too, or one at least as big went through) kept and tried slowly |
 | 400 (incl. `unknown_log_source`), 415, a 200 that is not this shape | rejected | logs once per distinct reply; slowly; the batch is kept |
 | 5xx (incl. `storage_full`), 429, no answer | retry | next poll cycle, same batch |
@@ -764,14 +767,15 @@ own range.
 |---|---|
 | 200 with a valid `proto` | clears the acks it sent, takes `cmds`, `live`, `want`, `pollMs` |
 | `version_mismatch`, or 404 | says it once; next poll in 60 s; results are kept and sent again |
-| 401, 403 | says once; 60 s |
+| 401, 403 | says once; 60 s; also asks whoami, at most once a minute |
 | 413 | the results go one per poll from now on (until they are out); a result refused alone becomes the `result too large` error when its poll is bigger than every poll the server took from this process (and it took one), else it is kept, the measure is forgotten and the next poll goes without results to take it again (so the next 413 of that result alone turns it into the error); 60 s |
 | 400, 415, a 200 that is not this shape | logs once per distinct reply; 60 s |
 | anything else, no answer | "unreachable" once; the normal interval |
 
 **Live** (`CommandChannel::uploadLoop`): 200 with a valid `proto` → clears the
 acks it sent and takes the reply like control's; `version_mismatch` or 404 →
-said once (same note as the others); 401/403 → said once; any failure counts
+said once (same note as the others); 401/403 → said once, also asks whoami
+(at most once a minute across all channels); any failure counts
 as a failed post for the ladder (the frame is not resent: the next one
 follows).
 
@@ -817,6 +821,7 @@ venue's protocol now`.
 | log batch (venue) | 500 lines, 256 KiB of file text |
 | live | 30 fps at most; `maxWidth` 320–3840 |
 | venue request timeouts | records and log 10 s (exit drain 3 s); control 10 s, 30 s with results (exit 2 s); live 5 s (detail 30 s); pair and whoami 5 s |
+| whoami retries (venue) | without a known id: 5, 10, 20, 40, then 60 s for no answer, 5xx, 429 or 408; 60 s otherwise. Checks after a refusal under a known id: at most once a minute across all channels |
 
 `--messages-per-min` counts every venue event of type `alert` or `note`,
 whatever produced it: app alerts (`tc_get_alerts`), `send-message`, and the

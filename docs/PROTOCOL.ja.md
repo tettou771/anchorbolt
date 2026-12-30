@@ -217,8 +217,8 @@ venue の endpoint の error の返事は、どれもこの形です：
 | `server_error` | 500 | app の registry が読めず token を確かめられない（server が前に読んだ registry にある token は使えます）。pair：code の registry が使用中か、読み書きできない。それ以外の server の失敗（token を作れなかった等） |
 
 5xx は server の側の問題で、token や data が悪いという意味ではありません。venue は
-手元の物を残して後でもう一度試します（[下](#返事ごとに-venue-がする事)）。pair と
-whoami は venue が自分では試し直しません。起動し直すか、code をもう一度入れます。
+手元の物を残して後でもう一度試します（[下](#返事ごとに-venue-がする事)）。pair は
+venue が自分では試し直しません。起動し直すか、code をもう一度入れます。
 
 venue は version の不一致を **`error == "version_mismatch"` だけ**で判断します。
 status や message からは推測しません。
@@ -303,8 +303,15 @@ venue は id と token を保存して続けます。error なら `pairing faile
 
 ## POST /api/v/whoami
 
-token だけで起動した venue のために、agent token から app id を引きます。token
-があって app id が無い時に1回だけ呼び、venue はその id を保存します。
+agent token から app id を引きます。venue は、token があって id がまだ分からない時、
+保存した物と token が違う時、分かっている id で 401 か 403 を受けた時に尋ねます。
+拒否の後に尋ねるのは多くて1分に1回です。whoami が同じ id を返し、拒否が続く時も
+この間隔を守ります。
+
+id がまだ分からない間は、返事が無い時や 5xx、429、408 なら 5、10、20、40、以後60秒
+待ってまた尋ね、それ以外は60秒ごとに尋ねます。その間もアプリは動き、record は spool、
+log は log folder に残し、venue は server に他の request を送りません。
+正しい答えを受け取ってから、id、token、server の組を保存します。
 
 request：`Authorization: Bearer <agent token>`、JSON：
 
@@ -318,10 +325,7 @@ request：`Authorization: Bearer <agent token>`、JSON：
 
 error：`version_mismatch`（token より先に確かめる）、`unauthorized`（知らない
 token か取り消された token）、`bad_request`、`too_large`、
-`unsupported_media_type`、`server_error`（app の registry が読めない）、上の 408 と 411。venue は
-`could not resolve the app id for this token: whoami failed (HTTP <status>):
-<理由>` を出して 1 で終わります。404 の理由は「this server has no /api/v venue
-endpoints: it runs an older AnchorBolt, or --server is not a fleet server」です。
+`unsupported_media_type`、`server_error`（app の registry が読めない）、上の 408 と 411。
 
 ## POST /api/v/&lt;app&gt;/records
 
@@ -696,7 +700,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | 200、正しい `proto` と `spool` あり | stored | `seq` と `ahead` を正として spool を片付け、`refused` を log に書く。`seq` が自分の最後の seq より先なら新しい spool の id を始める |
 | 507、`spool` あり | partial | 通った分は同じ。残りは次の周期 |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う（log と event log）。ゆっくり。record は spool に残る |
-| 401、403 | refused | 「check the agent token」を1回。ゆっくり |
+| 401、403 | refused | 「check the agent token」を1回。ゆっくり。whoami にも尋ねます（多くて1分に1回） |
 | 413 | too large | 断られた request の半分より大きい record が1件あれば、それを次に1件だけで送り、他はそれ抜きで送り続ける。無ければ 1 request の record の数を半分にして次の周期に（成功するたびに倍に戻す。新しい分と backlog で別々に数え、新しい分は heartbeat と event を画像より先に詰める）。1件だけで断られた record は、この process から server が何か受け取っていて、そのどれよりも大きい時に**保留**する：spool に残し、他の record は送り続け、reboot もそれを待たない。そうでなければ（まだ何も受け取っていない、または同じ大きさ以上が通っている）保留せず、全部を60秒待たせ、server が受け取った大きさを忘れる（proxy の上限が下がるなど、道が狭くなったかもしれないので）。次に通った request で測り直し、その record がまだ大きすぎれば次の試しで保留する。保留した `thumb` と `image` は[通り道に大きすぎる画像](#omitted-images)へ。それ以外の保留した record は1件ずつ別に待たせ（60秒、1時間まで倍々。64件まで）、spool の上限（`--spool-keep`、`--spool-max-mb`）が落とすまで試す |
 | 400（他の code）、415、この形でない 200 | rejected | 違う返事ごとに1回 log に書く。ゆっくり。batch は残す |
 | 5xx（`spool` 無し）、429、返事無し | retry | 次の poll の周期 |
@@ -708,7 +712,7 @@ data はその場に残ります。venue は error で data を捨てません�
 | 200、`ok` と正しい `proto` | accepted | cursor を進める |
 | `log_moved`（409）、`pos` あり | moved | cursor を `pos` へ動かす（前にも後ろにも）。その場所が手元に無ければ、それより古くない一番古い file から reset として送り直す |
 | `version_mismatch`、または 404 | mismatch | 1回だけ言う。ゆっくり。batch は残す |
-| 401、403 | refused | 1回だけ言う。ゆっくり |
+| 401、403 | refused | 1回だけ言う。ゆっくり。whoami にも尋ねます（多くて1分に1回） |
 | 413 | too large | batch の行数を半分にして作り直す。1行だけで断られた時は、`lines` も `file` も空の batch で尋ね、server 自身がそれに答えたら（200、409、または server の JSON の別の error）その行をもう1回送る。また断られ、しかもその request が、この process から server が受け取ったどの request よりも大きい時だけ捨て（大きさを log に書き、次の batch は reset）、そうでなければ（小さい request も断られる、または同じ大きさ以上が通っている）残してゆっくり |
 | 400（`unknown_log_source` を含む）、415、この形でない 200 | rejected | 違う返事ごとに1回 log に書く。ゆっくり。batch は残す |
 | 5xx（`storage_full` を含む）、429、返事無し | retry | 次の poll の周期、同じ batch |
@@ -719,14 +723,15 @@ data はその場に残ります。venue は error で data を捨てません�
 |---|---|
 | 200、正しい `proto` | 送った ack を消し、`cmds`、`live`、`want`、`pollMs` を取る |
 | `version_mismatch`、または 404 | 1回だけ言う。次の poll は60秒後。結果は残してまた送る |
-| 401、403 | 1回だけ言う。60秒 |
+| 401、403 | 1回だけ言う。60秒。whoami にも尋ねます（多くて1分に1回） |
 | 413 | ここから結果を1回の poll に1つずつ送る（出し切るまで）。1つだけで断られた結果は、その poll が、この process から server が受け取ったどの poll よりも大きい時（何か1つは受け取っている事）だけ `result too large` の error にし、そうでなければ残して、受け取った大きさを忘れ、次の poll は結果無しで送って測り直す（その結果がまた1つだけで断られたら error にする）。60秒 |
 | 400、415、この形でない 200 | 違う返事ごとに1回 log に書く。60秒 |
 | それ以外、返事無し | 「unreachable」を1回。普段の間隔 |
 
 **live**（`CommandChannel::uploadLoop`）：200 で正しい `proto` → 送った ack を消し、
 control と同じく返事を取る。`version_mismatch` か 404 → 1回だけ言う（他と同じ
-1つの知らせ）。401/403 → 1回だけ言う。失敗はどれも段の上げ下げにとって失敗した
+1つの知らせ）。401/403 → 1回だけ言い、whoami にも尋ねます（全 channel を合わせて
+多くて1分に1回）。失敗はどれも段の上げ下げにとって失敗した
 post です（frame は送り直さず、次の frame が続く）。
 
 **1つの知らせ。** どの channel が先に不一致か 404 に当たっても、venue は log と
@@ -770,6 +775,7 @@ event log に1回だけこう書きます：
 | log の batch（venue） | 500行、file の文で 256 KiB |
 | live | 毎秒30枚まで。`maxWidth` は 320〜3840 |
 | venue の request の timeout | records と log 10秒（終了時の吐き出し 3秒）。control 10秒、結果付きは30秒（終了時 2秒）。live 5秒（detail 30秒）。pair と whoami 5秒 |
+| venue の whoami の間隔 | id がまだ分からない間：返事無し、5xx、429、408 は 5、10、20、40、以後60秒。それ以外は60秒。分かっている id で拒否された後：全 channel を合わせて多くて1分に1回 |
 
 `--messages-per-min` は、出所に関係なく venue の `alert` / `note` をすべて数えます：
 app の alert（`tc_get_alerts`）、`send-message`、supervisor 自身のまれな alert

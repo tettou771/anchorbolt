@@ -68,7 +68,9 @@ anchorbolt-server token agent new osaka-entrance --data ./anchorbolt-data
 anchorbolt start -p myApp --server http://192.168.1.10:54722 --token tc-...
 ```
 
-id はトークンから決まります——`--id` はありません。ターミナルでなら `--token` すら省けます：初回はトークンか6桁のペアリングコード（ステップ8）を尋ね、それを記憶するので、次回は `--server` だけで済みます。`start` のログに出るサーバーのアドレスには、ユーザー名、パスワード、クエリは含まれません。パスは出ます。
+id はトークンから決まります——`--id` はありません。ターミナルでなら `--token` すら省けます：初回はトークンか6桁のペアリングコード（ステップ8）を尋ね、サーバーが答えてから id と一緒に記憶するので、次回は `--server` だけで済みます。`start` のログに出るサーバーのアドレスには、ユーザー名、パスワード、クエリは含まれません。パスは出ます。
+
+token があれば、初回に server に届かなくてもアプリはすぐに起動します。app id を待つ間も `start` は監視と record、log の書き込みを続け、server にまた尋ねます。id が分かったら残していた物を送ります。`--server` を打ち間違えると、答えが来ないまま待ち続けることがあります。未送信の log file は `--log-keep` でも消えないので、console の `no app id from the fleet server yet: ...` の行を確かめてください。`--pair` が失敗した時は今も終了します。
 
 `--token-file <path>`（設定ファイルでは `tokenFile`）は、トークンをファイルから読みます。`--token` で渡した値は、`start` が動いている間ずっと、プロセスのコマンドラインに含まれます。
 

@@ -191,6 +191,7 @@ jobs:
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest
+          "$venue" app-id-selftest
           "$venue" log-folder-selftest
           "$venue" environment-selftest
           # The server's per-app message limit windows.
@@ -396,6 +397,7 @@ jobs:
       matrix:
         smoke:
           - app-connections
+          - app-id
           - app-replies
           - auth
           - command-http
@@ -585,7 +587,7 @@ jobs:
           path: outcome
       - name: All smokes passed
         env:
-          EXPECTED: 27
+          EXPECTED: 28
         run: |
           cat outcome/*.txt | sort
           n=$(cat outcome/*.txt | wc -l)
@@ -708,6 +710,7 @@ jobs:
           # Local refusals of fleet commands.
           "$venue" deny-selftest
           "$venue" config-selftest
+          "$venue" app-id-selftest
           "$venue" log-folder-selftest
           "$venue" environment-selftest
           # The server's per-app message limit windows.

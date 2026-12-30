@@ -426,15 +426,8 @@ int cmdStart(const vector<string>& args) {
         && !saved.serverUrl.empty() && saved.serverUrl != opt.serverUrl;
 
     if (!pairArg && !serverMismatch) {
-        if (opt.appId.empty() && !saved.appId.empty()) opt.appId = saved.appId;
         if (opt.token.empty() && !saved.token.empty()) opt.token = saved.token;
     }
-
-    // Fleet identity. Joining a fleet (--server) is secure by default: it needs
-    // an agent token (from `token agent new` or a pairing code), and the id is
-    // derived from that token server-side — never supplied by the app. A
-    // token with no cached id resolves once via /api/v/whoami, then persists.
-    bool resolvedId = false;
 
     if (serverMismatch) {
         string savedDisplay = urlForDisplay(saved.serverUrl), serverDisplay = urlForDisplay(opt.serverUrl);
@@ -446,14 +439,12 @@ int cmdStart(const vector<string>& args) {
         if (!opt.token.empty()) {
             // --token / env supplied: explicit intent, use it and overwrite.
             cerr << mismatchMsg;
-            resolvedId = true;
         } else if (sysutil::stdinIsTty()) {
             if (!promptOnboard(opt, mismatchMsg)) {
                 cerr << "  cancelled - the identity for " << urlForDisplay(saved.serverUrl)
                      << " was kept." << endl;
                 return 1;
             }
-            resolvedId = true;
         } else {
             cerr << mismatchMsg
                  << "  non-interactive: pass --pair <code> or --token tc-... to re-pair,\n"
@@ -469,7 +460,6 @@ int cmdStart(const vector<string>& args) {
             // launchd) stays a hard error — an interactive prompt would hang.
             if (sysutil::stdinIsTty()) {
                 if (!promptOnboard(opt)) return 1;
-                resolvedId = true;   // persist whatever we just obtained
             } else {
                 cerr << "anchorbolt start: --server needs a token (no open mode).\n"
                         "  pair with a 6-digit code from the dashboard:  --pair <code>\n"
@@ -478,28 +468,20 @@ int cmdStart(const vector<string>& args) {
                 return 1;
             }
         }
-        if (opt.appId.empty()) {
-            string err;
-            auto id = resolveIdFromServer(opt.serverUrl, opt.token, err);
-            if (!id) {
-                cerr << "anchorbolt start: could not resolve the app id for this token: " << err << endl;
-                return 1;
-            }
-            opt.appId = *id;
-            resolvedId = true;
-        }
-    } else if (opt.appId.empty()) {
-        // Local-only supervision uses the binary name as its display id.
+    }
+    if (opt.identity->id().empty() && savedIdentityGivesId(saved, opt.token, opt.serverUrl))
+        opt.identity->set(saved.appId);
+    opt.appId = opt.identity->id();
+    if (opt.appId.empty()) {
         opt.appId = runPath.stem().string();
+        for (char& c : opt.appId) {
+            if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') c = '-';
+        }
+        if (opt.appId.empty() || opt.appId.find_first_not_of('.') == string::npos)
+            for (char& c : opt.appId) c = '-';
+        if (opt.appId.empty()) opt.appId = "app";
+        if (opt.appId.size() > 64) opt.appId.resize(64);
     }
-    for (char& c : opt.appId) {
-        if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') c = '-';
-    }
-    // Keep the fallback id within the fleet protocol's accepted names.
-    if (opt.appId.empty() || opt.appId.find_first_not_of('.') == string::npos)
-        for (char& c : opt.appId) c = '-';
-    if (opt.appId.empty()) opt.appId = "app";
-    if (opt.appId.size() > 64) opt.appId.resize(64);
     // Where logs, the push cursor and the record spool live. Never destroyed:
     // a detached sender thread may still log at exit.
     const auto stateFolder = pairTokenFile(opt.runPath).parent_path();
@@ -548,18 +530,12 @@ int cmdStart(const vector<string>& args) {
         }
     }
 
-    // Persist id + token + server URL when we have a fleet identity to save
-    // and it differs from what's on disk. Covers three cases:
-    //   - fresh pair or bare-token onboarding (pairArg || resolvedId)
-    //   - migration: an old file lacks the server field, but we now have it
-    //   - server change: user re-paired against a new fleet (overwrite intent)
-    // Local-only runs (empty serverUrl) never touch the file — a --no-server
-    // detour must not delete a paired identity from earlier.
-    if (!opt.serverUrl.empty() && !opt.token.empty() &&
-        (opt.appId != saved.appId || opt.token != saved.token ||
+    // Save only a confirmed identity; a replacement token keeps the old file until whoami answers.
+    if (!opt.serverUrl.empty() && !opt.token.empty() && !opt.identity->id().empty() &&
+        (opt.identity->id() != saved.appId || opt.token != saved.token ||
          opt.serverUrl != saved.serverUrl)) {
         fs::path pf = pairTokenFile(runPath);
-        if (savePairTokenFile(pf, opt.appId, opt.token, opt.serverUrl, runPath)) {
+        if (savePairTokenFile(pf, opt.identity->id(), opt.token, opt.serverUrl, runPath)) {
             logNotice("anchorbolt") << "paired identity saved to " << pf.string();
         } else {
             logWarning("anchorbolt") << "could not write paired identity to " << pf.string();
@@ -653,11 +629,17 @@ int cmdStart(const vector<string>& args) {
         // distinguishes "app down, being handled" from "machine gone" remotely.
         // Each source keeps a delivery cursor (see LogShipper): what the server
         // hasn't confirmed stays pending in the local files and ships later.
-        push = make_unique<PushSender>(opt, *g_store);
-        logNotice("anchorbolt") << "pushing to fleet server " << urlForDisplay(opt.serverUrl)
-                                << " as '" << opt.appId << "'"
-                                << (opt.denyUpdate ? " (remote update DENIED)" : "")
-                                << (opt.denyReboot ? " (remote reboot DENIED)" : "");
+        if (opt.identity->id().empty()) {
+            logNotice("anchorbolt") << "fleet server " << urlForDisplay(opt.serverUrl)
+                << ": asking which app this token belongs to; the app runs meanwhile";
+        } else {
+            logNotice("anchorbolt") << "pushing to fleet server " << urlForDisplay(opt.serverUrl)
+                << " as '" << opt.identity->id() << "'"
+                << (opt.denyUpdate ? " (remote update DENIED)" : "")
+                << (opt.denyReboot ? " (remote reboot DENIED)" : "");
+        }
+        push = make_unique<PushSender>(opt, *g_store,
+            identityCallback(pairTokenFile(runPath), runPath, opt.token, opt.serverUrl, notifier));
     } else if (opt.noServer) {
         logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
     } else {
