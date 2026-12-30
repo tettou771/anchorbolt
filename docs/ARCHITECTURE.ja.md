@@ -439,7 +439,7 @@ speed と balanced の幅の上限は、mode の上限、browser の `w`、`serv
 
 別のアプリの token を `--token` で渡すと、以後はそのアプリとして動きます。保存済みの id、token、server の組を置き換えるのは、server が正しい id を答えてからなので、打ち間違えた token や取り消された token で元の組を失うことはありません。保存された id と token が別々のアプリの物だった場合も、401 か 403 を受けた venue が whoami に尋ね、アプリを起動し直さずに保存した組を直します。この確認は多くて1分に1回です。
 
-`--server` の打ち間違いなどで答えが一度も来ない `start` も、動き続けて書き続けます。未送信の log file は `--log-keep` でも消えません。console の `no app id from the fleet server yet: ...` の行で、待っている理由を確かめてください。
+`--server` の打ち間違いなどで答えが一度も来ない `start` も、動き続けて書き続けます。未送信の log file は `--log-keep` でも消えません。console の `no app id from the fleet server yet: ...` の行で、待っている理由を確かめてください。理由が変わるとこの行を再び出しますが、答えが来ない状態と server の一時的なエラーの間では、多くて10分に1回です。
 
 **オペレータートークン**（`config/operators.json`、`{name: {id, role, hash, created, scope}}`）——ダッシュボードにいる人間（と AI）。ロールは **viewer**（読み取り専用）、**operator**（＋再起動／アップデート／リブート／コントロール／アラートのクリア）、**admin**（＋設定ページ）。live view はコントロールとセットなので operator 以上が要ります。サインインは標準で必須です。`config/operators.json` が空の場合も、まだ一度も作られていない場合も、オペレーターを作成するまでダッシュボードの保護されたルート、`/mcp`、共有リンクの作成は 401 を返します。
 

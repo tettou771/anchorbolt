@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,18 @@ struct WhoamiAnswer {
 };
 WhoamiAnswer whoamiAnswer(int status, const string& body);
 chrono::seconds whoamiWait(WhoamiKind kind, int attempt);
+
+// Sender thread only: temporary failures share backoff and limit reason-change lines.
+class WhoamiWaiting {
+public:
+    struct Step { bool say; chrono::seconds wait; };
+    Step next(WhoamiKind kind, chrono::steady_clock::time_point now);
+    bool everWaited() const { return lastKind_.has_value(); }
+private:
+    optional<WhoamiKind> lastKind_, saidKind_;
+    int attempt_ = 0;
+    chrono::steady_clock::time_point lastSaid_{};
+};
 
 // Shared by the sender and command channel; an old request cannot put a new id in doubt.
 class AppIdentity {

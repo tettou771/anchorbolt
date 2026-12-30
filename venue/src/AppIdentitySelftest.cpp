@@ -164,6 +164,37 @@ int cmdAppIdSelftest(const vector<string>& args) {
         check("cap does not lengthen", whoamiWait(K::Busy, 0).count() == 5 && whoamiWait(K::Busy, 1).count() == 7);
         env.set("60");
         check("maximum cap", whoamiWait(K::Refused, 100).count() == 60);
+        env.set(nullptr);
+        for (auto first : {K::NoAnswer, K::Busy}) {
+            WhoamiWaiting waiting;
+            check("not yet waited", !waiting.everWaited());
+            auto other = first == K::NoAnswer ? K::Busy : K::NoAnswer;
+            const auto start = chrono::steady_clock::time_point{};
+            auto now = start;
+            vector<int> schedule{5, 10, 20, 40, 60, 60};
+            for (int n = 0; n < 6; ++n) {
+                auto step = waiting.next(n % 2 ? other : first, now);
+                check("alternating temporary backoff", step.wait == chrono::seconds(schedule[n]));
+                check("alternating temporary says once", step.say == (n == 0));
+                now += step.wait;
+            }
+            check("has waited", waiting.everWaited());
+            check("held change just before ten minutes",
+                  !waiting.next(other, start + chrono::milliseconds(599999)).say);
+            check("held change at ten minutes",
+                  waiting.next(other, start + chrono::minutes(10)).say);
+            check("unchanged kind after ten minutes",
+                  !waiting.next(other, start + chrono::minutes(20)).say);
+            check("next change measures from last line",
+                  waiting.next(first, start + chrono::minutes(20)).say);
+            now = start + chrono::minutes(20) + chrono::seconds(1);
+            auto refused = waiting.next(K::Refused, now);
+            check("refused after temporary says immediately and waits a minute",
+                  refused.say && refused.wait == chrono::seconds(60));
+            auto temporary = waiting.next(first, now + chrono::seconds(60));
+            check("temporary after refused says immediately and restarts backoff",
+                  temporary.say && temporary.wait == chrono::seconds(5));
+        }
         env.set("1");
 
         StartOptions opt, copy = opt;

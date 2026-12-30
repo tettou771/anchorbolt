@@ -1159,7 +1159,7 @@ struct PushSender::Core {
                     << " as '" << answer.id << "'"
                     << (options.denyUpdate ? " (remote update DENIED)" : "")
                     << (options.denyReboot ? " (remote reboot DENIED)" : "");
-                if (waitingKind) {
+                if (whoamiWaiting.everWaited()) {
                     auto seconds = chrono::duration_cast<chrono::seconds>(now - identityStarted).count();
                     string elapsed = seconds < 60 ? to_string(seconds) + " s" : to_string(seconds / 60) + " min";
                     string line = "the fleet server knows this app as '" + answer.id +
@@ -1179,16 +1179,14 @@ struct PushSender::Core {
             return true;
         }
         if (old.empty()) {
-            if (!waitingKind || *waitingKind != answer.kind) {
+            auto step = whoamiWaiting.next(answer.kind, now);
+            if (step.say) {
                 string line = "no app id from the fleet server yet: " + answer.text +
                     "; the app runs, records and logs are kept here, asking again";
                 logWarning("anchorbolt") << line;
                 eventLog(line, false);
-                whoamiAttempt = 0;
             }
-            waitingKind = answer.kind;
-            nextWhoami = now + whoamiWait(answer.kind, whoamiAttempt);
-            whoamiAttempt = min(whoamiAttempt + 1, 4);
+            nextWhoami = now + step.wait;
         } else nextWhoami = now + whoamiWait(WhoamiKind::Refused, 0);
         return false;
     }
@@ -1821,8 +1819,7 @@ struct PushSender::Core {
     // --- sender thread only ---
     chrono::steady_clock::time_point identityStarted = chrono::steady_clock::now();
     chrono::steady_clock::time_point nextWhoami{};
-    optional<WhoamiKind> waitingKind;
-    int whoamiAttempt = 0;
+    WhoamiWaiting whoamiWaiting;
     ServerPush push;
     LogShipper appShip, supShip;
     bool nextApp = true;

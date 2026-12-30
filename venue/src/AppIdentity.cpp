@@ -43,6 +43,19 @@ chrono::seconds whoamiWait(WhoamiKind kind, int attempt) {
     return chrono::seconds(seconds);
 }
 
+WhoamiWaiting::Step WhoamiWaiting::next(WhoamiKind kind, chrono::steady_clock::time_point now) {
+    constexpr auto kTemporarySayInterval = chrono::minutes(10);
+    auto temporary = [](WhoamiKind k) { return k == WhoamiKind::NoAnswer || k == WhoamiKind::Busy; };
+    if (lastKind_ != kind && !(lastKind_ && temporary(*lastKind_) && temporary(kind))) attempt_ = 0;
+    bool say = saidKind_ != kind && !(saidKind_ && temporary(*saidKind_) && temporary(kind) &&
+        now - lastSaid_ < kTemporarySayInterval);
+    if (say) { saidKind_ = kind; lastSaid_ = now; }
+    lastKind_ = kind;
+    auto wait = whoamiWait(kind, attempt_);
+    attempt_ = min(attempt_ + 1, 4);
+    return {say, wait};
+}
+
 string AppIdentity::id() { lock_guard<mutex> lock(mutex_); return id_; }
 uint64_t AppIdentity::generation() { lock_guard<mutex> lock(mutex_); return generation_; }
 bool AppIdentity::inDoubt() { lock_guard<mutex> lock(mutex_); return doubt_; }

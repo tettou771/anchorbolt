@@ -1558,7 +1558,8 @@ restarting the app. These checks happen at most once a minute.
 A `start` that never gets an answer, for example because `--server` was mistyped,
 keeps running and writing. Its unsent log files are not deleted by `--log-keep`;
 look at the console line `no app id from the fleet server yet: ...` for the
-reason it is still waiting.
+reason it is still waiting. The line is printed again when the reason changes,
+but between no answer and a temporary server error at most once in 10 minutes.
 
 **Operator tokens** (`config/operators.json`, `{name: {id, role, hash, created, scope}}`) —
 humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**
