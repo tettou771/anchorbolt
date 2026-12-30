@@ -103,6 +103,7 @@ public:
     Notifier(std::vector<SinkConfig> sinks, std::string appId);
     Notifier(std::vector<SinkConfig> sinks, std::string appId, SinkTransport transport);
     ~Notifier();
+    void setApp(std::string app);
 
     // Queue an event for every subscribed sink. Thread-safe, returns fast —
     // delivery happens on the worker thread, never on the supervision loop.

@@ -11,6 +11,7 @@
 #include <TrussC.h>
 #include "RemoteRefusal.h"
 #include "Start.h"
+#include "AppIdentity.h"
 #include "StartEnvironment.h"
 #include "Deploy.h"
 #include "Autostart.h"
@@ -259,6 +260,7 @@ int main(int argc, char* argv[]) {
         // Not in the help: local refusals of fleet commands.
         if (cmd == "deny-selftest") return startimpl::cmdDenySelftest(rest);
         if (cmd == "environment-selftest") return startimpl::cmdEnvironmentSelftest(rest);
+        if (cmd == "app-id-selftest") return startimpl::cmdAppIdSelftest(rest);
         if (cmd == "config-selftest") return startimpl::cmdConfigSelftest(rest);
         if (cmd == "log-folder-selftest") return startimpl::cmdLogFolderSelftest(rest);
         // Not in the help: reading odd MCP replies from the app.

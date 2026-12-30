@@ -44,6 +44,7 @@ struct LogReply {
         TooLarge,   // 413: too big as sent; split it and retry
         Retry,      // network error, 5xx (507 = server could not store), 429, other
     } kind = Retry;
+    string usedId;
     int status = 0;
     optional<LogPos> pos;   // the server's position
     string code;            // the reply's error code ("" = none)
@@ -62,6 +63,7 @@ struct RecReply {
         TooLarge,   // 413: too big as sent; fewer records next time
         Retry,      // network error, 5xx, 429, other
     } kind = Retry;
+    string usedId;
     int status = 0;
     optional<string> spool;       // the server's view (Stored / Partial)
     uint64_t seq = 0;
@@ -161,8 +163,8 @@ static bool forgottenSpool(const records::RangeSet& done, uint64_t from,
 // PushSender thread only (no locking of its own).
 class ServerPush {
 public:
-    ServerPush(const string& url, const string& appId, const string& token)
-        : appId_(appId) {
+    ServerPush(const string& url, shared_ptr<AppIdentity> identity, const string& token)
+        : identity_(std::move(identity)) {
         // tcxCurl (libcurl + native TLS) so the push works over an https tunnel;
         // httplib here is built without OpenSSL and rejects https:// outright.
         cli_.setBaseUrl(url);
@@ -176,7 +178,6 @@ public:
         if (!token.empty()) cli_.setBearerToken(token);
     }
 
-    const string& appId() const { return appId_; }
     static constexpr long kTimeoutSec = 10;
 
     // Per-request timeout for the following requests (the exit drain shortens it).
@@ -190,9 +191,13 @@ public:
         if (!gone.r.empty()) header["gone"] = gone.toJson();
         frames::append(body, dumpSafe(header));
         for (auto& r : recs) frames::append(body, r.header, r.body);
-        RecReply rr = reply(cli_.request("POST", string(proto::kPrefix) + appId_ + "/records", body,
+        const string id = identity_->id();
+        if (id.empty()) return {};
+        RecReply rr = reply(cli_.request("POST", string(proto::kPrefix) + id + "/records", body,
                                          frames::kContentType),
                             "records");
+        rr.usedId = id;
+        if (rr.status == 401 || rr.status == 403) identity_->refused(id);
         rr.sent = body.size();
         return rr;
     }
@@ -205,8 +210,12 @@ public:
                                   {"prev", prev ? Json{{"file", prev->first}, {"end", prev->second}} : Json()}});
         if (reset) body["reset"] = true;
         const string data = dumpSafe(body);
-        auto res = cli_.request("POST", string(proto::kPrefix) + appId_ + "/log", data, "application/json");
+        const string id = identity_->id();
+        if (id.empty()) return {};
+        auto res = cli_.request("POST", string(proto::kPrefix) + id + "/log", data, "application/json");
+        if (res.statusCode == 401 || res.statusCode == 403) identity_->refused(id);
         LogReply r;
+        r.usedId = id;
         r.status = res.statusCode;
         r.sent = data.size();
         Json j = jsafe::parse(res.body);
@@ -277,7 +286,7 @@ private:
     }
 
     tcx::curl::HttpClient cli_;
-    string appId_;
+    shared_ptr<AppIdentity> identity_;
     bool reachable_ = true;  // assume up so the first failure logs
 };
 
@@ -328,6 +337,7 @@ public:
     // A new cycle: allow up to kMaxBatchesPerCycle more batches (the pace a
     // big backlog drains at, as before the sender thread).
     void nudge() { budget_ = kMaxBatchesPerCycle; }
+    void retryNow() { retryAt_ = {}; nudge(); }
     bool pending() const { return budget_ > 0; }
 
     // Ship ONE pending batch (the sender checks for a heartbeat between
@@ -355,7 +365,7 @@ public:
         switch (r.kind) {
         case LogReply::Accepted:                   // confirmed — advance the cursor
             noteServerTakesUs();
-            store.acceptedId(push.appId(), PushKind::Logs);
+            store.acceptedId(r.usedId, PushKind::Logs);
             maxAccepted_ = max(maxAccepted_, r.sent);
             maxLines_ = min(kMaxBatchLines, maxLines_ * 2);   // back up after a 413
             accepted(store);
@@ -1062,9 +1072,9 @@ bool logPositionSelftest(const fs::path& root) {
 }
 
 struct PushSender::Core {
-    Core(const StartOptions& opt, VenueStore& st)
-        : store(st), options(opt), noScreenshots(opt.noScreenshots), spool(st.records()),
-          push(opt.serverUrl, opt.appId, opt.token),
+    Core(const StartOptions& opt, VenueStore& st, function<void(const string&)> callback = {})
+        : store(st), options(opt), onIdentity(std::move(callback)), noScreenshots(opt.noScreenshots), spool(st.records()),
+          push(opt.serverUrl, opt.identity, opt.token),
           appShip("app", "app-"), supShip("sup", "anchorbolt-") {
         // Restore each folder's own position before writing this run's logs.
         Json saved = store.loadCursor();
@@ -1125,21 +1135,108 @@ struct PushSender::Core {
         return j;
     }
 
+    // Runs only on the sender thread. Network waits never hold the producer mutex.
+    bool askIdentity() {
+        const string old = options.identity->id();
+        tcx::curl::HttpClient cli;
+        cli.setBaseUrl(options.serverUrl);
+        cli.setBearerToken(options.token);
+        cli.setTimeout(5);
+        auto res = cli.request("POST", string(proto::kPrefix) + "whoami",
+                               dumpSafe(venueRequest()), "application/json");
+        auto answer = whoamiAnswer(res.statusCode, res.body);
+        Json reply = jsafe::parse(res.body);
+        venueRefusal(res.statusCode, reply);
+        auto now = chrono::steady_clock::now();
+        if (answer.kind == WhoamiKind::Id) {
+            noteProtocol(reply);
+            nextWhoami = now + whoamiWait(WhoamiKind::Id, 0);
+            if (answer.id == old) { options.identity->trust(); return false; }
+            options.identity->set(answer.id);
+            if (onIdentity) onIdentity(answer.id);
+            if (old.empty()) {
+                logNotice("anchorbolt") << "pushing to fleet server " << urlForDisplay(options.serverUrl)
+                    << " as '" << answer.id << "'"
+                    << (options.denyUpdate ? " (remote update DENIED)" : "")
+                    << (options.denyReboot ? " (remote reboot DENIED)" : "");
+                if (whoamiWaiting.everWaited()) {
+                    auto seconds = chrono::duration_cast<chrono::seconds>(now - identityStarted).count();
+                    string elapsed = seconds < 60 ? to_string(seconds) + " s" : to_string(seconds / 60) + " min";
+                    string line = "the fleet server knows this app as '" + answer.id +
+                        "' (after " + elapsed + "); sending what was kept";
+                    logNotice("anchorbolt") << line;
+                    eventLog(line, false);
+                }
+            } else {
+                string line = "the fleet server knows this token as '" + answer.id + "', not '" +
+                    old + "'; going on as '" + answer.id + "'";
+                logNotice("anchorbolt") << line;
+                eventLog(line, false);
+            }
+            retryAt = {};
+            appShip.retryNow();
+            supShip.retryNow();
+            return true;
+        }
+        if (old.empty()) {
+            auto step = whoamiWaiting.next(answer.kind, now);
+            if (step.say) {
+                string line = "no app id from the fleet server yet: " + answer.text +
+                    "; the app runs, records and logs are kept here, asking again";
+                logWarning("anchorbolt") << line;
+                eventLog(line, false);
+            }
+            nextWhoami = now + step.wait;
+        } else nextWhoami = now + whoamiWait(WhoamiKind::Refused, 0);
+        return false;
+    }
+
     void run() {
         unique_lock<mutex> lock(mu);
+        auto idleRetry = chrono::steady_clock::now() + chrono::seconds(kIdleRetrySec);
         for (;;) {
-            auto ready = [&] { return stopping || hasWork(); };
-            while (!cv.wait_for(lock, chrono::seconds(kIdleRetrySec), ready)) {
-                lock.unlock();
-                bool unsent = unsentRecords();
-                lock.lock();
-                // One cycle as the loop would start it: a request that fails
-                // ends it, and the waits after a refusal (retryAt) hold.
-                if (unsent) recordsDue = true;
-                logsDue = true;   // nothing new in the files: no request
-            }
             if (stopping) break;
-            step(lock);
+            auto now = chrono::steady_clock::now();
+            if (now - lastCapCheck >= chrono::seconds(60)) {
+                lastCapCheck = now;
+                lock.unlock();
+                spool.enforceCap(done);
+                maybeSave();
+                lock.lock();
+                continue;
+            }
+            if (pruneDays > 0) { step(lock); continue; }
+            bool unknown = options.identity->id().empty();
+            bool doubt = options.identity->inDoubt();
+            if ((unknown || doubt) && now >= nextWhoami) {
+                lock.unlock();
+                bool changed = askIdentity();
+                lock.lock();
+                if (changed) { recordsDue = true; logsDue = true; }
+                continue;
+            }
+            if (unknown) {
+                // New records stay due without shortening the whoami backoff.
+                cv.wait_until(lock, min(nextWhoami, lastCapCheck + chrono::seconds(60)),
+                              [&] { return stopping || pruneDays > 0; });
+            } else if (hasWork()) {
+                step(lock);
+                idleRetry = chrono::steady_clock::now() + chrono::seconds(kIdleRetrySec);
+            } else {
+                auto wake = now + chrono::seconds(1); // Notice control/live refusals too.
+                if (doubt) wake = min(wake, nextWhoami);
+                wake = min(wake, idleRetry);
+                if (!cv.wait_until(lock, wake, [&] { return stopping || hasWork(); }) &&
+                    chrono::steady_clock::now() >= idleRetry) {
+                    lock.unlock();
+                    bool unsent = unsentRecords();
+                    lock.lock();
+                    // One cycle as the loop would start it: a request that fails
+                    // ends it, and the waits after a refusal (retryAt) hold.
+                    if (unsent) recordsDue = true;
+                    logsDue = true;   // nothing new in the files: no request
+                }
+            }
         }
         drain(lock);
         cursorSnap = cursorJson();
@@ -1371,7 +1468,7 @@ struct PushSender::Core {
         case RecReply::Stored:
         case RecReply::Partial: {
             noteServerTakesUs();
-            store.acceptedId(options.appId, PushKind::Records);
+            store.acceptedId(r.usedId, PushKind::Records);
             batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
             maxAccepted = max(maxAccepted, r.sent);
             oversize.takenRequest((int64_t)r.sent);
@@ -1644,6 +1741,7 @@ struct PushSender::Core {
     // round of logs (the shutdown lines), each request bounded by what is
     // left of the budget. The backlog stays in the spool for next time.
     void drain(unique_lock<mutex>& lock) {
+        if (options.identity->id().empty()) return;
         pruneDays = 0;
         logsDue = true;
         recordsDue = false;
@@ -1710,7 +1808,8 @@ struct PushSender::Core {
     static constexpr int kIdleRetrySec = 10;
 
     VenueStore& store;
-    const StartOptions options;  // refusal settings
+    const StartOptions options;  // shared identity and refusal settings
+    const function<void(const string&)> onIdentity;
     const bool noScreenshots;      // --no-screenshots (a heartbeat without caps says so)
 
     // --- guarded by mu (loop <-> sender) ---
@@ -1736,6 +1835,9 @@ struct PushSender::Core {
     atomic<uint64_t> coveredSnap{0};   // every seq up to this is held by the server or held back here
 
     // --- sender thread only ---
+    chrono::steady_clock::time_point identityStarted = chrono::steady_clock::now();
+    chrono::steady_clock::time_point nextWhoami{};
+    WhoamiWaiting whoamiWaiting;
     ServerPush push;
     LogShipper appShip, supShip;
     bool nextApp = true;
@@ -1968,8 +2070,8 @@ bool recordPositionSelftest(const fs::path& root) {
     return ok;
 }
 
-PushSender::PushSender(const StartOptions& opt, VenueStore& store)
-    : core_(make_shared<Core>(opt, store)) {
+PushSender::PushSender(const StartOptions& opt, VenueStore& store, function<void(const string&)> onIdentity)
+    : core_(make_shared<Core>(opt, store, std::move(onIdentity))) {
     thread_ = thread([c = core_]() { c->run(); });
 }
 
@@ -2012,6 +2114,7 @@ void PushSender::prune(int keepDays) {
 void PushSender::deliverNow(int sec) {
     Core& c = *core_;
     c.spool.syncAll();
+    if (c.options.identity->id().empty()) { c.spool.save(c.ackedSnap.load()); return; }
     uint64_t last = c.spool.lastSeq();
     c.post([](Core& k) { k.recordsDue = true; k.logsDue = true; });
     auto until = chrono::steady_clock::now() + chrono::seconds(sec);

@@ -84,9 +84,17 @@ anchorbolt start -p myApp --server http://192.168.1.10:54722 --token tc-...
 
 The id comes from the token — there is no `--id`. In a terminal you can even
 drop `--token`: the first run prompts for a token or a 6-digit pairing code
-(see step 8) and remembers it, so the next run just needs `--server`. `start`
+(see step 8) and remembers the identity after the server answers, so the next
+run just needs `--server`. `start`
 prints the server address in its log without user name, password and query; the
 path is printed.
+
+With a token, the app starts at once, even if the server cannot be reached on
+the first run. While waiting for its app id, `start` keeps supervising, writing
+records and logs, and asking the server again. It sends them once the id arrives.
+A mistyped `--server` can leave it waiting indefinitely; unsent log files are
+not deleted by `--log-keep`, so check the console line
+`no app id from the fleet server yet: ...`. A failed `--pair` still exits.
 
 `--token-file <path>` (or `tokenFile` in the config) reads the token from a file. A
 value given with `--token` is part of the process's command line for as long as

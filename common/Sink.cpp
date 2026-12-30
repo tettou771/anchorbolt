@@ -402,6 +402,11 @@ Notifier::~Notifier() {
     if (worker_.joinable()) worker_.join();
 }
 
+void Notifier::setApp(string app) {
+    lock_guard<mutex> lock(mutex_);
+    appId_ = std::move(app);
+}
+
 void Notifier::notify(const string& event, const string& msg) {
     notify(event, msg, "", "");
 }
@@ -455,7 +460,12 @@ SinkSendResult Notifier::send(SinkState& s, const SinkEvent& p, long timeoutSec)
     auto sub = [&](const char* key, const string& v) {
         replaceAll(body, key, json ? jsonEscape(v) : v);
     };
-    sub("{{app}}", p.app.empty() ? appId_ : p.app);
+    string app = p.app;
+    if (app.empty()) {
+        lock_guard<mutex> lock(mutex_);
+        app = appId_;
+    }
+    sub("{{app}}", app);
     sub("{{event}}", p.event);
     sub("{{msg}}", p.notSent.empty() ? p.msg : notSentText(p.notSent));
     sub("{{time}}", p.time);

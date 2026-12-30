@@ -268,35 +268,6 @@ string bootstrapError(const string& what, const string& serverUrl, const tcx::cu
     return what + " failed (HTTP " + to_string(res.statusCode) + "): " + why;
 }
 
-// Ask the fleet server which id this agent token authenticates (POST
-// /api/v/whoami). Lets an app run with just its token and no client-side id.
-// On failure, err says why (a bad token, incompatible protocols, no /api/v).
-optional<string> resolveIdFromServer(const string& serverUrl, const string& token, string& err) {
-    tcx::curl::HttpClient cli;
-    cli.setBaseUrl(serverUrl);
-    cli.setTimeout(5);
-    cli.setBearerToken(token);
-    auto res = cli.request("POST", string(proto::kPrefix) + "whoami",
-                           dumpSafe(venueRequest()),
-                           "application/json");
-    if (res.statusCode != 200) {
-        err = bootstrapError("whoami", serverUrl, res);
-        if (res.statusCode == 401) err += " (the token is revoked, or --server is another fleet server)";
-        return nullopt;
-    }
-    Json j = jsafe::parse(res.body);
-    string id = jsafe::str(j, "app");
-    if (id.empty()) { err = "whoami reply without an app id"; return nullopt; }
-    // The id names this venue's state dir: only what serve itself accepts.
-    if (!proto::validId(id)) {
-        err = "whoami reply has an invalid app id ([A-Za-z0-9._-]{1,64} expected): is --server a fleet server?";
-        return nullopt;
-    }
-    // Taken whatever the reply's protocol fields say: the token resolved an id.
-    noteProtocol(j);
-    return id;
-}
-
 // Redeem a 6-digit pairing code at the fleet server for this app's
 // server-assigned id + agent token. Fills opt on success; sets err otherwise.
 bool redeemPairCode(const string& serverUrl, const string& code,
@@ -329,6 +300,7 @@ bool redeemPairCode(const string& serverUrl, const string& code,
     }
     // Taken whatever the reply's protocol fields say: the code is used up.
     noteProtocol(pr);
+    opt.identity->set(opt.appId);
     return true;
 }
 

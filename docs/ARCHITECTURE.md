@@ -1559,10 +1559,32 @@ knowing the URL alone grants nothing. The id is bound to the token at mint
 time; an app derives its id from the token (`POST /api/v/whoami`, a hash
 reverse-lookup) rather than declaring one — so there is no `--id`, and a leaked
 agent token's blast radius is just that one app's fake data, never
-impersonation of another id. An app with no `--server` skips all of this
+impersonation of another id. An app with no configured server skips all of this
 (local-only supervision needs no token). `start` takes the token with `--token`, or
 reads it from a file with `--token-file <path>` (config `tokenFile`); a value given
 with `--token` is part of the process's command line for as long as `start` runs.
+
+**The app starts first.** With a server configured and a token available, the app
+is launched at once. Until the server says which app the token belongs to, `start`
+supervises the app, writes heartbeats and other records to the spool and logs to
+the log folder, and asks whoami in the background. It sends no other request to
+the server until it knows the id, then sends what it kept and starts the command
+channel. The usual spool limits still apply; `--no-disk` keeps the data in memory.
+The onboarding errors that still end `start` with exit status 1 are: no token and
+no terminal to ask in; a server different from the saved one without a token for
+it (a terminal can ask for one); and a failed `--pair`.
+
+`--token` of another app runs as that app from then on. The saved identity is
+replaced only after the server answers with a valid id, so a mistyped or revoked
+token does not destroy it. If a saved id and token do not belong together, a
+401 or 403 makes the venue ask whoami and correct the saved identity without
+restarting the app. These checks happen at most once a minute.
+
+A `start` that never gets an answer, for example because `--server` was mistyped,
+keeps running and writing. Its unsent log files are not deleted by `--log-keep`;
+look at the console line `no app id from the fleet server yet: ...` for the
+reason it is still waiting. The line is printed again when the reason changes,
+but between no answer and a temporary server error at most once in 10 minutes.
 
 **Operator tokens** (`config/operators.json`, `{name: {id, role, hash, created, scope}}`) —
 humans (and AIs) at the dashboard. Roles: **viewer** (read-only), **operator**

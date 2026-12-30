@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Start.h"
+#include "AppIdentity.h"
 #include "ConfigKeys.h"
 #include "RemoteRefusal.h"
 #include "RefusalRecord.h"
@@ -112,7 +113,8 @@ struct StartOptions {
                                  // --server nor --no-server is passed)
     bool   noServer = false;     // --no-server: force local-only supervision
                                  // regardless of what the token file remembers.
-    string appId;                // id on the fleet server (default: binary name)
+    string appId;                // display name (known id, else safe binary name)
+    shared_ptr<AppIdentity> identity = make_shared<AppIdentity>();
     string token;                // agent token (--token > ANCHORBOLT_TOKEN > tokenFile > pair file)
     string pairCode;             // --pair <code>: redeem for id+token, then persist
     bool   pairCodeSet = false;
@@ -385,7 +387,6 @@ SavedIdentity loadPairTokenFile(const fs::path& file);
 bool savePairTokenFile(const fs::path& file, const string& appId,
                        const string& token, const string& serverUrl,
                        const fs::path& runPath);
-optional<string> resolveIdFromServer(const string& serverUrl, const string& token, string& err);
 bool redeemPairCode(const string& serverUrl, const string& code,
                     StartOptions& opt, string& err);
 bool isPairCode(const string& code);

@@ -1457,18 +1457,39 @@ expect "no /api/v: in those words" \
 expect "no /api/v: the records stay spooled (heartbeats in the spool, nothing confirmed)" \
     "$(cat "$OLD_FOLDER"/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"') $(jq .acked "$OLD_FOLDER/spool/spool.json")" \
     '^[1-9][0-9]* 0$'
-# Without whoami either: start cannot learn its id and says why.
+# Without whoami either: supervision continues, says why once and keeps records.
 python3 -I "$T/stub.py" "$DEAD_PORT" none &
 STUB_PID=$!; ab_track_pid "$STUB_PID"
 sleep 1
 mkdir -p "$T/app4"; cp "$T/app/smokeapp" "$T/app4/smokeapp"
-ab_timeout 20 "$BIN" start -p "$T/app4/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
+ANCHORBOLT_TEST_WHOAMI_SEC=2 "$BIN" start -p "$T/app4/smokeapp" --server "http://127.0.0.1:$DEAD_PORT" --token "$CTOKEN" \
     --no-screenshots --watchdog-timeout 0 --port "$SECOND_MCP_PORT" --log-dir "$T/old-logs2" \
-    > "$T/old2.log" 2>&1
+    > "$T/old2.log" 2>&1 &
+OLD_PID=$!; ab_track_pid "$OLD_PID"
+OLD2_FOLDER=$(ab_log_folder "$T/old-logs2" "$T/app4/smokeapp")
+old2_waiting() {
+    kill -0 "$OLD_PID" 2>/dev/null &&
+        grep -q 'no app id from the fleet server yet: whoami failed (HTTP 404)' "$T/old2.log" &&
+        cat "$OLD2_FOLDER"/spool/rec-*.jsonl 2>/dev/null | grep -q '"kind":"heartbeat"'
+}
+if ab_wait_until 30 old2_waiting; then
+    result PASS 'i. no whoami: start stays up, says why and spools a heartbeat'
+else
+    result FAIL 'i. no whoami: missing waiting reason, live supervisor or spooled heartbeat'
+fi
+kill -TERM "$OLD_PID"; ab_wait_or_fail "$OLD_PID" 20; wait "$OLD_PID" 2>/dev/null
 RC=$?
+a=$(app_pid); [ -n "$a" ] && ab_kill_pid KILL "$a" 2>/dev/null; rm -f "$T/app.pid"
 kill $STUB_PID; ab_wait_or_fail $STUB_PID 20; wait $STUB_PID 2>/dev/null; STUB_PID=
-expect "no /api/v: whoami fails clearly ($RC)" "$RC $(cat "$T/old2.log")" \
-    '^1 .*whoami failed \(HTTP 404\): this server has no /api/v venue endpoints'
+expect 'no whoami: stopped cleanly' "$RC" '^0$'
+expect 'no whoami: waiting reason said once' \
+    "$(grep -c 'no app id from the fleet server yet:' "$T/old2.log")" '^1$'
+expect 'no whoami: reason identifies missing venue endpoints' \
+    "$(grep 'no app id from the fleet server yet:' "$T/old2.log")" \
+    'whoami failed \(HTTP 404\): this server has no /api/v venue endpoints.*the app runs, records and logs are kept here, asking again'
+expect 'no whoami: records stay spooled and unconfirmed' \
+    "$(cat "$OLD2_FOLDER"/spool/rec-*.jsonl 2>/dev/null | grep -c '"kind":"heartbeat"') $(jq .acked "$OLD2_FOLDER/spool/spool.json")" \
+    '^[1-9][0-9]* 0$'
 
 # Empty image omissions settle without files or names; other fields are ignored.
 OTOKEN=$("$SBIN" token agent new omitted --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)

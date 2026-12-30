@@ -156,15 +156,34 @@ struct CommandChannel::Core {
         tcx::curl::HttpClient cli;
         cli.setBaseUrl(opt.serverUrl);
         if (!opt.token.empty()) cli.setBearerToken(opt.token);
-        const string path = string(proto::kPrefix) + opt.appId + "/control";
+        uint64_t generation = opt.identity->generation();
         bool reachable = true, refusedWarned = false;
         string rejectedSaid;   // 400/415: the reply last logged ("" = none)
         auto nextAt = chrono::steady_clock::now();   // first poll at once
         unique_lock<mutex> lock(mu);
         for (;;) {
-            cv.wait_until(lock, nextAt, [&] {
+            string usedId = opt.identity->id();
+            if (usedId.empty()) {
+                if (stopping) break;
+                cv.wait_for(lock, chrono::seconds(1), [&] { return stopping; });
+                continue;
+            }
+            auto currentGeneration = opt.identity->generation();
+            if (generation != currentGeneration) {
+                generation = currentGeneration;
+                nextAt = notBefore = chrono::steady_clock::now();
+            }
+            // A sender may resolve a refusal while this poll is asleep.
+            auto wake = min(nextAt, chrono::steady_clock::now() + chrono::seconds(1));
+            cv.wait_until(lock, wake, [&] {
                 return stopping || (!results.empty() && chrono::steady_clock::now() >= notBefore);
             });
+            if (!stopping && (generation != opt.identity->generation() ||
+                (chrono::steady_clock::now() < nextAt &&
+                 (results.empty() || chrono::steady_clock::now() < notBefore)))) continue;
+            usedId = opt.identity->id();
+            if (usedId.empty()) continue;
+            const string path = string(proto::kPrefix) + usedId + "/control";
             bool last = stopping;
             if (last) {
                 // The command in progress gets the drain to finish; queued
@@ -216,6 +235,7 @@ struct CommandChannel::Core {
             Json j = jsafe::parse(res.body, jsafe::kMaxAppNesting);
             lock.lock();
             int st = res.statusCode;
+            if (st == 401 || st == 403) opt.identity->refused(usedId);
             bool ok = st == 200 && noteProtocol(j);
             auto now = chrono::steady_clock::now();
             // A small request: the live ladder's round trip floor.
@@ -1116,11 +1136,16 @@ struct CommandChannel::Core {
         cli.setBaseUrl(opt.serverUrl);
         cli.setTimeout(5);
         if (!opt.token.empty()) cli.setBearerToken(opt.token);
-        const string path = string(proto::kPrefix) + opt.appId + "/live";
         unique_lock<mutex> lock(mu);
         for (;;) {
             cv.wait(lock, [&] { return stopping || (!pendingFrame.empty() && i < uploadSlots); });
             if (stopping) break;
+            const string usedId = opt.identity->id();
+            if (usedId.empty()) {
+                cv.wait_for(lock, chrono::seconds(1), [&] { return stopping; });
+                continue;
+            }
+            const string path = string(proto::kPrefix) + usedId + "/live";
             string jpg, crop;
             jpg.swap(pendingFrame);
             crop.swap(pendingCrop);
@@ -1156,7 +1181,8 @@ struct CommandChannel::Core {
                 string why = venueRefusal(res.statusCode, j);
                 if (!why.empty()) noteVersionMismatch("live frames", res.statusCode, why);
             }
-            if (!ok && (res.statusCode == 401 || res.statusCode == 403)) {
+            if (res.statusCode == 401 || res.statusCode == 403) {
+                opt.identity->refused(usedId);
                 if (!liveRefusedWarned) {   // said once, like the command channel
                     liveRefusedWarned = true;
                     logWarning("anchorbolt") << "live frames: the fleet server refused us (HTTP "
