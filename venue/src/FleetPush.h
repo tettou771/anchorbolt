@@ -27,7 +27,8 @@ namespace startimpl {
 // rather than making exit wait out its timeout.
 class PushSender {
 public:
-    PushSender(const StartOptions& opt, VenueStore& store);
+    PushSender(const StartOptions& opt, VenueStore& store,
+               function<void(const string&)> onIdentity = {});
     ~PushSender() { shutdown(); }
     PushSender(const PushSender&) = delete;
     PushSender& operator=(const PushSender&) = delete;
