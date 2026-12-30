@@ -125,10 +125,9 @@ case $command in
         [[ -s $work/list ]] || { echo 'Empty apt download list' >&2; exit 1; }
         mv -- "$work/list" "$list"
         digest=$(sha256sum < "$list")
-        prefix=apt-${ImageOS:-linux}-
-        key=$prefix${digest%% *}
+        key=apt-${ImageOS:-linux}-${digest%% *}
         if [[ -n ${GITHUB_OUTPUT:-} ]]; then
-            printf 'key=%s\nprefix=%s\n' "$key" "$prefix" >> "$GITHUB_OUTPUT"
+            printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
         fi
         awk -v key="$key" '{ bytes += $2 } END {
             printf "apt plan: %d files, %.1f MB, %s\n", NR, bytes / 1000000, key

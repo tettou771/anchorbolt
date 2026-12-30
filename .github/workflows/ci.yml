@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: '17 3 * * 1'
 
+env:
+  # Downloaded .deb files. Not in the home directory: apt's own user (_apt)
+  # cannot reach it there, and the downloads would run as root.
+  APT_DEBS: /var/tmp/apt-debs
+
 jobs:
   build:
     strategy:
@@ -50,34 +55,37 @@ jobs:
           path: trussc
 
       # Cache downloads by apt's content list; apt still chooses what to install.
+      # Only an entry with exactly this list is used.
       - name: 'Linux packages: list'
         id: apt
         if: runner.os == 'Linux'
-        run: bash scripts/dev/ci-apt.sh plan "$HOME/apt-debs"
+        run: bash scripts/dev/ci-apt.sh plan "$APT_DEBS"
 
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: apt-cache
         if: runner.os == 'Linux'
         continue-on-error: true
         with:
-          path: ~/apt-debs
+          path: ${{ env.APT_DEBS }}
           key: ${{ steps.apt.outputs.key }}
-          restore-keys: ${{ steps.apt.outputs.prefix }}
 
       - name: 'Linux packages: fetch'
         if: runner.os == 'Linux'
-        run: bash scripts/dev/ci-apt.sh fetch "$HOME/apt-debs"
+        run: bash scripts/dev/ci-apt.sh fetch "$APT_DEBS"
 
+      # Keep this right after the fetch and before Configure, the first step
+      # that runs TrussC code or builds the project: what is saved is then
+      # exactly the set that was checked.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         with:
-          path: ~/apt-debs
+          path: ${{ env.APT_DEBS }}
           key: ${{ steps.apt.outputs.key }}
 
       - name: Linux dependencies
         if: runner.os == 'Linux'
-        run: bash scripts/dev/ci-apt.sh install "$HOME/apt-debs" build
+        run: bash scripts/dev/ci-apt.sh install "$APT_DEBS" build
 
       # The dashboard's vendored crypto bundle is the file that was reviewed.
       - name: Vendored bundle SHA-256
@@ -424,15 +432,14 @@ jobs:
 
       - name: 'Linux packages: list'
         id: apt
-        run: bash scripts/dev/ci-apt.sh plan "$HOME/apt-debs"
+        run: bash scripts/dev/ci-apt.sh plan "$APT_DEBS"
 
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: apt-cache
         continue-on-error: true
         with:
-          path: ~/apt-debs
+          path: ${{ env.APT_DEBS }}
           key: ${{ steps.apt.outputs.key }}
-          restore-keys: ${{ steps.apt.outputs.prefix }}
 
       # The binaries link GTK, GStreamer and FFmpeg: the build's packages.
       # liblz4 (records compression), inotify-tools (remote-desktop),
@@ -444,7 +451,7 @@ jobs:
           if [[ ${{ matrix.smoke }} == real-app ]]; then
             sets+=(real-app)
           fi
-          bash scripts/dev/ci-apt.sh install "$HOME/apt-debs" "${sets[@]}"
+          bash scripts/dev/ci-apt.sh install "$APT_DEBS" "${sets[@]}"
           venue/bin/anchorbolt --version
           server/bin/anchorbolt-server --version
 
