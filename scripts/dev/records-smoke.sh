@@ -1652,8 +1652,13 @@ ab_wait_until 180 back_delivered \
     || result FAIL "k. backlog seqs 1-4, 6-40 did not arrive within 180 s"
 expect "the records behind the big one reach the server (1-4, 6-40)" "$BACK_ROWS" "^${WANT}\$"
 expect "the big one is not on the server" "$(ls "$DATA"/apps/back/thumbs 2>/dev/null | ab_count)" '^0$'
-expect "the big one is held, said once" \
-    "$(grep -c 'server refused record 5 (thumb, .*on its own as too large (HTTP 413' "$T/back.log")" '^1$'
+# The rows can be on the server just before the venue logs the refusal.
+K_SAID='server refused record 5 (thumb, .*on its own as too large (HTTP 413'
+ab_wait_until 30 grep -q "$K_SAID" "$T/back.log" \
+    || result FAIL "k. the venue did not log the refused record 5 within 30 s"
+expect "the big one is held, said once" "$(grep -c "$K_SAID" "$T/back.log")" '^1$'
+sleep 2
+expect "2 s later it is still said once" "$(grep -c "$K_SAID" "$T/back.log")" '^1$'
 expect "the big one stays in the spool" "$(find "$KLOG_FOLDER/spool" -name 'img-5.jpg' -size +1024k | ab_count)" '^1$'
 ab_wait_until 30 app_fresh back \
     || result FAIL "k. no live heartbeat age sample <= 5 s within 30 s (last ${AGE:-missing})"

@@ -441,12 +441,14 @@ start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"
 # Times (ms since the start) when /api/apps first shows it offline and when the
 # notification first is there; polled every 0.3 s for up to 25 s.
-python3 -I - "$URL" "$JAR_VW" "$T/notify.jsonl" "$T0" > "$T/c0b-observations" <<'PYOBS'
-import http.cookiejar, json, sys, time, urllib.error, urllib.request
-url, jarpath, notes, origin = sys.argv[1:]
-jar = http.cookiejar.MozillaCookieJar(jarpath)
-jar.load(ignore_discard=True, ignore_expires=True)
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
+python3 -I "$(cd "$(dirname "$0")" && pwd)/lib/cookie-jar.py" "$JAR_VW" abtoken > "$T/c0b-cookie" || {
+    result FAIL "precondition: c0b cookie helper failed; see $T/serve.log"; exit 1;
+}
+python3 -I - "$URL" "$T/c0b-cookie" "$T/notify.jsonl" "$T0" > "$T/c0b-observations" <<'PYOBS'
+import json, pathlib, sys, time, urllib.error, urllib.request
+url, cookiepath, notes, origin = sys.argv[1:]
+request = urllib.request.Request(url + "/api/apps", headers={"Cookie": pathlib.Path(cookiepath).read_text()})
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def ms():
     return time.time_ns() // 1_000_000 - int(origin)
 shown = note = first_age = shown_start = shown_end = None
@@ -454,7 +456,7 @@ deadline = time.monotonic() + 25
 while time.monotonic() < deadline and (shown is None or note is None):
     start = ms()
     try:
-        with opener.open(url + "/api/apps", timeout=2) as r:
+        with opener.open(request, timeout=2) as r:
             body = r.read()
         observed = ms()
         app = next(a for a in json.loads(body) if a["id"] == "smoke")

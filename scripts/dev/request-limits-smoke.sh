@@ -144,15 +144,8 @@ login() {  # URL, operator token, cookie jar, raw Cookie header file
     req -c "$3" -H 'Content-Type: application/json' \
         -d "$(jq -nc --arg token "$2" '{token:$token}')" "$1/api/login"
     [ "$CODE" = 200 ] || return 1
-    python3 -I - "$3" "$4" <<'PY'
-import http.cookiejar, pathlib, sys
-jar = http.cookiejar.MozillaCookieJar(sys.argv[1])
-jar.load(ignore_discard=True, ignore_expires=True)
-cookies = [c for c in jar if c.name == "abtoken" and c.value.startswith("os-")]
-if len(cookies) != 1:
-    sys.exit(1)
-pathlib.Path(sys.argv[2]).write_text("abtoken=" + cookies[0].value)
-PY
+    python3 -I "$(cd "$(dirname "$0")" && pwd)/lib/cookie-jar.py" "$3" abtoken > "$4" || return 1
+    grep -q '^abtoken=os-' "$4"
 }
 
 # A single slow sender. Read readiness wins over the next trickle; a failed
