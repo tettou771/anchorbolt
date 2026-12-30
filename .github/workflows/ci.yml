@@ -167,6 +167,7 @@ jobs:
               { cat "$work/out.log"; exit 1; }
           done
           echo 'each binary refuses the other one'"'"'s commands with exit 2'
+          "$server" e2e-state-selftest
           # Both carry the E2E core.
           v=scripts/dev/e2e
           for b in "$venue" "$server"; do
@@ -405,6 +406,7 @@ jobs:
           - command-limits
           - dashboard
           - e2e
+          - e2e-state
           - history-compression
           - ingest-recovery
           - keepalive
@@ -495,7 +497,7 @@ jobs:
           server="$PWD/server/bin/anchorbolt-server"
           s=scripts/dev/${{ matrix.smoke }}-smoke.sh
           case ${{ matrix.smoke }} in
-            auth|dashboard|long-poll|oauth|oidc|request-limits) args=("$server") ;;
+            auth|dashboard|e2e-state|long-poll|oauth|oidc|request-limits) args=("$server") ;;
             real-app)
               export PROBEAPP="$PWD/scripts/dev/apps/probeapp/bin/probeapp"
               export MULTIWINAPP="$PWD/scripts/dev/apps/multiwinapp/bin/multiwinapp"
@@ -588,7 +590,7 @@ jobs:
           path: outcome
       - name: All smokes passed
         env:
-          EXPECTED: 28
+          EXPECTED: 29
         run: |
           cat outcome/*.txt | sort
           n=$(cat outcome/*.txt | wc -l)
@@ -687,6 +689,7 @@ jobs:
               { cat "$work/out.log"; exit 1; }
           done
           echo 'each binary refuses the other one'"'"'s commands with exit 2'
+          "$server" e2e-state-selftest
           # Both carry the E2E core.
           v=scripts/dev/e2e
           for b in "$venue" "$server"; do

@@ -1,9 +1,9 @@
 #pragma once
 
-// End-to-end encryption core (stage 1: formats and primitives, not yet used
-// by start or serve). HPKE encrypts to the tenant's public key; only holders
-// of the tenant's private key can open the ciphertext.
-// docs/ARCHITECTURE.md, "E2E encryption (core, not yet active)", has the same
+// End-to-end encryption core. Serve records tenant keys and statements;
+// venue records are not yet encrypted. HPKE encrypts to the tenant's public
+// key; only holders of the tenant's private key can open the ciphertext.
+// docs/ARCHITECTURE.md, "E2E encryption (server state preview)", has the same
 // formats in prose.
 //
 // Everything is hybrid: a key exchange of X25519 AND ML-KEM-768, a signature

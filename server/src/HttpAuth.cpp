@@ -175,6 +175,9 @@ const vector<Route>& routeTable() {
         {"POST", "/api/admin/app/hide", Caller::Dashboard, 3, false, "", kDashboardBody, kBodySeconds},
         {"POST", "/api/app/description", Caller::Dashboard, 2, true, "", kDashboardBody, kBodySeconds},
         {"POST", "/api/app/scheduled-hours", Caller::Dashboard, 2, true, "", kDashboardBody, kBodySeconds},
+        {"GET", "/api/e2e", Caller::Dashboard, 1, true, "signed-in dashboard only", 0, 0},
+        {"POST", "/api/e2e/enable", Caller::Dashboard, 3, true, "all apps", kDashboardBody, kBodySeconds},
+        {"POST", "/api/e2e/statements", Caller::Dashboard, 3, true, "all apps", kDashboardBody, kBodySeconds},
         {"GET", "/api/tenant", Caller::Dashboard, 1, false, "", 0, 0},
         {"POST", "/api/tenant/description", Caller::Dashboard, 2, true, "", kDashboardBody, kBodySeconds},
         {"GET", "/api/approvals", Caller::Dashboard, 1, false, "listing; deciding has a separate session gate", 0, 0},
@@ -1374,6 +1377,28 @@ int cmdSelftest(const vector<string>& args) {
                   oauthError(oauthPost + "Content-Length: 20000\r\n\r\n", 413,
                              "request body over the 16384 byte limit"));
             if (!openMode) {
+                auto e2eError = [&](const string& wire, int status, const string& message) {
+                    auto response = rawResponse(rawRequest(port, wire, 7));
+                    auto body = response ? jsafe::parse(response->body) : tc::Json();
+                    return response && response->status == status &&
+                           response->get_header_value("Content-Type") == "application/json" &&
+                           body == tc::Json{{"error", "bad_request"}, {"message", message}};
+                };
+                string e2eCookie = "Cookie: abtoken=" + adminSession + "\r\n";
+                string e2ePost = "POST /api/e2e/enable HTTP/1.1\r\n" + host + e2eCookie;
+                check("E2E bodyless refusal message", e2eError("GET /api/e2e HTTP/1.1\r\n" + host +
+                      e2eCookie + "Content-Length: 5\r\n\r\n", 400, "this endpoint takes no request body"));
+                check("E2E chunked refusal message", e2eError(e2ePost +
+                      "Transfer-Encoding: chunked\r\n\r\n", 411, "this endpoint needs a Content-Length body"));
+                check("E2E oversized refusal message", e2eError(e2ePost + "Content-Length: " +
+                      to_string(kDashboardBody + 1) + "\r\n\r\n", 413,
+                      "request body over the " + to_string(kDashboardBody) + " byte limit"));
+                check("E2E content type refusal message", e2eError(e2ePost +
+                      "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}", 415,
+                      "Content-Type: application/json required"));
+                check("E2E timeout refusal message", e2eError(e2ePost +
+                      "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n", 408,
+                      "request body not received within 10 s"));
                 check("OAuth reader timeout shape",
                       oauthError(oauthPost + "Content-Length: 100\r\n\r\n", 408,
                                  "request body not received within 10 s"));

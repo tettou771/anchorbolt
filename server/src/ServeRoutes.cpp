@@ -477,12 +477,15 @@ httplib::SocketOptions serveSocketOptions() {
 
 void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                         const ServeOptions& opt, const fs::path& dataDir,
-                        shared_ptr<oidc::Client> oidcClient, const atomic<bool>* precheck) {
+                        shared_ptr<oidc::Client> oidcClient, const atomic<bool>* precheck,
+                        shared_ptr<e2estate::Store> e2eState) {
+    if (!e2eState) e2eState = make_shared<e2estate::Store>(dataDir, opt.e2ePreview, opt.e2eTenantId);
     g_protoRange = opt.protoRange;
     auto bodyRefusal = [](const httplib::Request& req, httplib::Response& res,
                           int status, const string& message) {
         if (req.path.rfind(proto::kPrefix, 0) == 0)
             venueError(res, status, status == 413 ? proto::kErrTooLarge : proto::kErrBadRequest, message);
+        else if (req.path.rfind("/api/e2e", 0) == 0) e2estate::error(res, status, "bad_request", message);
         else if (req.path.rfind("/oauth/", 0) == 0) oauth::bodyError(res, status, message);
         else { res.status = status; res.set_content(message, "text/plain"); }
     };
@@ -651,6 +654,15 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     svr.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
         // One common exit counts wrapper, precheck and httplib refusals exactly once.
         httpauth::logBodyRefusal(req, res);
+        if (req.path == "/api/e2e" || req.path.rfind("/api/e2e/", 0) == 0) {
+            if (res.get_header_value("Content-Type") != "application/json" || res.body.empty()) {
+                string detail = res.body;
+                if (res.status == 413 && detail.empty())
+                    detail = "request body over the " + to_string(kMaxPayloadBytes) + " byte limit";
+                e2estate::error(res, res.status, res.status >= 500 ? "server_error" : "bad_request", detail);
+            }
+            return httplib::Server::HandlerResponse::Handled;
+        }
         if (req.path.rfind(proto::kPrefix, 0) != 0) {
             if (res.status == 413 && res.body.empty())
                 res.set_content("request body over the " + to_string(kMaxPayloadBytes) + " byte limit", "text/plain");
@@ -1174,6 +1186,32 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                   : "scheduled hours changed by " + by);
         res.set_content("ok", "text/plain");
     });
+
+    auto e2eAllowed = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res, bool write, bool* admin = nullptr) {
+        string credential = cookieToken(req, res);
+        if (res.status == 500) { e2estate::error(res, 500, "server_error"); return false; }
+        return e2estate::authorize(dataDir.string(), credential, write, res, admin);
+    };
+    routes.gate("GET", "/api/e2e", [e2eAllowed](auto& req, auto& res) { return !e2eAllowed(req, res, false); });
+    routes.Get("/api/e2e", [e2eState, e2eAllowed](auto& req, auto& res) {
+        bool admin = false;
+        if (!e2eAllowed(req, res, false, &admin)) return;
+        res.set_content(e2eState->get(admin).dump(), "application/json");
+    });
+    for (bool enable : {true, false}) {
+        string path = enable ? "/api/e2e/enable" : "/api/e2e/statements";
+        routes.gate("POST", path, [e2eAllowed](auto& req, auto& res) { return !e2eAllowed(req, res, true); });
+        routes.Post(path, [dataDir, e2eState, e2eAllowed, cookieToken, enable](const httplib::Request& req, httplib::Response& res) {
+            if (!e2eAllowed(req, res, true)) return;
+            string credential = cookieToken(req, res);
+            auto op = token::verifyOperator(dataDir.string(), credential);
+            if (!op) { e2estate::error(res, 401, "sign_in_required"); return; }
+            if (!requireJson(req, res)) { e2estate::error(res, 415, "bad_request", res.body); return; }
+            Json body = jsafe::parse(req.body);
+            Json result = e2eState->post(enable, body, op->name, nowUnixMs(), res.status);
+            res.set_content(result.dump(), "application/json");
+        });
+    }
 
     routes.gate("GET", "/api/tenant", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
