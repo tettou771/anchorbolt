@@ -15,7 +15,7 @@
 - [リモートアップデート](#リモートアップデート)
 - [ライブビューとリモートコントロール](#ライブビューとリモートコントロール)
 - [認証](#認証)
-- [E2E 暗号化（土台のみ、まだ使っていない）](#e2e-暗号化土台のみまだ使っていない)
+- [E2E 暗号化（サーバー状態のプレビュー）](#e2e-暗号化サーバー状態のプレビュー)
 - [アプリの MCP token（`--mcp-token`）](#アプリの-mcp-token--mcp-token)
 - [フリートMCP（AIオペレーション）](#フリートmcpaiオペレーション)
 - [アプリが公開するステータスとアラート](#アプリが公開するステータスとアラート)
@@ -253,9 +253,10 @@ anchorbolt-data/
 │   ├── operators.json       #   オペレーターアカウント（id、role、hash、scope）
 │   ├── shares.json          #   共有リンク
 │   └── notify.json          #   フリート全体の通知（Notify タブ）
-├── state/                   # 機械が作るもの — `rm -rf state/` しても安全
+├── state/                   # 機械が作るもの。ただし e2e/ は保持し、バックアップに含める
 │   ├── sessions.json  codes.json  approvals.json  apps-health.json
 │   ├── oauth.json           #   つながっている AI クライアント（トークンのハッシュ）
+│   ├── e2e/chain.json        #   tenant の公開鍵の履歴。再生成しない
 │   └── approval-decisions/
 ├── *.lock                   # operators、sessions、codes、shares、apps：中身は空で、残ったままでよい
 └── apps/<id>/               # アプリごとのコンテンツ — クライアント単位で削除できる
@@ -266,8 +267,9 @@ anchorbolt-data/
     └── images/<name>/       # カスタム statusImage ストリーム
 ```
 
-- **`config/`** は人間が設定したものすべて——アプリのトークン／グループ、オペレーター、共有リンク、通知設定。クリーンアップは決して触れません。サーバーを引っ越すなら `config/` をコピーすれば済みます。
-- **`state/`** は自己再生します——セッション、ログインコード、承認キュー、ヘルスキャッシュ、つながっている AI クライアント。（serve を止めてから）削除しても、全員がログアウトされ、承認キューが空になり、AI クライアントの接続が切れる以上のことは起きません。AI クライアントは、次にサーバーを使ったときに切れたことを知り、サインインすると登録し直します。サインインのページに「サーバーがこのアプリを知らない」と出たら、先にクライアント側でサインアウトしてください（Claude Code なら `claude mcp logout <名前>`）。
+- **`config/`** は人間が設定したものすべて——アプリのトークン／グループ、オペレーター、共有リンク、通知設定。クリーンアップは決して触れません。サーバーを引っ越すなら `config/` と `state/e2e/` をコピーしてください。
+- **`state/e2e/`** は再生成しません。tenant id と受け付けた公開鍵の履歴なので、保持し、バックアップに含めてください。E2E の chain があるサーバーで `rm -rf state/` はしないでください。
+- **`state/` の残り**は自己再生します——セッション、ログインコード、承認キュー、ヘルスキャッシュ、つながっている AI クライアント。（serve を止めてから）これらのファイルを削除すると、全員がログアウトされ、承認キューが空になり、AI クライアントの接続が切れます。AI クライアントは、次にサーバーを使ったときに切れたことを知り、サインインすると登録し直します。サインインのページに「サーバーがこのアプリを知らない」と出たら、先にクライアント側でサインアウトしてください（Claude Code なら `claude mcp logout <名前>`）。
   新しいサインインやコードは、ディスクへの flush を待たずに応答します。何かを削除する保存は、flush してから応答します。serve の起動時に `sessions.json` または `codes.json` が JSON オブジェクトでなければ、`.unreadable` を付けて脇へ移します（全員がサインインし直します）。このため、停電の後は直前のサインインやコードが残っていないことがあります。そのときは、サインインし直すか、コードを作り直してください。flush していないファイルに古いブロックが見えることのあるファイルシステム（`data=writeback` でマウントした ext4）では、停電の後、この2つのファイルに古い内容が入っていることがあります。データディレクトリは、ext4 なら既定の `data=ordered`、ほかのファイルシステムなら同等の設定で使ってください。削除の flush にはディレクトリも含みます。それに失敗すると、削除がすでに効いていても失敗と応答します。serve は約10秒ごとと起動時に、ディレクトリの flush をやり直します。新しいトークンを保存したときのディレクトリの flush に失敗した場合は、警告を添えてトークンを渡します。ディレクトリを flush できないファイルシステムでは、そのまま動きます。
 - **`apps/<id>/`** がクライアントごとの大きなコンテンツです。案件が終わったら、そのディレクトリを1つ消すだけです。ハートビートとイベントの行は記録の `seq` を持ち、`at`、行が入る日ごとのファイル、JPEG の名前は記録の直した時刻を使います（記録の配送を参照）。バックログは新しい記録の後に届くので、ファイルの中の行は時刻順ではなく到着順です。以前のバージョンが書いたファイル（`seq` なし）も同じように読めます。
 
@@ -529,9 +531,37 @@ anchorbolt-server token operator bind-oidc NAME \
 
 ---
 
-## E2E 暗号化（土台のみ、まだ使っていない）
+## E2E 暗号化（サーバー状態のプレビュー）
 
-予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**段 1 は、暗号の土台と下の byte の形だけです**。`start` と `serve` はまだ呼ばず、何も暗号化せず、鍵も作らず送りません。コードは `common/E2E.{h,cpp}`（C++）と `server/dashboard/e2e.js`（browser 用。dashboard はまだ読み込みません）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
+予定：venue が log、画像、heartbeat、event の本文を、tenant の公開鍵で暗号化して送ります。serve の disk、backup、data の写しには暗号文しか残りません。tenant の秘密鍵はメンバーの browser と登録した device にだけあり、serve にはありません。**現在の serve が行うのは、公開鍵の記録と statement の検証だけです**。記録は従来どおり受け付けて保存し、venue はまだ暗号化しません。コードは `common/E2E.{h,cpp}`（C++）と `server/dashboard/e2e.js`（browser 用。dashboard はまだ読み込みません）。両側が同じ byte を作ることを `scripts/dev/e2e-smoke.sh` で確かめます。
+
+### サーバーの状態と dashboard API
+
+`serve --e2e-preview` は最初の有効化を許可します。既定では無効で、破棄できるサーバーで状態 API を試すためのスイッチです。chain があれば、スイッチなしでも rotation と off を受け付けます。venue の endpoint や venue/server 間の message は増やさず、protocol 番号も変えません。dashboard の操作画面や、記録の暗号化もまだありません。
+
+`server/src/ServeE2E.{h,cpp}` は `<data>/state/e2e/chain.json` に、追記だけの chain を保存します。形は `{"v":1,"tenantId":"...","entries":[...]}`。各 entry は `type`、`atMs`（Unix ミリ秒）、`by`（オペレーター名）を持ちます。`enable` は base64url の `keys`（2564 byte）、`rotation` と `off` は受信した署名付き `statement` の base64url を持ちます。`reset` は `keys`、その時点の最高 `generation`、`unsigned: true` を持ちますが、作成する endpoint はまだありません。
+
+追加時と読み込み時は、同じ純粋な状態遷移の関数で確認します。
+
+- `enable` は先頭だけです。鍵を検証し、on、generation 0 にします。head からの rotation は、chain に一度も出ていない鍵を新しい head にして on にします。off から戻す場合も同じです。
+- shortcut は、以前の鍵が署名し、行き先が現在の head と完全に同じ rotation です。generation だけを上げ、head と on/off は変えません。reset がなければ、head 以外のどの過去の鍵からでも受け付けます。reset があれば、最新の reset 以降に head になった鍵、または、いずれかの reset が置き換えた直前の head に限ります。shortcut の検証時だけ、既出の鍵のリストを空にします。同じ head への shortcut は、以前の鍵ごとに1回だけです。2回目は、間に off があっても `shortcut_used` で断ります。head が変われば、もう1回作れます。
+- `off` は head の署名が必要です。head を保持して off にし、off 中でも更新できます。`reset` は空でない chain と未使用の鍵を必要とし、on にして最高 generation は保持します。
+- rotation と off の tenant id は chain と一致し、generation は chain 全体の最高値より大きく、2^32 未満でなければなりません。1つの entry で上げられるのは1024までです（`generation_step_too_large`）。署名する側が使うのは最高値 + 1 か、サーバーを古いバックアップから戻した後ならそれより少し大きい値です。既出の鍵は `tenantKeyHash` 全体で比較します。理由コードのための確認に加え、必ず `verifyRotation` / `verifyOff` で検証します。off の期限と時計の確認は、追加時は現在時刻、読み込み時はその entry の `atMs` を使います。
+- chain の entry は、種類を問わず1024個までです。いっぱいになると、off も含めて以後の entry をすべて `chain_full` で断ります。それより多い entry を持つファイルは `unreadable` です。1024個の entry がそれぞれ1024ずつ上げても generation は 2^20 で、上限には遠く届きません。
+
+変更はコピー上で作り、ファイルを永続化してからメモリに反映します（POSIX では所有者だけが読み書きできます）。置換前に失敗すると `500 could_not_save` で、元のファイルとメモリを保持します。ディレクトリの flush が未対応（`EINVAL`、`ENOTSUP`、`EOPNOTSUPP`）なら、ほかの server registry と同様に受け入れます。それ以外で置換後にディレクトリの flush に失敗すると、メモリを disk に合わせて `500 not_confirmed` を返します。同じリクエストを再送すると flush をやり直し、成功してから応答します。ファイルがなければ `none`。読めない、JSON が不正、`v` が別の値や整数以外、entry の検証に失敗、のいずれかなら `unreadable` です。serve はファイル名を含むエラーを1行記録して起動し、ファイルには触れず、変更を `500 unreadable` で断ります。
+
+`--e2e-tenant-id <id>` は `a-z`、`0-9`、`-` の1〜64文字です。chain があればその id を使い、オプションが違えば警告を1行出します。preview が有効で id の指定がなければ、最初に必要になった時に128 bit の乱数を小文字 base32 の26文字にし、`self-` を付けます。プロセス内では同じ値を使います。preview も chain もなければ、id や E2E ディレクトリを作らず、起動ログも増やしません。preview または chain があれば、起動時に状態と、head がある場合は pairing code を1行出します。受け付けた変更ごとに、種類、オペレーター、pairing code を記録します。
+
+| Endpoint | 動作 |
+|---|---|
+| `GET /api/e2e` | viewer 以上のサインイン済み dashboard session。share link は不可。`state`（`none`、`on`、`off`、`unreadable`）、`canEnable`、分かっていれば `tenantId`、head があれば `head`（`keys`、16進数の `keyId`）、最高 `generation`、`chain`、`entriesUsed`、`entriesMax`、`signInCheck: "not_checked"` を返します。 |
+| `POST /api/e2e/enable` | body は `tenantId`、base64url の `keys`、必須の bool `deleteBefore`。id の不一致は `409 tenant_id_changed`、削除の `true` は `501 not_supported`。最初の有効化には preview が必要です（`403 not_available`）。on 中は head と同じ鍵なら `changed: false` で成功し、別の鍵なら `409 already_on`。off 中は同じ鍵でも `409 needs_statement` です。 |
+| `POST /api/e2e/statements` | body は base64url の `statement`。rotation または off として厳密に decode します。chain の最後の statement と同じ byte の再送は `changed: false` で成功します。 |
+
+両 POST は、全 app を見られる admin の `os-` session を必要とし、body を読む前に確認します。open mode は `403 sign_in_required`。サインイン済みの admin session なら、どれほど古くても、どの方法で作られていても、これらの変更ができます。成功時は GET の内容に `changed` を加え、エラー時は `error` と1文の `message` を返します。不正な入力は400、状態との衝突は409です。理由は `bad_keys`、`bad_statement`、`wrong_tenant`、`not_from_head`、`old_generation`、`generation_step_too_large`、`generation_too_high`、`shortcut_used`、`chain_full`、`key_used_before`、`expired`、`bad_signature` などです。
+
+chain の表示は `type`、`atMs`、`by`、該当すれば `fromKeyId`、`toKeyId`、`generation` と、該当する `shortcut: true`、`unsigned: true`、`expiresMs` です。`by` はオペレーター名なので、GET で返す相手は admin だけです。GET は statement の byte を返しません。`e2e-state-selftest` が状態遷移、読み込み、保存失敗を、`scripts/dev/e2e-state-smoke.sh` が実際の serve の API を確認します。selftest の `--make <dir> <tenantId>` は、source から build して開発する時だけの道具で、この smoke 用の公開鍵と statement を書きます。秘密鍵は固定で、誰でも知ることができます。使い続けるサーバーでは、この鍵を有効にしないでください。
 
 **方式。** 全部 hybrid で、従来の暗号と post-quantum の両方を使います。片方が破れても何も得られません。
 
@@ -600,7 +630,7 @@ file を渡さない時は、RFC 8032 の Ed25519、byte の配置、kind 1〜8 
 
 `e2e-selftest --bench` は、操作ごとの時間を出します。手元で実行した時は、1 KiB の HPKE の暗号化が 0.151 ms、復号が 0.177 ms でした。`scripts/dev/e2e-smoke.sh <binary>` は、selftest と vector を両方の binary で動かし、同じ vector を headless Chrome でも動かします。その後、envelope、key record 1 件、epoch record を C++ → browser と browser → C++ の両方向で確かめます。この cross test は、両側でそれぞれ rotation と off statement に署名し、相手側で検証します。互いに相手の user key から相手の tenant の鍵も導きます。browser の部分は WebCrypto と noble で 1 回ずつ動かします。
 
-**有効にする前にやる事**（段 2 以降。これが済むまで、この土台は使いません）：
+**有効にする前にやる事**（記録の暗号化、段 2 以降。サーバーの鍵の状態は、上のプレビューで別に扱います）：
 
 - venue の公開鍵が本物だと、admin の browser が確かめられるようにする。pairing の code で分かるのは、venue から見た tenant の鍵だけで、serve は browser に別の venue の鍵を渡せる。pairing の command に browser が作った 1 回だけの秘密を入れ、venue は公開鍵にその秘密の MAC を付けて送り、browser はそれを確かめてから証明書に署名する。
 - tenant の鍵の hash を、招待の link（`#` の後ろ）と、メンバーごとの鍵の包みの中に入れる。HPKE の Base mode では誰が作ったか分からないので、渡された tenant の鍵が本物かをこれで確かめる。

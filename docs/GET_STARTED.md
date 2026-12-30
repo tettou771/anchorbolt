@@ -166,6 +166,12 @@ machine's clock is off by 30 s or more.
 
 ## 3. Sign-in and network access
 
+For the tenant key-state API preview, `serve --e2e-preview` allows first enable;
+`--e2e-tenant-id <id>` supplies the initial id (1–64 lowercase letters, digits or
+`-`). The saved chain takes precedence. This is for a disposable test server:
+venues do not encrypt and records are stored as before. Keep `state/e2e/` in
+backups; see [E2E server state](ARCHITECTURE.md#server-state-and-dashboard-api).
+
 The dashboard, its API and `/mcp` require a sign-in by default. Step 2 created
 your admin; with no operator yet, those protected routes answer 401 until one
 is created. The page and server log show the command. Creating it needs no

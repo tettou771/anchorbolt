@@ -18,7 +18,7 @@ choices are what they are. For step-by-step usage see the
 - [Remote update](#remote-update)
 - [Live view and remote control](#live-view-and-remote-control)
 - [Authentication](#authentication)
-- [E2E encryption (core, not yet active)](#e2e-encryption-core-not-yet-active)
+- [E2E encryption (server state preview)](#e2e-encryption-server-state-preview)
 - [App MCP token (`--mcp-token`)](#app-mcp-token---mcp-token)
 - [Fleet MCP (AI operations)](#fleet-mcp-ai-operations)
 - [App-published status and alerts](#app-published-status-and-alerts)
@@ -776,9 +776,10 @@ anchorbolt-data/
 │   ├── operators.json       #   operator accounts (id, role, hash, scope)
 │   ├── shares.json          #   share links
 │   └── notify.json          #   fleet-wide notifications (the Notify tab)
-├── state/                   # machine-made — `rm -rf state/` is safe
+├── state/                   # machine-made; keep e2e/ and include it in backups
 │   ├── sessions.json  codes.json  approvals.json  apps-health.json
 │   ├── oauth.json           #   connected AI clients (token hashes)
+│   ├── e2e/chain.json        #   tenant public-key history; never regenerated
 │   └── approval-decisions/
 ├── *.lock                   # operators, sessions, codes, shares, apps: empty, they stay
 └── apps/<id>/               # per-app content — delete per client
@@ -791,11 +792,14 @@ anchorbolt-data/
 
 - **`config/`** is everything a human set up — app tokens / groups, operators,
   share links, notification settings. Cleanup never touches it; copy `config/`
-  to move a server.
-- **`state/`** regenerates itself — sessions, login codes, the approval queue,
-  the health cache, the connected AI clients. Deleting it (with
+  and `state/e2e/` to move a server.
+- **`state/e2e/`** does not regenerate: keep it and include it in backups.
+  It holds the tenant id and the accepted public-key history. Do not use
+  `rm -rf state/` on a server with an E2E chain.
+- **The rest of `state/`** regenerates itself — sessions, login codes, the approval queue,
+  the health cache, the connected AI clients. Deleting those files (with
   serve stopped) logs everyone out, drops the approvals and disconnects the AI
-  clients, and nothing more. An AI client learns of it the next time it uses the
+  clients. An AI client learns of it the next time it uses the
   server and registers again when you sign in. If its sign-in page says that the
   server does not know the app, sign out in the client first (Claude Code:
   `claude mcp logout <name>`).
@@ -1808,16 +1812,104 @@ local fake issuer and private test CA.
 
 ---
 
-## E2E encryption (core, not yet active)
+## E2E encryption (server state preview)
 
 The plan: the venue seals every log, image, heartbeat and event body to the
 tenant's public key, so serve's disk, its backups and any copy of its data
 hold ciphertext only. The tenant's private key lives in members' browsers and
-registered devices, never on serve. **Stage 1 is only the crypto core and the
-byte formats below**: `start` and `serve` do not call it yet, nothing is
-encrypted, and no key is made or sent. The code is `common/E2E.{h,cpp}` (C++) and
+registered devices, never on serve. **Serve currently records public keys and
+verifies statements only.** Records are still accepted and stored exactly as
+before, and venues do not encrypt. The crypto core is `common/E2E.{h,cpp}` (C++) and
 `server/dashboard/e2e.js` (browser, not yet loaded by the dashboard); both sides
 produce the same bytes, which `scripts/dev/e2e-smoke.sh` checks.
+
+### Server state and dashboard API
+
+`serve --e2e-preview` permits the first enable. It is off by default and is
+for trying the state API on a server that can be thrown away. Once a chain
+exists, rotations and off statements work without the switch. This adds no
+venue endpoint or venue/server message, changes no protocol number, and adds
+no dashboard controls or record encryption.
+
+`server/src/ServeE2E.{h,cpp}` keeps an append-only chain in
+`<data>/state/e2e/chain.json`: `{"v":1,"tenantId":"...","entries":[...]}`.
+Every entry has `type`, `atMs` (Unix milliseconds), and `by` (operator name).
+`enable` holds base64url `keys` (2564 bytes); `rotation` and `off` hold the
+base64url signed `statement` exactly as received. `reset` holds `keys`, the
+current highest `generation`, and `unsigned: true`; no endpoint creates it yet.
+
+The same pure transition checks each new entry and every entry on load:
+
+- `enable` occurs only first. It validates the keys, turns state on and starts
+  generation at 0. A rotation from the head introduces a key never used in the
+  chain, becomes the head and turns state on, including after off.
+- A shortcut is a rotation signed by an earlier key whose target is exactly
+  the current head. It raises generation without changing the head or on/off.
+  Before any reset, any earlier key qualifies. After resets, the signer must
+  have become head at the newest reset or later, or be the head replaced by
+  any reset. Verification uses an empty seen-key list only for shortcuts.
+  Each earlier key can make one shortcut to the same head; a second one gives
+  `shortcut_used`, also after an off. A new head allows one more.
+- `off` must be signed by the head. It keeps the head, turns state off and may
+  be renewed while already off. `reset` requires a nonempty chain and unused
+  keys; it turns state on and preserves the highest generation.
+- Every rotation and off must name this tenant and have generation strictly
+  above the whole chain's highest and below 2^32. One entry may raise it by at
+  most 1024 (`generation_step_too_large`). Signers use the highest generation
+  plus 1, or slightly more after the server was restored from an older backup.
+  Full `tenantKeyHash` values
+  identify used keys. `verifyRotation` / `verifyOff` decide acceptance after
+  the checks that give specific reason codes. Off's lifetime and clock checks
+  use the request time, or the entry's own `atMs` when loading.
+- The chain holds at most 1024 entries of any type. A full chain refuses every
+  further entry with `chain_full`, an off included; a file with more entries is
+  `unreadable`. 1024 entries of 1024 generations each end at 2^20, far below
+  the last generation.
+
+A change is built in a copy and replaces memory after durable file replacement
+(owner-only on POSIX). If replacement fails, `500 could_not_save` leaves memory
+and the old file unchanged. Unsupported directory flushing (`EINVAL`,
+`ENOTSUP`, `EOPNOTSUPP`) is accepted, as for the other server registries.
+If directory flushing otherwise fails after replacement,
+memory follows disk and the answer is `500 not_confirmed`. Retrying the same
+request flushes again before succeeding. A missing file means `none`; unreadable
+bytes, invalid JSON, another version (including a noninteger `v`) or any failed
+entry means `unreadable`. Serve logs the file once and starts, leaves it untouched,
+and refuses changes with `500 unreadable`.
+
+`--e2e-tenant-id <id>` accepts 1–64 characters of `a-z`, `0-9` and `-`.
+An existing chain's id always wins; a differing option produces one warning.
+With preview and no supplied id, the first need generates `self-` plus 26
+lowercase base32 characters from 128 random bits, once for this process.
+Without preview or a chain, no id is generated and no E2E directory or new
+startup line is made. With preview or a chain, startup reports the state and,
+when present, the head's pairing code. Each accepted change logs its type,
+operator and pairing code.
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /api/e2e` | Any signed-in dashboard session, viewer and up; no share links. Returns `state` (`none`, `on`, `off`, `unreadable`), `canEnable`, available `tenantId`, optional `head` (`keys`, hex `keyId`), highest `generation`, `chain`, `entriesUsed`, `entriesMax`, and `signInCheck: "not_checked"`. |
+| `POST /api/e2e/enable` | Body: `tenantId`, base64url `keys`, required boolean `deleteBefore`. A changed tenant id gives `409 tenant_id_changed`; `true` deletion gives `501 not_supported`. First enable requires preview (`403 not_available`). While on, the head's identical keys succeed with `changed: false`, other keys give `409 already_on`. While off, all enable requests require a signed rotation (`409 needs_statement`). |
+| `POST /api/e2e/statements` | Body: base64url `statement`, strictly decoded as rotation or off. Exact bytes of the last accepted statement succeed with `changed: false`. |
+
+Both POSTs require an admin `os-` session with every app in scope; these
+checks precede body reading. Open mode gives `403 sign_in_required`.
+Any signed-in admin session, however old and however it was made, can make
+these changes. Success returns the GET body plus `changed`; errors
+return `error` and one plain `message`. Malformed input is 400, state conflicts
+are 409. Reasons include `bad_keys`, `bad_statement`, `wrong_tenant`,
+`not_from_head`, `old_generation`, `generation_step_too_large`,
+`generation_too_high`, `shortcut_used`, `chain_full`, `key_used_before`,
+`expired`, and `bad_signature`.
+
+Chain summaries expose `type`, `atMs`, `by`, `fromKeyId` when applicable,
+`toKeyId`, `generation`, and applicable `shortcut: true`, `unsigned: true`, or
+`expiresMs`. `by` is an operator name, so GET gives it to admins only. GET never
+returns statement bytes. `e2e-state-selftest` covers
+transitions, replay and failed saves; `scripts/dev/e2e-state-smoke.sh` exercises
+the API against serve. For development from source only, `--make <dir> <tenantId>`
+on the selftest writes that smoke's public keys and statements. Their private
+keys are fixed and public knowledge: never enable them on a server you keep.
 
 **Primitives.** Everything is hybrid: a classical and a post-quantum half, and
 breaking one of them gains nothing.
@@ -2138,8 +2230,8 @@ part twice, with WebCrypto and with noble. The cross test signs a rotation and
 an off statement on each side and verifies them on the other. It also derives
 each side's tenant keys from the other side's user key.
 
-**Before activation** (stage 2 and later; nothing uses the core until these
-are done):
+**Before activation** (record encryption, stage 2 and later; server key state
+is available separately as the preview above):
 
 - the venue's public key is authenticated to the admin's browser. The pairing
   code only shows the venue the right tenant key; serve could still hand the
