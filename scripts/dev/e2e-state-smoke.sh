@@ -164,6 +164,8 @@ post_statement unrelated
 check 'unrelated signer refused' error_is 409 not_from_head
 post_statement rot23
 check 'future key cannot rotate head' error_is 409 not_from_head
+post_statement jump
+check 'generation jump refused' error_is 409 generation_step_too_large
 post_statement rot12
 check 'rotation succeeds' body '.state == "on" and .generation == 1 and .changed'
 post_statement rot12
@@ -186,10 +188,18 @@ post_statement rot23
 check 'rotation without preview turns on again' body '.state == "on" and .generation == 3 and .changed'
 post_statement short13
 check 'shortcut accepted' body '.generation == 4 and .changed and .chain[-1].shortcut and .state == "on"'
+post_statement short13-again
+check 'second shortcut refused' error_is 409 shortcut_used
 req GET /api/e2e
 check 'GET contains no statements' body 'all(.chain[]; has("statement") | not)'
 check 'GET never exposes raw statement bytes' no_statement_bytes
 check 'GET has one head and five summaries' body '(.head.keys | length) > 0 and (.head.keyId | length) == 32 and (.chain | length) == 5'
+check 'admin GET includes names and entry counts' body 'all(.chain[]; has("by")) and .entriesUsed == 5 and .entriesMax == 1024'
+COOKIE=$(cat "$T/viewer.cookie")
+req GET /api/e2e
+check 'viewer GET of populated chain works' status 200
+check 'viewer GET hides operator names in all five rows' body '(.chain | length) == 5 and all(.chain[]; (has("by") | not) and (tostring | contains("admin") | not))'
+COOKIE=$ADMIN
 stop
 printf '%s' 'damaged chain' > "$DATA/state/e2e/chain.json"
 cp "$DATA/state/e2e/chain.json" "$T/damaged"

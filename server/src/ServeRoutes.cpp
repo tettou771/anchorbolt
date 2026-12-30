@@ -1187,15 +1187,16 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content("ok", "text/plain");
     });
 
-    auto e2eAllowed = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res, bool write) {
+    auto e2eAllowed = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res, bool write, bool* admin = nullptr) {
         string credential = cookieToken(req, res);
         if (res.status == 500) { e2estate::error(res, 500, "server_error"); return false; }
-        return e2estate::authorize(dataDir.string(), credential, write, res);
+        return e2estate::authorize(dataDir.string(), credential, write, res, admin);
     };
     routes.gate("GET", "/api/e2e", [e2eAllowed](auto& req, auto& res) { return !e2eAllowed(req, res, false); });
     routes.Get("/api/e2e", [e2eState, e2eAllowed](auto& req, auto& res) {
-        if (!e2eAllowed(req, res, false)) return;
-        res.set_content(e2eState->get().dump(), "application/json");
+        bool admin = false;
+        if (!e2eAllowed(req, res, false, &admin)) return;
+        res.set_content(e2eState->get(admin).dump(), "application/json");
     });
     for (bool enable : {true, false}) {
         string path = enable ? "/api/e2e/enable" : "/api/e2e/statements";

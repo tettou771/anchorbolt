@@ -26,6 +26,9 @@ string message(const string& code) {
     if (code == "wrong_tenant") return "The statement belongs to another tenant.";
     if (code == "not_from_head") return "The statement must come from an allowed key.";
     if (code == "old_generation") return "Sign a statement with a higher generation.";
+    if (code == "generation_step_too_large") return "Increase the generation by at most " + to_string(kGenerationStep) + ".";
+    if (code == "chain_full") return "The chain already contains " + to_string(kMaxEntries) + " entries.";
+    if (code == "shortcut_used") return "This earlier key has already signed a shortcut to the current head.";
     if (code == "generation_too_high") return "The generation must be below 4294967296.";
     if (code == "key_used_before") return "Choose a key that has not appeared in this chain.";
     if (code == "expired") return "Sign an off statement with a valid lifetime and current time.";
@@ -70,90 +73,110 @@ bool validTenantId(const string& id) {
     });
 }
 
-Applied apply(const Chain& chain, const Json& entry, int64_t nowMs) {
-    auto refuse = [](const string& reason) { return Applied{nullopt, reason}; };
+string applyTo(Chain& chain, const Json& entry, int64_t nowMs) {
     if (!validTenantId(chain.tenantId) || !entry.is_object() || !integer(entry, "atMs") ||
-        !entry.contains("by") || !entry["by"].is_string()) return refuse("bad_statement");
+        !entry.contains("by") || !entry["by"].is_string()) return "bad_statement";
+    if (chain.entries.size() >= kMaxEntries) return "chain_full";
     string type = jsafe::str(entry, "type");
-    Chain next = chain;
     Json row = {{"type", type}, {"atMs", entry["atMs"]}, {"by", entry["by"]}};
     auto addKey = [&](const e2e::TenantPublic& key, const e2e::Key32& hash) {
-        next.keys.push_back(key);
-        next.hashes.push_back(hash);
-        next.on = true;
+        chain.keys.push_back(key);
+        chain.hashes.push_back(hash);
+        chain.on = true;
+        chain.shortcuts.clear();
     };
     if (type == "enable" || type == "reset") {
-        if (type == "enable" && !chain.keys.empty()) return refuse(chain.on ? "already_on" : "needs_statement");
-        if (type == "reset" && chain.keys.empty()) return refuse("needs_statement");
+        if (type == "enable" && !chain.keys.empty()) return chain.on ? "already_on" : "needs_statement";
+        if (type == "reset" && chain.keys.empty()) return "needs_statement";
         auto bytes = e2e::base64urlDecode(jsafe::str(entry, "keys"));
         auto key = bytes ? e2e::decodeKeys(chain.tenantId, *bytes) : nullopt;
-        if (!key) return refuse("bad_keys");
+        if (!key) return "bad_keys";
         auto hash = e2e::tenantKeyHash(*key);
-        if (!hash) return refuse("bad_keys");
-        if (find(chain.hashes.begin(), chain.hashes.end(), *hash) != chain.hashes.end()) return refuse("key_used_before");
+        if (!hash) return "bad_keys";
+        if (find(chain.hashes.begin(), chain.hashes.end(), *hash) != chain.hashes.end()) return "key_used_before";
         if (type == "reset") {
             if (!jsafe::boolean(entry, "unsigned") || !integer(entry, "generation") ||
-                jsafe::u64(entry, "generation", UINT64_MAX) != chain.generation) return refuse("old_generation");
+                jsafe::u64(entry, "generation", UINT64_MAX) != chain.generation) return "old_generation";
             row["fromKeyId"] = id(chain.keys.back());
             row["unsigned"] = true;
-            next.replacedByReset.push_back(chain.keys.size() - 1);
-            next.newestReset = chain.keys.size();
+            chain.replacedByReset.push_back(chain.keys.size() - 1);
+            chain.newestReset = chain.keys.size();
         }
         addKey(*key, *hash);
     } else if (type == "rotation" || type == "off") {
         auto bytes = e2e::base64urlDecode(jsafe::str(entry, "statement"));
-        if (!bytes) return refuse("bad_statement");
+        if (!bytes) return "bad_statement";
         auto rotation = type == "rotation" ? e2e::decodeRotation(*bytes) : nullopt;
         auto off = type == "off" ? e2e::decodeOff(*bytes) : nullopt;
-        if (!rotation && !off) return refuse("bad_statement");
-        if ((rotation ? rotation->tenantId : off->tenantId) != chain.tenantId) return refuse("wrong_tenant");
+        if (!rotation && !off) return "bad_statement";
+        if ((rotation ? rotation->tenantId : off->tenantId) != chain.tenantId) return "wrong_tenant";
         uint64_t generation = rotation ? rotation->generation : off->generation;
-        if (generation >= (1ULL << 32)) return refuse("generation_too_high");
-        if (generation <= chain.generation) return refuse("old_generation");
+        if (generation >= (1ULL << 32)) return "generation_too_high";
+        if (generation <= chain.generation) return "old_generation";
+        if (generation - chain.generation > kGenerationStep) return "generation_step_too_large";
         auto from = rotation ? rotation->fromHash : off->fromHash;
         auto found = find(chain.hashes.begin(), chain.hashes.end(), from);
-        if (found == chain.hashes.end()) return refuse("not_from_head");
+        if (found == chain.hashes.end()) return "not_from_head";
         size_t index = size_t(found - chain.hashes.begin());
         bool shortcut = index + 1 != chain.keys.size();
         e2e::Holder holder;
         holder.generation = chain.generation;
+        holder.maxGenerationStep = kGenerationStep;
         holder.seenKeys = chain.hashes;
         holder.nowMs = nowMs;
         if (rotation) {
             e2e::TenantPublic key{chain.tenantId, rotation->newKem, rotation->newSig};
             auto decoded = e2e::decodeKeys(chain.tenantId, e2e::encodeKeys(key));
-            if (!decoded) return refuse("bad_keys");
+            if (!decoded) return "bad_keys";
             auto hash = e2e::tenantKeyHash(key);
-            if (!hash) return refuse("bad_keys");
+            if (!hash) return "bad_keys";
             if (shortcut) {
-                if (e2e::encodeKeys(key) != e2e::encodeKeys(chain.keys.back())) return refuse("not_from_head");
+                if (e2e::encodeKeys(key) != e2e::encodeKeys(chain.keys.back())) return "not_from_head";
                 if (chain.newestReset && index < *chain.newestReset &&
                     find(chain.replacedByReset.begin(), chain.replacedByReset.end(), index) == chain.replacedByReset.end())
-                    return refuse("not_from_head");
+                    return "not_from_head";
+                if (find(chain.shortcuts.begin(), chain.shortcuts.end(), index) != chain.shortcuts.end())
+                    return "shortcut_used";
                 holder.seenKeys.clear();
             } else if (find(chain.hashes.begin(), chain.hashes.end(), *hash) != chain.hashes.end())
-                return refuse("key_used_before");
-            if (!e2e::verifyRotation(*bytes, chain.keys[index], holder)) return refuse("bad_signature");
-            if (shortcut) row["shortcut"] = true;
+                return "key_used_before";
+            if (!e2e::verifyRotation(*bytes, chain.keys[index], holder)) return "bad_signature";
+            if (shortcut) { row["shortcut"] = true; chain.shortcuts.push_back(index); }
             else addKey(key, *hash);
         } else {
-            if (shortcut) return refuse("not_from_head");
+            if (shortcut) return "not_from_head";
             if (off->timeMs <= 0 || off->expiresMs <= off->timeMs ||
                 uint64_t(off->expiresMs) - uint64_t(off->timeMs) > uint64_t(e2e::kOffMaxLifetimeMs) ||
                 (off->timeMs > nowMs && uint64_t(off->timeMs) - uint64_t(nowMs) > uint64_t(e2e::kOffMaxAheadMs)) ||
-                nowMs >= off->expiresMs) return refuse("expired");
-            if (!e2e::verifyOff(*bytes, chain.keys[index], holder)) return refuse("bad_signature");
-            next.on = false;
+                nowMs >= off->expiresMs) return "expired";
+            if (!e2e::verifyOff(*bytes, chain.keys[index], holder)) return "bad_signature";
+            chain.on = false;
             row["expiresMs"] = off->expiresMs;
         }
-        next.generation = generation;
+        chain.generation = generation;
         row["fromKeyId"] = id(chain.keys[index]);
-    } else return refuse("bad_statement");
-    row["toKeyId"] = id(next.keys.back());
-    row["generation"] = next.generation;
-    next.entries.push_back(entry);
-    next.summary.push_back(row);
+    } else return "bad_statement";
+    row["toKeyId"] = id(chain.keys.back());
+    row["generation"] = chain.generation;
+    chain.entries.push_back(entry);
+    chain.summary.push_back(row);
+    return "";
+}
+
+Applied apply(const Chain& chain, const Json& entry, int64_t nowMs) {
+    Chain next = chain;
+    string reason = applyTo(next, entry, nowMs);
+    if (!reason.empty()) return {nullopt, reason};
     return {std::move(next), ""};
+}
+
+string replay(Chain& chain, const Json& entries) {
+    if (!entries.is_array()) return "bad_statement";
+    for (const auto& entry : entries) {
+        string reason = applyTo(chain, entry, jsafe::i64(entry, "atMs"));
+        if (!reason.empty()) return reason;
+    }
+    return "";
 }
 
 void error(httplib::Response& res, int status, const string& code, const string& detail) {
@@ -161,7 +184,8 @@ void error(httplib::Response& res, int status, const string& code, const string&
     if (!detail.empty()) result["message"] = detail;
     res.set_content(result.dump(), "application/json");
 }
-bool authorize(const string& dataDir, const string& credential, bool write, httplib::Response& res) {
+bool authorize(const string& dataDir, const string& credential, bool write, httplib::Response& res, bool* admin) {
+    if (admin) *admin = false;
     if (!token::signInRequired(dataDir)) { error(res, 403, "sign_in_required"); return false; }
     bool unreadable = false;
     auto op = token::verifyOperator(dataDir, credential, &unreadable);
@@ -172,6 +196,7 @@ bool authorize(const string& dataDir, const string& credential, bool write, http
         (write && (op->scopeInvalid || !op->scope.empty()))) {
         error(res, 403, "forbidden"); return false;
     }
+    if (admin) *admin = token::roleRank(op->role) >= 3;
     return true;
 }
 
@@ -193,11 +218,7 @@ Store::Store(const fs::path& dataDir, bool preview, const string& tenantId)
         !j["entries"].is_array() || j["entries"].empty()) return;
     Chain loaded;
     loaded.tenantId = jsafe::str(j, "tenantId");
-    for (const auto& entry : j["entries"]) {
-        auto result = apply(loaded, entry, jsafe::i64(entry, "atMs"));
-        if (!result.state) return;
-        loaded = std::move(*result.state);
-    }
+    if (!replay(loaded, j["entries"]).empty()) return;
     chain_ = std::move(loaded);
     unreadable_ = false;
     syncOwed_ = true;   // A restarted retry also confirms the directory entry.
@@ -222,31 +243,38 @@ bool Store::tenantId() {
     chain_.tenantId = "self-" + text;
     return true;
 }
-Json Store::view() const {
+Json Store::view(bool operators) const {
     Json j = {{"state", unreadable_ ? "unreadable" : chain_.keys.empty() ? "none" : chain_.on ? "on" : "off"},
               {"canEnable", preview_ && !unreadable_ && chain_.keys.empty()},
               {"generation", chain_.generation}, {"chain", chain_.summary},
+              {"entriesUsed", chain_.entries.size()}, {"entriesMax", kMaxEntries},
               {"signInCheck", signInCheck()}};
+    if (!operators) for (auto& row : j["chain"]) row.erase("by");
     if (!chain_.tenantId.empty()) j["tenantId"] = chain_.tenantId;
     if (!chain_.keys.empty()) j["head"] = {{"keys", e2e::base64url(e2e::encodeKeys(chain_.keys.back()))},
                                           {"keyId", id(chain_.keys.back())}};
     return j;
 }
-Json Store::get() {
+Json Store::get(bool operators) {
     lock_guard<mutex> lock(mutex_);
     tenantId();
-    return view();
+    return view(operators);
 }
 string Store::confirm() {
     if (!syncOwed_) return "";
     // Flush e2e/ and state/: the first creation of e2e/ must survive a crash.
-    if (!syncDirectory(file_.parent_path()) ||
-        !syncDirectory(file_.parent_path().parent_path())) return "not_confirmed";
+    for (const auto& path : {file_.parent_path(), file_.parent_path().parent_path()}) {
+        if (!syncDirectory(path)) {
+            logWarning("anchorbolt") << path.string() << ": E2E change is saved but not confirmed";
+            return "not_confirmed";
+        }
+    }
     syncOwed_ = false;
     return "";
 }
 string Store::save(const Chain& next) {
-    if (!token::createRegistryDir(file_.parent_path())) return "could_not_save";
+    if (!token::createRegistryDir(file_.parent_path().parent_path()) ||
+        !token::createRegistryDir(file_.parent_path())) return "could_not_save";
     Json j = {{"v", 1}, {"tenantId", next.tenantId}, {"entries", next.entries}};
 #ifdef _WIN32
     // writeDurable flushes the file and replaces it with MOVEFILE_WRITE_THROUGH.
@@ -305,7 +333,7 @@ Json Store::post(bool enable, const Json& body, const string& by, int64_t nowMs,
         string reason = save(*result.state);
         if (!reason.empty()) return failure(status, 500, reason);
     }
-    Json result = view();
+    Json result = view(true);
     result["changed"] = !duplicate;
     return result;
 }

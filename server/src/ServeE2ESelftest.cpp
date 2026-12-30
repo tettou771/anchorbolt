@@ -6,6 +6,9 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace std;
 using namespace tc;
@@ -14,11 +17,12 @@ namespace fs = filesystem;
 namespace e2estate {
 namespace {
 constexpr int64_t kNow = 1600000000000;
+constexpr int64_t kLoadLimitMs = 60000;
 struct Material {
     string tenant;
     vector<e2e::TenantSigningKey> keys;
-    explicit Material(const string& id) : tenant(id) {
-        for (int n = 1; n <= 4; ++n) {
+    explicit Material(const string& id, int count = 4) : tenant(id) {
+        for (int n = 1; n <= count; ++n) {
             e2e::Secret32 user;
             user.b.fill(uint8_t(n));
             auto key = e2e::signingKeyFromUserKey(user, id);
@@ -82,6 +86,8 @@ int cmdSelftest(const vector<string>& args) {
         };
         int64_t now = chrono::duration_cast<chrono::milliseconds>(chrono::system_clock::now().time_since_epoch()).count();
         for (int i = 0; i < 3; ++i) put("k" + to_string(i + 1) + ".keys", m.publicKeys(i));
+        put("jump", e2e::base64url(m.rotation(0, 1, kGenerationStep + 1, now)));
+        put("short13-again", e2e::base64url(m.rotation(0, 2, 5, now)));
         put("rot12", e2e::base64url(m.rotation(0, 1, 1, now)));
         put("off2", e2e::base64url(m.off(1, 2, now)));
         put("rot23", e2e::base64url(m.rotation(1, 2, 3, now)));
@@ -115,6 +121,13 @@ int cmdSelftest(const vector<string>& args) {
         auto reject = [&](const Chain& before, const Json& entry, const string& reason) {
             auto r = apply(before, entry, kNow);
             check("refuse " + reason, !r.state && r.reason == reason);
+            Chain target = before;
+            string refusal = applyTo(target, entry, kNow);
+            check("in-place refusal leaves chain untouched: " + reason, refusal == reason &&
+                  target.entries == before.entries && target.summary == before.summary &&
+                  target.keys.size() == before.keys.size() && target.hashes.size() == before.hashes.size() &&
+                  target.generation == before.generation && target.on == before.on && target.shortcuts == before.shortcuts &&
+                  target.replacedByReset == before.replacedByReset && target.newestReset == before.newestReset);
         };
         check("tenant id boundaries", validTenantId("a") && validTenantId(string(64, '-')) &&
               !validTenantId("") && !validTenantId(string(65, 'a')) && !validTenantId("A") && !validTenantId("a_b"));
@@ -139,7 +152,15 @@ int cmdSelftest(const vector<string>& args) {
         reject(first, statement(e2e::encodeRotation(rotation)), "generation_too_high");
         rotation.generation = 0;
         reject(first, statement(e2e::encodeRotation(rotation)), "old_generation");
-        auto limit = accept(first, statement(m.rotation(0, 1, (1ULL << 32) - 1)), "largest signed generation");
+        accept(first, statement(m.rotation(0, 1, kGenerationStep)), "largest rotation step");
+        reject(first, statement(m.rotation(0, 1, kGenerationStep + 1)), "generation_step_too_large");
+        accept(first, statement(m.off(0, kGenerationStep), "off"), "largest off step");
+        reject(first, statement(m.off(0, kGenerationStep + 1), "off"), "generation_step_too_large");
+        Chain zeroShortcut = accept(first, m.reset(1, 0), "reset at generation zero");
+        accept(zeroShortcut, statement(m.rotation(0, 1, kGenerationStep)), "largest shortcut step");
+        reject(zeroShortcut, statement(m.rotation(0, 1, kGenerationStep + 1)), "generation_step_too_large");
+        Chain high = first; high.generation = (1ULL << 32) - 2;
+        auto limit = accept(high, statement(m.rotation(0, 1, (1ULL << 32) - 1)), "last signed generation step");
         check("generation boundary preserved", limit.generation == (1ULL << 32) - 1);
         rotation.generation = 1; rotation.newKem.fill(0);
         reject(first, statement(e2e::encodeRotation(rotation)), "bad_keys");
@@ -151,7 +172,20 @@ int cmdSelftest(const vector<string>& args) {
         Chain shortcut = accept(second, statement(m.rotation(0, 1, 2)), "shortcut before reset");
         check("shortcut changes only generation", shortcut.generation == 2 && shortcut.keys.size() == 2 &&
               shortcut.on && shortcut.summary.back()["shortcut"] == true);
+        reject(shortcut, statement(m.rotation(0, 1, 3)), "shortcut_used");
+        Chain usedOff = accept(shortcut, statement(m.off(1, 3), "off"), "off after shortcut");
+        reject(usedOff, statement(m.rotation(0, 1, 4)), "shortcut_used");
+        Chain newHead = accept(usedOff, statement(m.rotation(1, 2, 4)), "rotation clears shortcut use");
+        newHead = accept(newHead, statement(m.rotation(0, 2, 5)), "earlier key shortcuts again after rotation");
+        bytes = m.rotation(1, 2, 6); bytes.back() ^= 1;
+        reject(newHead, statement(bytes), "bad_signature");
+        newHead = accept(newHead, statement(m.rotation(1, 2, 6)), "different earlier key shortcuts to same head");
+        reject(newHead, statement(m.rotation(0, 2, 7)), "shortcut_used");
+        reject(newHead, statement(m.rotation(1, 2, 7)), "shortcut_used");
         Chain reset1 = accept(second, m.reset(2, 1), "reset K1 to K2");
+        Chain resetShortcut = accept(reset1, statement(m.rotation(1, 2, 2)), "replaced head shortcuts before next reset");
+        resetShortcut = accept(resetShortcut, m.reset(3, 2), "reset clears shortcut use");
+        accept(resetShortcut, statement(m.rotation(1, 3, 3)), "eligible earlier key shortcuts again after reset");
         Chain reset2 = accept(reset1, m.reset(3, 1), "reset K2 to K3");
         check("resets preserve generation", reset2.generation == 1 && reset2.on);
         reject(reset2, m.reset(0, 1), "key_used_before");
@@ -196,6 +230,7 @@ int cmdSelftest(const vector<string>& args) {
         fs::path file = temp.path / "state" / "e2e" / "chain.json";
         Store disabled(temp.path, false, "");
         check("disabled has no tenant or directory", !disabled.get().contains("tenantId") && !fs::exists(file.parent_path()));
+        check("empty chain reports entry counts", disabled.get()["entriesUsed"] == 0 && disabled.get()["entriesMax"] == kMaxEntries);
         int status;
         auto result = disabled.post(true, m.body(), "test", kNow, status);
         check("preview required", status == 403 && result["error"] == "not_available" && !fs::exists(file.parent_path()));
@@ -232,7 +267,24 @@ int cmdSelftest(const vector<string>& args) {
         Store loaded(temp.path, false, "ignored");
         check("save and load same state", loaded.get() == store.get());
         check("GET never returns statements", store.get().dump().find("statement") == string::npos);
+        auto names = [](const Json& view, bool visible) {
+            for (const auto& row : view["chain"]) if (row.contains("by") != visible) return false;
+            return !view["chain"].empty();
+        };
+        check("GET hides names by default", names(store.get(), false));
+        check("admin GET includes names", names(store.get(true), true));
+        check("POST includes names", names(post(false, jsafe::parse(read(file))["entries"].back()), true));
         string saved = read(file);
+        Json lastShortcut = statement(m.rotation(0, 2, 4));
+        result = loaded.post(false, lastShortcut, "test", kNow, status);
+        check("save shortcut", status == 200 && result["changed"] == true);
+        Store shortcutLoaded(temp.path, false, m.tenant);
+        result = shortcutLoaded.post(false, statement(m.rotation(0, 2, 5)), "test", kNow, status);
+        check("shortcut refusal survives reload", status == 409 && result["error"] == "shortcut_used");
+        string shortcutSaved = read(file);
+        result = shortcutLoaded.post(false, lastShortcut, "test", kNow, status);
+        check("last shortcut retry succeeds unchanged", status == 200 && result["changed"] == false && read(file) == shortcutSaved);
+        fileutil::writeDurable(file, saved);
         Json resetFile = {{"v", 1}, {"tenantId", m.tenant}, {"entries", reset2.entries}};
         fileutil::writeDurable(file, resetFile.dump());
         Store resetLoaded(temp.path, false, "");
@@ -264,6 +316,57 @@ int cmdSelftest(const vector<string>& args) {
             result = broken.post(true, m.body(), "test", kNow, status);
             check("damaged chain untouched " + to_string(i), status == 500 && result["error"] == "unreadable" && read(file) == damaged[i]);
         }
+        Material many(m.tenant, 0);
+        for (uint64_t n = 0; n <= kMaxEntries; ++n) {
+            e2e::Secret32 user;
+            user.b.fill(0);
+            for (size_t b = 0; b < 8; ++b) user.b[b] = uint8_t(n >> (8 * b));
+            user.b.back() = 0xa5;
+            auto key = e2e::signingKeyFromUserKey(user, m.tenant);
+            if (!key) throw runtime_error("could not derive chain limit keys");
+            many.keys.push_back(*key);
+        }
+        Json entries = Json::array();
+        entries.push_back(many.enable());
+        for (size_t n = 1; n < kMaxEntries; ++n) entries.push_back(statement(many.rotation(n - 1, n, n)));
+        Chain full; full.tenantId = m.tenant;
+        full.keys.reserve(kMaxEntries);
+        auto storage = full.keys.data();
+        check("replay full chain in place", replay(full, entries).empty() && full.keys.data() == storage &&
+              full.entries.size() == kMaxEntries && full.keys.size() == kMaxEntries && full.on);
+        int head = int(kMaxEntries) - 1;
+        Json extra = statement(many.rotation(head, head + 1, kMaxEntries));
+        vector<Json> overflow{extra, statement(many.off(head, kMaxEntries), "off"),
+                              statement(many.rotation(0, head, kMaxEntries)), many.reset(head + 1, full.generation)};
+        for (const auto& entry : overflow) reject(full, entry, "chain_full");
+        reject(full, many.enable(), "chain_full");
+        bad = extra; bad["by"] = false;
+        reject(full, bad, "bad_statement");
+        Json fullFile = {{"v", 1}, {"tenantId", m.tenant}, {"entries", entries}};
+        check("write full chain", fileutil::writeDurable(file, fullFile.dump()));
+        auto start = chrono::steady_clock::now();
+        Store fullStore(temp.path, false, m.tenant);
+        auto elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start).count();
+        cout << "Full chain Store load: " << elapsed << " ms" << endl;
+        check("full chain loads within time limit", elapsed < kLoadLimitMs);
+        Json fullView = fullStore.get();
+        check("full chain state and entry counts", fullView["state"] == "on" &&
+              fullView["entriesUsed"] == kMaxEntries && fullView["entriesMax"] == kMaxEntries);
+        string fullSaved = read(file);
+        for (size_t n = 0; n < 3; ++n) {
+            result = fullStore.post(false, overflow[n], "test", kNow, status);
+            check("full chain POST refuses " + to_string(n), status == 409 && result["error"] == "chain_full" && read(file) == fullSaved);
+        }
+        result = fullStore.post(false, entries.back(), "test", kNow, status);
+        check("full chain last statement retry succeeds unchanged", status == 200 && result["changed"] == false && read(file) == fullSaved);
+        fullFile["entries"].push_back(extra);
+        check("write overfull chain", fileutil::writeDurable(file, fullFile.dump()));
+        Store overfull(temp.path, false, m.tenant);
+        check("overfull chain unreadable", overfull.get()["state"] == "unreadable" &&
+              overfull.get()["entriesUsed"] == 0 && overfull.get()["entriesMax"] == kMaxEntries);
+        Chain stopped; stopped.tenantId = m.tenant;
+        check("replay stops at first refusal", replay(stopped, Json::array({m.enable(), bad, m.reset(1, 0)})) == "bad_statement" &&
+              stopped.entries.size() == 1 && stopped.keys.size() == 1 && stopped.generation == 0);
         fileutil::writeDurable(file, saved);
         Json before = store.get();
         Json retry = statement(m.rotation(0, 2, 4));
@@ -273,6 +376,17 @@ int cmdSelftest(const vector<string>& args) {
         check("save failure changes neither memory nor file", status == 500 && result["error"] == "could_not_save" &&
               store.get() == before && read(file) == saved);
 #ifndef _WIN32
+        {
+            struct Mask { mode_t old = umask(022); ~Mask() { umask(old); } } mask;
+            Temp permissions;
+            Store privateStore(permissions.path, true, m.tenant);
+            check("permission test starts without state directory", !fs::exists(permissions.path / "state"));
+            result = privateStore.post(true, m.body(), "test", kNow, status);
+            struct stat state{}, e2e{};
+            check("save creates owner-only state and e2e directories", status == 200 &&
+                  stat((permissions.path / "state").c_str(), &state) == 0 && (state.st_mode & 0777) == 0700 &&
+                  stat((permissions.path / "state" / "e2e").c_str(), &e2e) == 0 && (e2e.st_mode & 0777) == 0700);
+        }
         for (const string& directory : {"e2e", "state"}) {
             for (int error : {EINVAL, ENOTSUP, EOPNOTSUPP, EIO}) {
                 Temp disk;
