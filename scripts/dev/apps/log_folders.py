@@ -180,6 +180,45 @@ def canonical(key, aliases):
     return key
 
 
+def record_content(row):
+    return json.dumps(('heartbeat', row['health']) if 'health' in row else
+                      ('event', row.get('event'), row.get('text'), row.get('origin')), sort_keys=True)
+
+
+def registered_spools(case):
+    result = {}
+    for directory, owner in read(case / 'folders.json').items():
+        folder = Path(directory)
+        meta = read(folder / 'spool/spool.json')
+        mark = read(folder / 'mark.json') if (folder / 'mark.json').exists() else {}
+        result[tag(meta['id'])] = dict(owner=owner, taken=meta.get('taken') is True or mark.get('joined') is True)
+    return result
+
+
+def resolved_records(actual_rows, expected, aliases, spools, owner):
+    key_of = lambda row: canonical(record_key(row.get('sp', ''), row.get('seq')), aliases)
+    known = collections.Counter(key_of(r) for r in actual_rows if 'sp' in r and key_of(r) in expected)
+    candidates = collections.defaultdict(list)
+    for key, value in sorted(expected.items(), key=lambda item: (int(item[0].rsplit(':', 1)[1]), item[0])):
+        spool = spools.get(key.rsplit(':', 1)[0], {})
+        if value['owner'] == owner and spool.get('owner') == owner and spool.get('taken'):
+            data = {'health': value['data']} if value['kind'] == 'heartbeat' else value['data']
+            candidates[record_content(data)].append(key)
+    resolved = {}
+    for row in actual_rows:
+        key = key_of(row)
+        if key in expected or 'sp' not in row or spools.get(row['sp'], {}).get('owner') != owner:
+            continue
+        if key not in resolved:
+            matches = [k for k in candidates[record_content(row)] if k.rsplit(':', 1)[0] != row['sp']]
+            if not matches:
+                continue
+            # Reserve known copies first; keep repeats of one server key together.
+            resolved[key] = next((k for k in matches if not known[k]), matches[0])
+        known[resolved[key]] += 1
+    return lambda row: resolved.get(key_of(row), key_of(row))
+
+
 def expected_records(case):
     # Capture before each restart/stop too: an acknowledged segment may be pruned.
     path = case / 'records.json'
@@ -216,7 +255,7 @@ def verify(case, exact, max_copies=1, only_owner=None):
     folders = read(case / 'folders.json')
     expected = expected_records(case)
     aliases = read(case / 'record-aliases.json')
-    key_of = lambda row: canonical(record_key(row.get('sp', ''), row.get('seq')), aliases)
+    spools = registered_spools(case)
     manifests = [dict(read(p), directory=p.parent) for p in case.glob('runs/*/emitted-*.json')]
     baseline = read(case / 'baseline.json') if (case / 'baseline.json').exists() else {}
     owners = set(folders.values()) | {m['owner'] for m in manifests}
@@ -225,6 +264,7 @@ def verify(case, exact, max_copies=1, only_owner=None):
         if only_owner and owner != only_owner:
             continue
         actual = server_rows(case, owner)
+        key_of = resolved_records(actual['records'], expected, aliases, spools, owner)
         old = baseline.get(owner, dict(log=[], records=[]))
         app_expected = collections.Counter(l for m in manifests if m['owner'] == owner for l in m['lines'])
         app_expected.update(r['text'] for r in old['log'] if r['src'] == 'app')
@@ -280,7 +320,7 @@ def verify(case, exact, max_copies=1, only_owner=None):
         if exact and not (case / 'memory').exists():
             old_keys = {key_of(r) for r in old['records'] if 'sp' in r}
             unknown = set(counts) - set(own_records) - old_keys
-            if aliases:
+            if aliases or any(s['owner'] == owner and s['taken'] for s in spools.values()):
                 # Taking over closes the current segment: a heartbeat the server took just
                 # before can leave the disk between two captures. It names its app and run.
                 runs = {m['run'] for m in manifests if m['owner'] == owner}
@@ -304,6 +344,42 @@ def verify(case, exact, max_copies=1, only_owner=None):
                 require(not any(r.get('health', {}).get('app', {}).get('pid') == manifest['pid']
                                 for r in actual['records']), owner + ': another app pid in heartbeat')
     print('app lines, supervisor lines, events and heartbeat identities match')
+
+
+def evidence(case):
+    def emit(path):
+        item = dict(file=os.path.relpath(path, case))
+        try:
+            content = ([json.loads(line) for line in path.read_text().splitlines()]
+                       if path.suffix == '.jsonl' else read(path))
+            if path.name == 'mark.json':
+                content = {k: v for k, v in content.items() if k not in ('token', 'server')}
+            item['content'] = content
+        except (OSError, ValueError, AttributeError) as error:
+            item['error'] = str(error)
+        print(json.dumps(item, sort_keys=True))
+        return item.get('content')
+
+    def matching(root, pattern):
+        try:
+            paths = sorted(root.glob(pattern))
+        except OSError as error:
+            print(json.dumps(dict(file=os.path.relpath(root / pattern, case), error=str(error))))
+            return
+        for path in paths or [root / pattern]:
+            emit(path)
+
+    folders = emit(case / 'folders.json')
+    emit(case / 'records.json')
+    emit(case / 'record-aliases.json')
+    for directory in folders if isinstance(folders, dict) else {}:
+        folder = Path(directory)
+        for name in ('mark.json', 'spool/spool.json', 'push-cursor.json'):
+            emit(folder / name)
+        for pattern in ('rec-*.jsonl', 'take-*.json'):
+            matching(folder / 'spool', pattern)
+    for pattern in ('apps/*/heartbeat-*.jsonl', 'apps/*/alert-*.jsonl'):
+        matching(case / 'data', pattern)
 
 
 def concurrent_notices(case):
@@ -395,6 +471,8 @@ def main(args):
         register(Path(args[0]), Path(args[1]), args[2])
     elif mode == 'capture':
         expected_records(Path(args[0]))
+    elif mode == 'evidence':
+        evidence(Path(args[0]))
     elif mode == 'verify':
         verify(Path(args[0]), args[1] in ('exact', 'concurrent'), 3 if args[1] == 'concurrent' else 1,
                args[2] if len(args) > 2 else None)
@@ -581,8 +659,13 @@ def main(args):
         actual = server_rows(case, owner)
         expected = expected_records(case)
         aliases = read(case / 'record-aliases.json')
-        keys = {canonical(record_key(r['sp'], r['seq']), aliases) for r in actual['records'] if 'sp' in r}
+        key_of = resolved_records(actual['records'], expected, aliases, registered_spools(case), owner)
+        keys = {key_of(r) for r in actual['records'] if 'sp' in r}
         require(not keys.intersection(k for k, v in expected.items() if v['owner'] == foreign), 'foreign record below app data')
+        foreign_beats = {record_content({'health': v['data']}) for v in expected.values()
+                         if v['owner'] == foreign and v['kind'] == 'heartbeat'}
+        require(not any(record_content(r) in foreign_beats for r in actual['records'] if 'health' in r),
+                'foreign heartbeat below app data')
         manifests = [read(p) for p in case.glob('runs/*/emitted-*.json') if read(p)['owner'] == foreign]
         require(manifests, 'no foreign fixture')
         content = b'\n'.join(p.read_bytes() for p in (case / 'data/apps' / owner).rglob('*') if p.is_file())

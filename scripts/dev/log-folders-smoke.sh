@@ -169,6 +169,8 @@ settle() {
         result PASS "$label: all own content exactly once, no foreign content"
     else
         py verify "$CASE" exact
+        # CI already masks and uploads *.out files; no workflow change is needed.
+        py evidence "$CASE" >> "$CASE/verify-evidence.out" 2>&1
         result FAIL "$label: delivery or ownership (see $CASE)"
     fi
 }
@@ -690,11 +692,7 @@ AB_WAIT_STEP=0.05 SHORT_CRASH=1 start_app a "$A" cut 1 '' "$MCP_A" 2
 CUT_RUN=$RUN
 AB_WAIT_STEP=0.05 require 'p. first-line crash window reached' ab_wait_until 5 py cut-ready "$RUN"
 CUT_WINDOW_RUN=$RUN crash_app "$START_PID"
-if py spooled-heartbeat "$FOLDER" "$CUT_RUN"; then
-    result PASS 'p. short start heartbeat captured; all spooled heartbeats counted exactly once'
-else
-    result SKIP 'p. heartbeat existence for the 1 to 2 second start: SIGKILL can precede its first health poll; all heartbeats actually spooled are still counted exactly once'
-fi
+log 'p. the 1 to 2 second start can end before its first health poll; every heartbeat it spooled is counted exactly once below'
 SAVED_IDENTITY=1 start_app a "$A" resumed 30 '' "$MCP_A" 2; beat
 require 'p. older folder drained and joined after restart' ab_wait_until 60 py joined "$OLD_FOLDER"
 stop_app "$START_PID" "$RUN"
