@@ -12,8 +12,9 @@
 # not already handed out in this run; failures name the override and exit 2.
 # Empty overrides mean unset. Pass all names at once so automatic choices
 # also avoid overrides for ports needed later in the run.
-# A probe checks both loopback addresses, but cannot reserve a port until
-# the smoke starts its listener. Unrelated programs can still race it.
+# A probe checks both loopback addresses: listeners or recent connections
+# mean not free. It cannot reserve a port until the smoke starts its listener.
+# Unrelated programs can still race it.
 
 if [ "${_SMOKE_PORTS_LOADED:-}" = 1 ]; then return 0; fi
 _SMOKE_PORTS_LOADED=1
@@ -56,8 +57,7 @@ def free(port):
     for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         try:
             with socket.socket(family, socket.SOCK_STREAM) as sock:
-                # Ignore TIME_WAIT, but reject a listener, including wildcard binds.
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                # Plain bind rejects listeners and TIME_WAIT regardless of reuse options.
                 sock.bind((address, port))
         except OSError as error:
             if family == socket.AF_INET6 and error.errno in (
@@ -81,7 +81,7 @@ if value:
     if port in used:
         invalid("port already handed out in this run")
     if not free(port):
-        invalid("port is not free")
+        invalid("port is not free (in use, or closed within the last minute or so)")
     eph = ephemeral()
     if eph and eph[0] <= port <= eph[1]:
         print(f"pick_port: warning: {name}={port} is in the ephemeral port range "
@@ -110,7 +110,8 @@ for offset in range(size):
         print(port)
         break
 else:
-    sys.exit(f"pick_port: no free port in {low}-{high} after {size} candidates")
+    sys.exit(f"pick_port: no free port in {low}-{high} after {size} candidates "
+             "(already used, in use, or recently closed)")
 PY
             ) || exit $?
             printf -v "$_smoke_name" '%s' "$_smoke_port"
