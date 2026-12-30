@@ -304,7 +304,7 @@ venue は id と token を保存して続けます。error なら `pairing faile
 ## POST /api/v/whoami
 
 agent token から app id を引きます。venue は、token があって id がまだ分からない時、
-保存した物と token が違う時、分かっている id で 401 か 403 を受けた時に尋ねます。
+保存した物と token が違う時、分かっている id で 401 か 403 を受けた時、古い log folder に送る物がある時（保存した id があっても）に尋ねます。
 拒否の後に尋ねるのは多くて1分に1回です。whoami が同じ id を返し、拒否が続く時も
 この間隔を守ります。
 
@@ -334,6 +334,7 @@ spool の通し番号、venue が作った時刻、kind、body。venue は recor
 spool に書き、server が保存したか済みにしたら消します
 （[記録の配送](ARCHITECTURE.ja.md#記録の配送--ハートビートイベント画像)）。1つの
 request に、どの kind でも混ぜられます。
+batch の header だけの request（`from: 1`、`gone` なし）で、record を送らずに spool の位置を尋ねます。
 
 request：枠、`Content-Type: application/vnd.anchorbolt.frames`。
 

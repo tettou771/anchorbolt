@@ -320,8 +320,9 @@ or asks again (the prompt).
 ## POST /api/v/whoami
 
 Resolves the app id of an agent token. The venue asks when it has a token but
-no known id, when the token differs from the saved one, or after a 401 or 403
-under the known id. Checks after a refusal happen at most once a minute,
+no known id, when the token differs from the saved one, after a 401 or 403
+under the known id, or when older log folders have content to send (even with a saved id).
+Checks after a refusal happen at most once a minute,
 even when whoami confirms the same id and refusals continue.
 
 Without a known id, the venue asks again after 5, 10, 20, 40, then 60 s when
@@ -353,6 +354,7 @@ a body. The venue writes each record to its spool before sending it and
 deletes it once the server has stored or settled it (see
 [Record delivery](ARCHITECTURE.md#record-delivery--heartbeats-events-images)).
 One request carries any mix of kinds.
+A request with only the batch header (`from: 1`, no `gone`) asks for a spool's position without sending records.
 
 Request: framed, `Content-Type: application/vnd.anchorbolt.frames`.
 

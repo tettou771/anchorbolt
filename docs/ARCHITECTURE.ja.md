@@ -81,14 +81,17 @@ venue から報告するもののうち、ログ以外はすべて**記録（rec
 
 ```
 <log folder>/spool/
-├── spool.json                  # {"id": <ランダム>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?} — 識別子と確認済みの位置と予約
+├── spool.json                  # {"id": <ランダム>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?, "taken"?} — 識別子と確認済みの位置と予約
 ├── rec-0000000000000001.jsonl  # 1行に1記録：{"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   1 MiB か1時間ごとに新しい segment
+├── take-<segment>.json         # 古い folder から segment を引き継ぐ間だけ
 ├── img-1210.jpg                # thumb / image の記録の JPEG
 └── undelivered/                # 通り道が大きすぎると断った画像（下）
 ```
 
-Linux/macOS ではイベントはすぐ fsync し、それ以外は遅くとも1分後に flush します（SD カードの摩耗を抑えるため）。Windows ではイベントもすぐ OS に渡しますが、disk への書き出しは強制しません。segment は、中の記録をすべてサーバーが保存したか済みにしたら消します。spool には上限があり——**3日または 500 MB の、先に達したほう**（`--spool-keep <日数>`、`--spool-max-mb <MB>`、設定では `"spool": {"keepDays", "maxMB"}`。0 ならその上限なし）——それを超えると、未送信でも古い segment から消し、スーパーバイザーログに1行残します。ハートビートを間引くことはしません：3秒ごとのハートビートの3日分は約86,000件で、最大500件ずつのバッチで送ります。
+引き継いだ行は元の時刻を保ち、disk 上だけに `takenFrom: [<元の spool id>, <元の seq>]` を持ちます。
+
+Linux/macOS ではイベントはすぐ fsync し、それ以外は遅くとも1分後に flush します（SD カードの摩耗を抑えるため）。Windows ではイベントもすぐ OS に渡しますが、disk への書き出しは強制しません。segment は、中の記録をすべてサーバーが保存したか済みにしたら消します。spool には上限があり——**3日または 500 MB の、先に達したほう**（`--spool-keep <日数>`、`--spool-max-mb <MB>`、設定では `"spool": {"keepDays", "maxMB"}`。0 ならその上限なし）——それを超えると、未送信でも古い segment から消し、スーパーバイザーログに1行残します。大きさの上限を超えると、ここで作った記録より先に引き継いだ記録を消します。ハートビートを間引くことはしません：3秒ごとのハートビートの3日分は約86,000件で、最大500件ずつのバッチで送ります。
 
 seq は1000件ずつのブロックで使います。`spool.json` は今のブロックの上端（`reserved`、以下 R）を、使い始める前に永続化します。Linux/macOS ではファイルとディレクトリを fsync し、Windows では `FlushFileBuffers` と write-through の置き換えを使います。新しい segment は最初の append 後にディレクトリを sync し、成功するまで再試行します。同じ識別子の R を下げるのは正常終了時だけです。送信スレッドの終了後、全 segment と spool ディレクトリを sync してから、ちょうど次の seq まで下げます。次の起動は番号を飛ばさず同じ segment を続け（サイズや経過時間で切り替える場合を除く）、skip のログも出ません。クラッシュや停電では R から続け、サーバーがすでに持つかもしれない番号を再利用しません。
 
@@ -102,7 +105,7 @@ seq は1000件ずつのブロックで使います。`spool.json` は今のブ�
 
 **新しいものを先に。** 送信は専用のスレッドで行います。リクエストのたびに、直近10分の記録のうちサーバーがまだ持っていないものを探し、それを先に（ハートビートとイベントを画像より先に、それぞれ古い順に）送ります。バックログ——それより古い記録を順番に——は、残りの時間でログのバッチと交互に送ります。だから長い断の後でも、ダッシュボードの現在の状態と新しいイベントは数秒で届き、バックログはその後ろで流れます。サーバーが位置を1つではなく、sequence の範囲の集合で持つのはこのためです。1件だけでもサーバーや proxy に大きすぎると断られる（413）記録——body の上限の小さい proxy の後ろの大きな status image など——は spool に残して後でまた試し、他の記録は送り続けます（この process からサーバーがそれより小さいリクエストを受け取っている時。そうでなければ、ログの 413 と同じく全部を1分待たせ、その大きさを忘れます。次に通ったリクエストで測り直すので、proxy の上限が下がった後でも、その記録は次の試しで保留されます）。
 
-<a id="images-too-large-for-the-path"></a>**通り道に大きすぎる画像。** 通り道がある大きさの画像を断っている間、venue は同じ大きさ以上の画像を全部保留し、一番小さい1枚をときどき試します（60秒後、10分まで倍々）。ハートビート、イベント、それより小さい画像は遅れません。1時間保留され、その間に5回以上断られ、最後にその画像自身も断られたら[諦めます](PROTOCOL.ja.md#omitted-images)：サーバーには「在るが届けない」と伝え、JPEG は `<log folder>/spool/undelivered/<日付>-<時刻>-<thumb か画像の名前>-<seq>.jpg`（画像を作った時刻、venue のローカル時刻）に移します。サーバーがその記録を済みにした後も残り、消すのは spool の決まりだけです：venue の時計で `--spool-keep` より古くなった時（file の更新時刻 = 画像を作った時刻）、または spool が `--spool-max-mb` を超えている間、古い順に（まだ送っていない記録より先に消します）。`--no-disk` では何も残りません。諦めた画像は、後で通り道が大きい body を通すようになっても、もう送りません。必要なら venue からコピーしてください。
+<a id="images-too-large-for-the-path"></a>**通り道に大きすぎる画像。** 通り道がある大きさの画像を断っている間、venue は同じ大きさ以上の画像を全部保留し、一番小さい1枚をときどき試します（60秒後、10分まで倍々）。ハートビート、イベント、それより小さい画像は遅れません。1時間保留され、その間に5回以上断られ、最後にその画像自身も断られたら[諦めます](PROTOCOL.ja.md#omitted-images)：サーバーには「在るが届けない」と伝え、JPEG は `<log folder>/spool/undelivered/<日付>-<時刻>-<thumb か画像の名前>-<seq>.jpg`（画像を作った時刻、venue のローカル時刻）に移します。サーバーがその記録を済みにした後も残り、消すのは spool の決まりだけです：venue の時計で `--spool-keep` より古くなった時（file の更新時刻 = 画像を作った時刻）、または spool が `--spool-max-mb` を超えている間、古い順に（引き継いだ記録の後、ここで作った未送信の記録より先に消します）。`--no-disk` では何も残りません。諦めた画像は、後で通り道が大きい body を通すようになっても、もう送りません。必要なら venue からコピーしてください。
 
 最初の1枚を諦めた時、`alert` が1つ出ます：「images are not reaching the server: 1.5 MB is larger than the path accepts (largest request taken: 0.4 MB); check the body limit of the proxy in front of it. They are kept in spool/undelivered in the venue's log directory」。event に書く場所はこれだけで、path の全体は venue のログにあります。諦める前に spool の日数か大きさの上限が保留中の画像を消した時は、その画像の file は残らず、同じ `alert` が代わりにそう言います（「The spool limit is removing them before they are given up, so no file is kept」）。デフォルトの 500 MB は、1.5 MB の画像で約330枚ぶんです（spool のほかの中身の分だけ減ります）。`start` が開いた時にもう上限を超えていた spool から消えた画像では、この alert は出ません。届かなかった記録を数えるサーバーの `note` には入ります。続いている間は、venue を再起動しても、多くて1日に1つの `note` が、あと何枚あったかを言います。その大きさの画像が通った時か、画像が通っていて、保留が1枚も無く、1日のあいだ1枚も諦めていない時に、`note`「images are reaching the server again」が出ます。その後また起きれば、新しい `alert` が出ます。この状態は `push-cursor.json`（`oversize`）に置くので、`--no-disk` では再起動の後にもう1度 alert が出る事があります。再起動すると、画像は1時間を最初から待ちます。待つ画像は多くて約1,024枚です：それより多い間は、一番古い物から、1時間と5回の拒否を待たずに、すぐ最後の試しをします。だから、画像をたくさん作るアプリでは、短い間断られただけでも諦める画像が出る事があります。それも、通り道が戻った後に送り直す事はなく、file は上のとおり残ります。待っている画像は1枚がサーバーの[離れた範囲](PROTOCOL.ja.md#separate-ranges)1つになるので、こういう通り道の後ろのアプリが使うのは 4,096 のうち約1,040です。最後の試しが追いつく間の数です（サーバーが受け取ったリクエスト1回につき16枚まで。3秒ごとのポーリングで1秒に約5枚）。
 
@@ -149,7 +152,7 @@ drain はメッセージのシンボリックリンクをたどりません。�
 <state dir>/<binary>-<hash>/      binary の名前と、その path の hash
     anchorbolt.token.json  supervisor.lock  inbox/  mcp-token
     logs/                         最初の token と server
-        mark.json                 誰の中身か：server と token の hash、app id
+        mark.json                 誰の中身か：server と token の hash、app id。記録の引き継ぎ後は joined
         in-use.lock               `start` が動いている間保持する lock
         app-<day>.log  anchorbolt-<day>.log
         push-cursor.json          どこまで送ったかの位置。無ければサーバーの持つ位置に従う
@@ -160,14 +163,31 @@ drain はメッセージのシンボリックリンクをたどりません。�
 
 `--log-dir <dir>`（設定では `log.dir`）を渡すと、`logs*` は `<dir>/<binary>-<hash>/` の中に置かれ、残りは state directory のままです。だから、1つの `--log-dir` を複数のアプリで使えます。
 
-- `start` は、mark が自分の server と token をちょうど指している folder を使い、無ければ次の番号で新しく作ります。まだ送っていなかった物は前の folder に残り、その token がまた使われた時に送られます。
-- ほかの `start` が使っている folder は飛ばします。読める mark の無い folder は使わず、その番号も使い直しません。
+server が今の token の属するアプリを確認したら、`start` は同じ binary の古い `logs*` folder に残る物も送ります：
+
+| 古い folder と今の start の関係 | 送るか |
+|---|---|
+| server と token が同じ | はい |
+| token が別、server と確認された app id が同じ（アプリの新しい token） | はい |
+| server が別、token と確認された app id が同じ（server の移転） | はい |
+| token か server が別で、app id も別 | いいえ |
+| server と token が両方とも別 | いいえ |
+| 別の token で、server が app id を一度も確認していない（失効や打ち間違いなど） | いいえ |
+
+送らない物はそこに残し、コンソールとスーパーバイザーのログに、folder ごとに1回の起動で1度書きます。古い folder に送る物がある時、`start` は保存した id があっても server に id を尋ね、答えが来るまで記録と log は待ちます。尋ねる間隔は id が分からない時と同じで、server が戻ってから遅くとも1分後です。その回の起動で最初に確認された id だけを使います。
+
+- `start` は mark の server と token が一致する folder を使います。その token をまた使う時も同じですが、`joined` の folder は使わず、次の番号で新しく作ります。一致する folder が無い時も新しく作ります。
+- 記録は今の spool に新しい番号で移し、元の時刻を保ちます。新しい記録を先に送ります。`--spool-keep` と `--spool-max-mb` が適用され、収まる分の新しい segment から引き継ぎ、残りは空きができるまで待ちます。大きさの上限を超えると、ここで作った記録より先に引き継いだ記録を消します。
+  記録を全部引き継いだら、古い folder の `mark.json` に `"joined": true` を付け、そこには新しく書きません。未送信の記録が無かった folder はそのままです。`undelivered/` に取り分けた画像は古い folder に残ります。
+- log の行は古い folder の分を先に、今の分をその後に送るので、token を替えた後は今の log の到着が遅れることがあります。記録は古い log を待ちません。
+- 引き継ぎが中断すると次の start で続け、それによって二重には送りません。kill や停電の直前の1分に server が保存した記録は、間にいくつかの token を使い、古い spool の位置をもう尋ねられない場合、2回届くことがあります。
+- ほかの `start` が使っている folder は、その回の起動では触りません。読める mark の無い folder は使わず、その番号も使い直しません。
 - 新しい folder からの最初の log の batch は reset です（下を参照）。サーバーが持っている位置は、別の folder の、同じ名前かもしれないファイルの位置だからです。間に別の folder（別の binary の物も）が同じ token で送った後で前の folder に戻った時も同じで（`last-log-folder-….json` で分かります）、2つの log はその folder 自身の位置から続き、サーバーが確認した記録は送り直しません。
 - token はアプリごとに別の物にしてください。1つの token で2つの `start` が同時に送ると、サーバーが追うのは spool 1つと log の位置1つなので、どちらの `start` も、自分の分が置き換えられたと気づきます。1回目は、サーバーが知らなくなった分を送り直します（backup から戻した後と同じ）。2分以内にもう一度起きると、確認された物は確認されたままにし、`note` イベントで知らせ（1回の起動に1度）、log は自分の位置から、reset の batch で続けます。これは、そのしるしが続く間と、その後の1分（log は2分）だけです。だから、何度も送り続ける事はありません。残るのは、少しの記録が2回保存される事と、2つの log の長さが同じ時に、2つ目の `start` の起動から最大で約15秒の間の行がサーバーに無い場合がある事です。長さが同じ時は、両方が log の行を送っている間に heartbeat が2分間送られない場合も、サーバーに無い行が出る事があります。
 - 代わりに払う物：2分以内に2回、サーバーのデータが空になるか古い copy に戻ると、同じに見えます。その時、2回目に失われた分は埋まりません。サーバーが確認していた記録も、サーバーの古い位置から venue の位置までの log の行もです。`start` が後から自分で送る事はありません。log の行は、普段どおり `--log-keep` の日数だけ venue の disk に残ります。記録は残りません：確認された記録は、普段どおり segment ごと spool から削除されるので、まだあるのは、一番新しい segment か、確認されていない記録も入っている segment の分だけです。2回の間に PC が sleep した時や、時計が5秒より大きく合わせ直された時は、2回目も1回目と数えます。サーバーに無くて venue にまだある物は、送り直します。
 - `--log-dir` の下に folder を作れない時（disk がいっぱいの時など）は、その回の log は state directory に置きます。そこの `<binary>-<hash>/` かその中の `logs*` が link の時や、`<dir>` そのものより守りが弱い時（別のユーザーが作った物、`<dir>` に書き込めない人が書き込める物）も同じです（Linux と macOS。Windows では link の時だけ）。誰の物かを区別できない disk（FAT の USB メモリや network share）の `--log-dir` は、そのまま使えます。state directory にも置けない時は、`--no-disk` と同じようにメモリに持ちます。`start` はコンソールとスーパーバイザーのログにそう書き、`note` イベントでも知らせます。
 - state directory の folder は、持ち主だけが読めます。`--log-dir` の下では、アプリの log file を誰が読めるかは `start` を起動した時の umask で決まり、書き込めるのは持ち主だけです（disk がそれを表せる場合）。`spool/`、`mark.json`、`push-cursor.json`、`in-use.lock` は持ち主だけの物です。
-- 0.16.0 までの log folder（`<state dir>/<app id>/`、または `<dir>` の直下のファイル）はそのままです：読まず、送らず、消しません。
+- version 0.16.0 までの log folder（`<state dir>/<app id>/`、または `<dir>` の直下のファイル）はそのままです：読まず、送らず、消しません。`logs-local/` からも、`--no-disk` の時も引き継ぎません。
 
 `anchorbolt where` は、state directory の log folder を app id つきで一覧にします。
 
