@@ -544,9 +544,10 @@ anchorbolt-server token operator bind-oidc NAME \
 追加時と読み込み時は、同じ純粋な状態遷移の関数で確認します。
 
 - `enable` は先頭だけです。鍵を検証し、on、generation 0 にします。head からの rotation は、chain に一度も出ていない鍵を新しい head にして on にします。off から戻す場合も同じです。
-- shortcut は、以前の鍵が署名し、行き先が現在の head と完全に同じ rotation です。generation だけを上げ、head と on/off は変えません。reset がなければ、head 以外のどの過去の鍵からでも受け付けます。reset があれば、最新の reset 以降に head になった鍵、または、いずれかの reset が置き換えた直前の head に限ります。shortcut の検証時だけ、既出の鍵のリストを空にします。
+- shortcut は、以前の鍵が署名し、行き先が現在の head と完全に同じ rotation です。generation だけを上げ、head と on/off は変えません。reset がなければ、head 以外のどの過去の鍵からでも受け付けます。reset があれば、最新の reset 以降に head になった鍵、または、いずれかの reset が置き換えた直前の head に限ります。shortcut の検証時だけ、既出の鍵のリストを空にします。同じ head への shortcut は、以前の鍵ごとに1回だけです。2回目は、間に off があっても `shortcut_used` で断ります。head が変われば、もう1回作れます。
 - `off` は head の署名が必要です。head を保持して off にし、off 中でも更新できます。`reset` は空でない chain と未使用の鍵を必要とし、on にして最高 generation は保持します。
-- rotation と off の tenant id は chain と一致し、generation は chain 全体の最高値より大きく、2^32 未満でなければなりません。既出の鍵は `tenantKeyHash` 全体で比較します。理由コードのための確認に加え、必ず `verifyRotation` / `verifyOff` で検証します。off の期限と時計の確認は、追加時は現在時刻、読み込み時はその entry の `atMs` を使います。
+- rotation と off の tenant id は chain と一致し、generation は chain 全体の最高値より大きく、2^32 未満でなければなりません。1つの entry で上げられるのは1024までです（`generation_step_too_large`）。署名する側が使うのは最高値 + 1 か、サーバーを古いバックアップから戻した後ならそれより少し大きい値です。既出の鍵は `tenantKeyHash` 全体で比較します。理由コードのための確認に加え、必ず `verifyRotation` / `verifyOff` で検証します。off の期限と時計の確認は、追加時は現在時刻、読み込み時はその entry の `atMs` を使います。
+- chain の entry は、種類を問わず1024個までです。いっぱいになると、off も含めて以後の entry をすべて `chain_full` で断ります。それより多い entry を持つファイルは `unreadable` です。1024個の entry がそれぞれ1024ずつ上げても generation は 2^20 で、上限には遠く届きません。
 
 変更はコピー上で作り、ファイルを永続化してからメモリに反映します（POSIX では所有者だけが読み書きできます）。置換前に失敗すると `500 could_not_save` で、元のファイルとメモリを保持します。ディレクトリの flush が未対応（`EINVAL`、`ENOTSUP`、`EOPNOTSUPP`）なら、ほかの server registry と同様に受け入れます。それ以外で置換後にディレクトリの flush に失敗すると、メモリを disk に合わせて `500 not_confirmed` を返します。同じリクエストを再送すると flush をやり直し、成功してから応答します。ファイルがなければ `none`。読めない、JSON が不正、`v` が別の値や整数以外、entry の検証に失敗、のいずれかなら `unreadable` です。serve はファイル名を含むエラーを1行記録して起動し、ファイルには触れず、変更を `500 unreadable` で断ります。
 
@@ -554,13 +555,13 @@ anchorbolt-server token operator bind-oidc NAME \
 
 | Endpoint | 動作 |
 |---|---|
-| `GET /api/e2e` | viewer 以上のサインイン済み dashboard session。share link は不可。`state`（`none`、`on`、`off`、`unreadable`）、`canEnable`、分かっていれば `tenantId`、head があれば `head`（`keys`、16進数の `keyId`）、最高 `generation`、`chain`、`signInCheck: "not_checked"`を返します。 |
+| `GET /api/e2e` | viewer 以上のサインイン済み dashboard session。share link は不可。`state`（`none`、`on`、`off`、`unreadable`）、`canEnable`、分かっていれば `tenantId`、head があれば `head`（`keys`、16進数の `keyId`）、最高 `generation`、`chain`、`entriesUsed`、`entriesMax`、`signInCheck: "not_checked"` を返します。 |
 | `POST /api/e2e/enable` | body は `tenantId`、base64url の `keys`、必須の bool `deleteBefore`。id の不一致は `409 tenant_id_changed`、削除の `true` は `501 not_supported`。最初の有効化には preview が必要です（`403 not_available`）。on 中は head と同じ鍵なら `changed: false` で成功し、別の鍵なら `409 already_on`。off 中は同じ鍵でも `409 needs_statement` です。 |
 | `POST /api/e2e/statements` | body は base64url の `statement`。rotation または off として厳密に decode します。chain の最後の statement と同じ byte の再送は `changed: false` で成功します。 |
 
-両 POST は、全 app を見られる admin の `os-` session を必要とし、body を読む前に確認します。open mode は `403 sign_in_required`。サインイン済みの admin session なら、どれほど古くても、どの方法で作られていても、これらの変更ができます。成功時は GET の内容に `changed` を加え、エラー時は `error` と1文の `message` を返します。不正な入力は400、状態との衝突は409です。理由は `bad_keys`、`bad_statement`、`wrong_tenant`、`not_from_head`、`old_generation`、`generation_too_high`、`key_used_before`、`expired`、`bad_signature` などです。
+両 POST は、全 app を見られる admin の `os-` session を必要とし、body を読む前に確認します。open mode は `403 sign_in_required`。サインイン済みの admin session なら、どれほど古くても、どの方法で作られていても、これらの変更ができます。成功時は GET の内容に `changed` を加え、エラー時は `error` と1文の `message` を返します。不正な入力は400、状態との衝突は409です。理由は `bad_keys`、`bad_statement`、`wrong_tenant`、`not_from_head`、`old_generation`、`generation_step_too_large`、`generation_too_high`、`shortcut_used`、`chain_full`、`key_used_before`、`expired`、`bad_signature` などです。
 
-chain の表示は `type`、`atMs`、`by`、該当すれば `fromKeyId`、`toKeyId`、`generation` と、該当する `shortcut: true`、`unsigned: true`、`expiresMs` です。GET は statement の byte を返しません。`e2e-state-selftest` が状態遷移、読み込み、保存失敗を、`scripts/dev/e2e-state-smoke.sh` が実際の serve の API を確認します。selftest の `--make <dir> <tenantId>` は、smoke 用の固定 user key からの公開鍵と、現在時刻で有効な statement を書きます。
+chain の表示は `type`、`atMs`、`by`、該当すれば `fromKeyId`、`toKeyId`、`generation` と、該当する `shortcut: true`、`unsigned: true`、`expiresMs` です。`by` はオペレーター名なので、GET で返す相手は admin だけです。GET は statement の byte を返しません。`e2e-state-selftest` が状態遷移、読み込み、保存失敗を、`scripts/dev/e2e-state-smoke.sh` が実際の serve の API を確認します。selftest の `--make <dir> <tenantId>` は、source から build して開発する時だけの道具で、この smoke 用の公開鍵と statement を書きます。秘密鍵は固定で、誰でも知ることができます。使い続けるサーバーでは、この鍵を有効にしないでください。
 
 **方式。** 全部 hybrid で、従来の暗号と post-quantum の両方を使います。片方が破れても何も得られません。
 

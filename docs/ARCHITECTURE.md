@@ -1848,14 +1848,23 @@ The same pure transition checks each new entry and every entry on load:
   Before any reset, any earlier key qualifies. After resets, the signer must
   have become head at the newest reset or later, or be the head replaced by
   any reset. Verification uses an empty seen-key list only for shortcuts.
+  Each earlier key can make one shortcut to the same head; a second one gives
+  `shortcut_used`, also after an off. A new head allows one more.
 - `off` must be signed by the head. It keeps the head, turns state off and may
   be renewed while already off. `reset` requires a nonempty chain and unused
   keys; it turns state on and preserves the highest generation.
 - Every rotation and off must name this tenant and have generation strictly
-  above the whole chain's highest and below 2^32. Full `tenantKeyHash` values
+  above the whole chain's highest and below 2^32. One entry may raise it by at
+  most 1024 (`generation_step_too_large`). Signers use the highest generation
+  plus 1, or slightly more after the server was restored from an older backup.
+  Full `tenantKeyHash` values
   identify used keys. `verifyRotation` / `verifyOff` decide acceptance after
   the checks that give specific reason codes. Off's lifetime and clock checks
   use the request time, or the entry's own `atMs` when loading.
+- The chain holds at most 1024 entries of any type. A full chain refuses every
+  further entry with `chain_full`, an off included; a file with more entries is
+  `unreadable`. 1024 entries of 1024 generations each end at 2^20, far below
+  the last generation.
 
 A change is built in a copy and replaces memory after durable file replacement
 (owner-only on POSIX). If replacement fails, `500 could_not_save` leaves memory
@@ -1879,7 +1888,7 @@ operator and pairing code.
 
 | Endpoint | Behavior |
 |---|---|
-| `GET /api/e2e` | Any signed-in dashboard session, viewer and up; no share links. Returns `state` (`none`, `on`, `off`, `unreadable`), `canEnable`, available `tenantId`, optional `head` (`keys`, hex `keyId`), highest `generation`, `chain`, and `signInCheck: "not_checked"`. |
+| `GET /api/e2e` | Any signed-in dashboard session, viewer and up; no share links. Returns `state` (`none`, `on`, `off`, `unreadable`), `canEnable`, available `tenantId`, optional `head` (`keys`, hex `keyId`), highest `generation`, `chain`, `entriesUsed`, `entriesMax`, and `signInCheck: "not_checked"`. |
 | `POST /api/e2e/enable` | Body: `tenantId`, base64url `keys`, required boolean `deleteBefore`. A changed tenant id gives `409 tenant_id_changed`; `true` deletion gives `501 not_supported`. First enable requires preview (`403 not_available`). While on, the head's identical keys succeed with `changed: false`, other keys give `409 already_on`. While off, all enable requests require a signed rotation (`409 needs_statement`). |
 | `POST /api/e2e/statements` | Body: base64url `statement`, strictly decoded as rotation or off. Exact bytes of the last accepted statement succeed with `changed: false`. |
 
@@ -1889,15 +1898,18 @@ Any signed-in admin session, however old and however it was made, can make
 these changes. Success returns the GET body plus `changed`; errors
 return `error` and one plain `message`. Malformed input is 400, state conflicts
 are 409. Reasons include `bad_keys`, `bad_statement`, `wrong_tenant`,
-`not_from_head`, `old_generation`, `generation_too_high`, `key_used_before`,
+`not_from_head`, `old_generation`, `generation_step_too_large`,
+`generation_too_high`, `shortcut_used`, `chain_full`, `key_used_before`,
 `expired`, and `bad_signature`.
 
 Chain summaries expose `type`, `atMs`, `by`, `fromKeyId` when applicable,
 `toKeyId`, `generation`, and applicable `shortcut: true`, `unsigned: true`, or
-`expiresMs`. GET never returns statement bytes. `e2e-state-selftest` covers
+`expiresMs`. `by` is an operator name, so GET gives it to admins only. GET never
+returns statement bytes. `e2e-state-selftest` covers
 transitions, replay and failed saves; `scripts/dev/e2e-state-smoke.sh` exercises
-the API against serve. `--make <dir> <tenantId>` on the selftest writes the
-fixed-key public material and current statements used by that smoke.
+the API against serve. For development from source only, `--make <dir> <tenantId>`
+on the selftest writes that smoke's public keys and statements. Their private
+keys are fixed and public knowledge: never enable them on a server you keep.
 
 **Primitives.** Everything is hybrid: a classical and a post-quantum half, and
 breaking one of them gains nothing.
