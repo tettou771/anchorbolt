@@ -20,7 +20,8 @@ namespace cli {
 // UTF-8; the previous one comes back at exit. No-op elsewhere.
 void useUtf8Console();
 
-// Sorted ANCHORBOLT_TEST_ environment names, including empty values. Names
+// Sorted names of the test switches in the environment (ANCHORBOLT_TEST_* and
+// ANCHORBOLT_REBOOT_CMD), including empty values. Names
 // are limited to 64 ASCII letters, digits or underscores; others become '?'.
 std::vector<std::string> testSwitches();
 std::string testSwitchWarning(const std::vector<std::string>& names);

@@ -233,7 +233,7 @@ extern mutex g_appMcpTokenMutex;
 extern string g_appMcpToken;
 extern atomic<bool> g_appMcp401Logged;
 extern atomic<bool> g_mismatchSaid;
-extern string g_updateFailedAt;
+extern bool g_updateFailed;
 extern atomic<int> g_outputReaders;
 #ifdef _WIN32
 extern atomic<bool> g_sessionWindowQuitting;
@@ -337,6 +337,7 @@ constexpr int kRebootWaitSec = 120;     // reboot accepted but we are still runn
                                         // after this, it did not happen
 
 // StartUpdate.cpp
+string commitName(string out);
 string gitHash(const string& projectDir);
 string deriveProjectDir(const fs::path& runPath, const string& cwd);
 struct UpdateStart { bool ok; string text; };

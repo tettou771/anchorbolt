@@ -11,8 +11,10 @@ using namespace tc;
 namespace startimpl {
 
 // The absolute path: cmd.exe looks for a bare name in the current directory first.
+// /f: no program can hold the restart up, and a locked PC does not refuse it.
+// Other programs are closed without saving.
 string windowsRebootCommand(const string& directory) {
-    return "\"" + directory + "\\shutdown.exe\" /r /t 0";
+    return "\"" + directory + "\\shutdown.exe\" /r /f /t 0";
 }
 
 // Directory lookup failures are execution failures, not lack of support.
@@ -55,6 +57,14 @@ string rebootRefusal() {
     return "";
 }
 
+// Why the reboot command failed. By the exit code where that is enough: what
+// shutdown.exe says is in the language and code page of the PC.
+string rebootFailure(const string& cmd, int status, const string& out) {
+    // ERROR_MACHINE_LOCKED: "cannot be shut down without the force option".
+    if (status == 1271) return "Windows refused the restart because the PC is locked";
+    return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
+}
+
 // Run the reboot command. "" when it was accepted, else what it said.
 string runReboot() {
     string out;
@@ -79,7 +89,7 @@ string runReboot() {
             return "not permitted: the system lets this user reboot only from an active local session "
                    "(a desktop login on the machine itself): 'systemctl reboot' said: " + out;
 #endif
-    return "'" + cmd + "' failed" + (out.empty() ? string() : ": " + out);
+    return rebootFailure(cmd, status, out);
 }
 
 struct CommandChannel::Core {

@@ -275,6 +275,46 @@ else
     verify check; result FAIL "logs did not catch up within 60 s"
 fi
 
+log "3b. records go out while the supervision loop is held up"
+# start looks up the project's commit with git before it starts the app again.
+# This git waits as long as the file is there, and the loop with it.
+prior=$(app_pid)
+kill -TERM "$START_PID"; ab_wait_or_fail "$START_PID" 20; wait "$START_PID" 2>/dev/null; START_PID=
+mkdir -p "$T/shim"
+cat > "$T/shim/git" <<'EOF'
+#!/bin/sh
+[ -e "$SLOW_GIT" ] || exit 1
+echo $$ > "$SLOW_GIT.pid"
+i=0
+while [ -e "$SLOW_GIT" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 1; done
+exit 1
+EOF
+chmod +x "$T/shim/git"
+export SLOW_GIT=$T/slow-git
+PATH=$T/shim:$PATH start_venue --server "$URL" --token "$TOKEN"
+old=$(wait_app "$prior") || { result FAIL "precondition: no new app in 3b"; exit 1; }
+ab_wait_until 30 venue_live || { result FAIL "precondition: venue not live within 30 s in 3b"; exit 1; }
+kill -TERM "$SERVE_PID"; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null
+: > "$SLOW_GIT"
+ab_kill_pid KILL "$old"
+held_up() { [ -s "$SLOW_GIT.pid" ]; }
+ab_wait_until 20 held_up || { result FAIL "precondition: start did not look up the commit"; exit 1; }
+sleep 2   # the last attempt of the loop's own cycle has failed by now
+start_serve
+restart_event_stored() {
+    curl -s --max-time 5 "$URL/api/alert/smoke" |
+        jq -e --arg pid "$old" '[.alerts[] | select(.event == "restart" and (.text | contains("signal 9")))] | length > 0' >/dev/null
+}
+t0=$(now)
+if ab_wait_until 25 restart_event_stored; then
+    if [ "$(app_pid)" = "$old" ]; then result PASS "restart event sent after $(since "$t0")s while the loop is held up"
+    else result FAIL "3b: the app was started before the event came: nothing was tested"; fi
+else
+    result FAIL "restart event not sent within 25 s while the loop is held up"
+fi
+rm -f "$SLOW_GIT"
+wait_app "$old" >/dev/null || { result FAIL "3b: the app did not come back"; exit 1; }
+
 log "4. clean exit (SIGTERM) with the server frozen"
 kill -STOP "$SERVE_PID"
 FROZEN_AT=$SECONDS

@@ -272,23 +272,34 @@ string quotePath(const string& s) {
 #endif
 }
 
+// The first line of what git said, at most 63 bytes: it goes into every
+// heartbeat and into event texts.
+string commitName(string out) {
+    out.resize(min(out.size(), min(out.find_first_of("\r\n"), (size_t)63)));
+    while (!out.empty() && isspace((unsigned char)out.back())) out.pop_back();
+    return out;
+}
+
 // Current commit of the project (short hash), for the fleet dashboard —
 // "which app runs which version" at a glance. Empty if not a git checkout.
 string gitHash(const string& projectDir) {
     if (projectDir.empty()) return "";
+    string out;
 #ifdef _WIN32
-    string cmd = "git -C " + quotePath(projectDir) + " rev-parse --short HEAD 2>nul";
+    // In a hidden console of its own and with a limit: a child in the console
+    // of start waits without end when the window's host is gone, and this runs
+    // before every start of the app.
+    if (sysutil::runLimited("git -C " + quotePath(projectDir) + " rev-parse --short HEAD 2>nul", 5, out) != 0)
+        return "";
 #else
     string cmd = "git -C " + quotePath(projectDir) + " rev-parse --short HEAD 2>/dev/null";
-#endif
     FILE* f = popen(cmd.c_str(), "r");
     if (!f) return "";
     char buf[64] = {};
-    string out;
     if (fgets(buf, sizeof(buf), f)) out = buf;
     pclose(f);
-    while (!out.empty() && isspace((unsigned char)out.back())) out.pop_back();
-    return out;
+#endif
+    return commitName(out);
 }
 
 // The directory git/trusscli operate in: the ancestor above bin/ (trusscli
@@ -391,6 +402,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     lock_guard<mutex> lock(g_updateMutex);
                     if (g_updateWaitCancelled) {
                         eventLog("[update] cancelled by a Roll back before it began");
+                        queueSuperviseEvent("note", "the waiting update was cancelled by a Roll back before it began");
                         return;
                     }
                     bool restarts = g_updateWaitRestarts >= kUpdateWaitRestarts;
@@ -516,7 +528,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 if (same && rolledBack)
                     eventLog("[update] nothing new in the project (" + gitAfter +
                              "), but the binary was rolled back: building again");
-                else if (same && gitAfter != g_updateFailedAt) {
+                else if (same && g_updateFailed)
+                    eventLog("[update] nothing new in the project (" + gitAfter +
+                             "), but the last update failed: building again");
+                else if (same) {
                     eventLog("[update] already up to date (" + gitAfter +
                                      "); nothing to do, app keeps running");
                     return;
@@ -548,7 +563,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             }
         }
         if (ok) {
-            g_updateFailedAt.clear();
+            g_updateFailed = false;
             eventLog("[update] pipeline succeeded; restarting onto the new binary");
             lock_guard<mutex> lock(g_updateMutex);
             ++g_updateGeneration;
@@ -561,7 +576,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             g_updateVerify = true;
             g_restartRequested = true;
         } else {
-            g_updateFailedAt = gitHash(opt.projectDir);
+            g_updateFailed = true;
             restoreIfMissing();
         }
     };

@@ -367,6 +367,22 @@ else
 fi
 rm -f "$MARK"
 
+log "2a2. a restart asked for while the app is being started again"
+start_venue "$T/reboot-ok"
+old=$(app_pid)
+restarts_before=$(venue_log | grep -Fc 'remote restart requested; terminating app')
+check "2a2. kill the smoke's own app" ab_kill_pid KILL "$old"
+app_exit_seen() { venue_log | tail -5 | grep -Fq 'restarting app (#1)'; }
+check "2a2. the exit is seen" ab_wait_until 10 app_exit_seen
+r=$(cmd '{"action":"restart"}')
+check "2a2. restart accepted during the pause" jq -e '.ok == true' <<<"$r"
+new=$(wait_app "$old")
+sleep 5
+check "2a2. the app is started once" [ "$(app_pid)" = "$new" ]
+check "2a2. the new app is not stopped for it" \
+    [ "$(venue_log | grep -Fc 'remote restart requested; terminating app')" = "$restarts_before" ]
+stop_venue
+
 log "2b. reboot command fails"
 start_venue "$T/reboot-fail"
 old=$(app_pid)
@@ -1331,6 +1347,47 @@ else
     rm -f "$MARK" "$ENTRY_CONFIG"
 fi
 
+log "6f0. an app that keeps ending after a reboot that did not happen"
+mkdir -p "$T/short-app"
+cat > "$T/short-app/app" <<'SHORT'
+#!/bin/sh
+echo $$ > "$APP_PIDFILE"
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
+if [ -e "$SHORT_RUNS" ]; then echo run >> "$SHORT_RUNS"; exit 3; fi
+exec sleep 600
+SHORT
+chmod +x "$T/short-app/app"
+export SHORT_RUNS=$T/short-runs
+SHORT_TEXT='the app ended 3 times within 10 s after a reboot that did not happen; it is started again every 30 s until it runs longer'
+short_state() { curl -sf --max-time 2 "$URL/api/apps" | jq -e '.[] | select(.id == "smoke-short") | .live == true' >/dev/null; }
+short_cmd() { curl -s --max-time 60 -H 'Content-Type: application/json' -d "$1" "$URL/api/command/smoke-short"; }
+short_notes() {
+    curl -sf --max-time 2 "$URL/api/alert/smoke-short" |
+        jq -e --arg text "$SHORT_TEXT" '[.alerts[] | select(.event == "note" and .text == $text)] | length == 1' >/dev/null
+}
+short_count() { [ "$(wc -l < "$SHORT_RUNS" 2>/dev/null)" -ge "$1" ]; }
+SHORT_TOKEN=$("$SBIN" token agent new smoke-short --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+rm -f "$T/app.pid"
+ANCHORBOLT_REBOOT_CMD=true ANCHORBOLT_TEST_REBOOT_WAIT_SEC=2 "$BIN" start -p "$T/short-app/app" --log-dir "$VLOG" \
+    --watchdog-timeout 3 --port "$MCP_PORT" --server "$URL" --token "$SHORT_TOKEN" --no-screenshots >> "$T/start.log" 2>&1 &
+START_PID=$!; ab_track_pid "$START_PID"
+check "6f0. venue connects" ab_wait_until 30 short_state
+: > "$SHORT_RUNS"
+r=$(short_cmd '{"action":"reboot"}')
+check "6f0. reboot accepted" jq -e '.ok == true' <<<"$r"
+check "6f0. started again three times at the usual pace" ab_wait_until 25 short_count 3
+check "6f0. one note" ab_wait_until 8 short_notes
+sleep 6
+check "6f0. no fourth start in the longer pause" [ "$(wc -l < "$SHORT_RUNS")" -eq 3 ]
+rm -f "$SHORT_RUNS"   # from now on it runs
+old=$(app_pid)
+r=$(short_cmd '{"action":"restart"}')
+check "6f0. restart accepted in the longer pause" jq -e '.ok == true' <<<"$r"
+short_new() { [ "$(app_pid)" != "$old" ] && kill -0 "$(app_pid)" 2>/dev/null; }
+check "6f0. a restart does not wait for the pause" ab_wait_until 5 short_new
+check "6f0. still one note" short_notes
+stop_venue
+
 log "6f. update during reboot wait, and reboot during update"
 printf '%s\n' '{"noScreenshots":true,"update":["sleep 10"]}' > "$ENTRY_CONFIG"
 : > "$T/start.log"
@@ -2000,6 +2057,8 @@ except (StopIteration, AssertionError):
     check "6h2. manual rollback cancels the waiting update" ab_wait_until 5 rollback_cancelled
     check "6h2. manual rollback old binary healthy after cancelling" ab_wait_until 12 rollback_healthy
     check "6h2. cancelled update ran no step" test ! -e "$ROLL_PROJECT/second-step"
+    check "6h2. cancelled update sends a note" ab_wait_until 8 rollback_event note \
+        'the waiting update was cancelled by a Roll back before it began' 1
     check "6h2. manual rollback leaves the old binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
     r=$(cmd '{"action":"update"}')
     check "6h2. an update after the cancelled one is accepted" jq -e '.ok == true' <<<"$r"
@@ -2167,6 +2226,7 @@ else
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >> trusscli-ran
+if [ "$1" = build ] && [ -e "$FAIL_BUILD" ]; then touch "$HIDE_COMMIT"; exit 1; fi
 if [ "$1" = build ]; then
     rm -f bin/app
     cp next-app bin/app
@@ -2174,7 +2234,11 @@ if [ "$1" = build ]; then
     touch build-ran
 fi
 DEFAULTCLI
-    chmod +x "$T/default-tools/trusscli"
+    # The real git, but the commit cannot be looked up while the file is there.
+    printf '#!/bin/sh\ncase " $* " in *" rev-parse "*) [ ! -e "$HIDE_COMMIT" ] || exit 1 ;; esac\nexec "%s" "$@"\n' \
+        "$(command -v git)" > "$T/default-tools/git"
+    chmod +x "$T/default-tools/trusscli" "$T/default-tools/git"
+    export FAIL_BUILD=$T/fail-build HIDE_COMMIT=$T/hide-commit
     jq -n --arg wrapper "$ROLL_PROJECT/run-child" --arg fake "$T/app/mcpapp" \
         --arg project "$ROLL_PROJECT" \
         '{args:["--noprofile","--norc",$wrapper,$fake,$project]}' > "$ROLL_PROJECT/anchorbolt.json"
@@ -2280,6 +2344,22 @@ DEFAULTCLI
     check "6h2. a finished update ends the rebuilding" ab_wait_until 8 default_skipped_again
     check "6h2. already up to date again builds nothing" test ! -e "$ROLL_PROJECT/build-ran"
     check "6h2. already up to date again keeps pid" [ "$(app_pid)" = "$old" ]
+
+    # A build that failed is tried again, also when its commit is not known.
+    check "6h2. default remote advances to a failing build" default_advance failing
+    : > "$FAIL_BUILD"
+    r=$(cmd '{"action":"update"}')
+    default_failed() { [ "$(first_log_count '[update] update FAILED (exit 1): trusscli build')" = 1 ]; }
+    check "6h2. failing default build fails" ab_wait_until 10 default_failed
+    check "6h2. the commit was hidden when it failed" test -e "$HIDE_COMMIT"
+    sleep 1
+    rm -f "$FAIL_BUILD" "$HIDE_COMMIT"
+    FAILED_AGAIN='but the last update failed: building again'
+    again_before=$(first_log_count "$FAILED_AGAIN")
+    r=$(cmd '{"action":"update"}')
+    check "6h2. update after a failed one builds with nothing new" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. it says why" [ "$(first_log_count "$FAILED_AGAIN")" = "$((again_before + 1))" ]
+    check "6h2. update after a failed one verified" ab_wait_until 15 rollback_event update 'update verified:' 5
     stop_venue
     ROLL_PROJECT=$DEFAULT_SOURCE
 fi

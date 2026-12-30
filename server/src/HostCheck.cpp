@@ -252,6 +252,11 @@ int cmdSelftest(const vector<string>&) {
         check("no switches has no warning", cli::testSwitchWarning({}).empty());
         check("test switch warning lists names", cli::testSwitchWarning({"A", "B"}) ==
               "test switches are set in the environment (not for normal use): A, B");
+        TestSwitch reboot("ANCHORBOLT_REBOOT_CMD"), other("ANCHORBOLT_REBOOT_CMDX");
+        check("set reboot command and a longer name", reboot.set(value) == 0 && other.set(value) == 0);
+        switches = cli::testSwitches();
+        check("reboot command is listed", find(switches.begin(), switches.end(), reboot.name) != switches.end());
+        check("longer name is not listed", find(switches.begin(), switches.end(), other.name) == switches.end());
         TestSwitch odd("ANCHORBOLT_TEST_ZZ_SELFTEST-" + string(80, 'X'));
         check("set test switch with long name", odd.set(value) == 0);
         switches = cli::testSwitches();

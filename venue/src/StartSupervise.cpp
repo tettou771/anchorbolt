@@ -67,6 +67,7 @@ enum class RestartCause {
 struct RestartReason {
     RestartCause cause;
     string text;
+    bool appEnded() const { return cause == RestartCause::EndedBySignal || cause == RestartCause::ExitedByItself; }
 };
 
 RestartReason makeRestartReason(RestartCause cause, const string& how = "",
@@ -90,6 +91,12 @@ RestartReason makeRestartReason(RestartCause cause, const string& how = "",
 constexpr array<int, 1> kRestartWaitSec{2};
 constexpr int kForkRetrySec = 5;   // before another try when the app could not be forked
 
+// After a reboot that did not happen the shutdown may still be pending: a
+// person has to decide at the screen of a program that holds it up. An app
+// that ends this soon this often is then started at a slower pace, until a
+// run lasts longer.
+constexpr int kAfterRebootShortSec = 10, kAfterRebootShortRuns = 3, kAfterRebootWaitSec = 30;
+
 int restartWaitSec(int restarts) {   // counted from 1
     return kRestartWaitSec[min((size_t)(restarts - 1), kRestartWaitSec.size() - 1)];
 }
@@ -101,6 +108,8 @@ struct SuperviseState {
     string& pruneDay;
     int restarts = 0;
     uint64_t rollbackFailureGeneration = 0;
+    bool afterFailedReboot = false;   // no longer run of the app since
+    int shortRuns = 0;                // in a row, counted only then
     // The stop event, once. Recorded (spooled with fsync) and on its way to
     // the server BEFORE the app is stopped and the sinks are flushed: an OS
     // that ends the process part-way through the stop path still finds it.
@@ -170,10 +179,20 @@ struct SuperviseState {
 
     void restart(const optional<RestartReason>& reason) {
         ++restarts;
-        const int waitSec = restartWaitSec(restarts);
+        const bool slow = afterFailedReboot && shortRuns >= kAfterRebootShortRuns && reason && reason->appEnded();
+        const int waitSec = slow ? kAfterRebootWaitSec : restartWaitSec(restarts);
+        if (slow && shortRuns == kAfterRebootShortRuns) {
+            string msg = "the app ended " + to_string(shortRuns) + " times within " +
+                         to_string(kAfterRebootShortSec) + " s after a reboot that did not happen; it is started again every " +
+                         to_string(waitSec) + " s until it runs longer";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+            if (in.push) in.push->alert("note", msg);
+        }
         logNotice("anchorbolt") << "restarting app (#" << restarts << ") in " << waitSec << "s";
         eventLog("restarting app (#" + to_string(restarts) + ")");
-        waitWithInbox(waitSec);
+        // What an operator asks for does not wait for the slower pace.
+        waitWithInbox(waitSec, [&] { return slow && (g_restartRequested || g_rebootRequested); });
         if (!g_stop)
             if (StopReason r = systemGoingDown(); r != kStopUnknown) requestStop(r);
         // Fire only if we are actually going to respawn — if g_stop arrived
@@ -240,6 +259,20 @@ struct AppRun {
             state.waitWithInbox(0.1);
             return LaunchResult::Retry;
         }
+        // Nothing to start while a build has the binary away: no preparation
+        // either. The build may put a new one there before it is over.
+        bool away;
+        {
+            lock_guard<mutex> lock(g_updateMutex);
+            away = g_updateBinaryAway;
+        }
+        if (error_code ec; away && !fs::exists(opt.runPath, ec)) {
+            string msg = "app not started while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
+            logWarning("anchorbolt") << msg;
+            eventLog(msg);
+            state.waitWithInbox(kForkRetrySec);
+            return LaunchResult::Retry;
+        }
 #endif
         // The app's log for this run (a daily file, or none with --no-disk).
         string logFile = g_store->appLogTarget();
@@ -277,14 +310,17 @@ struct AppRun {
 #endif
         // Claim the check for this spawn. No file work under the state lock.
 #ifdef _WIN32
-        bool binaryAway;
+        bool building;   // an update has or had the binary away for its build
 #endif
         {
             lock_guard<mutex> lock(g_updateMutex);
             audit = g_updateVerify.exchange(false);
+            // This start is the restart that was asked for until now (whoever
+            // asks has put the binary in place before).
+            g_restartRequested = false;
             generation = g_updateGeneration;
 #ifdef _WIN32
-            binaryAway = g_updateBinaryAway;
+            building = g_updateBinaryAway;
 #endif
         }
         if (g_stop) return LaunchResult::StopAsked;
@@ -302,7 +338,7 @@ struct AppRun {
                 return LaunchResult::StopAsked;
             }
             // An update has the binary away for its build: not a bad path.
-            if (binaryAway) {
+            if (building) {
                 string msg = "app failed to launch while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
                 logWarning("anchorbolt") << msg;
                 eventLog(msg);
@@ -731,6 +767,23 @@ struct AppRun {
         }
         state.fireEvent("stop", "reboot requested by " + by + ": app stopped, rebooting the machine");
         if (in.push) in.push->deliverNow(kRebootDeliverSec);
+#ifdef _WIN32
+        // The app is down, so nothing is left to do before the others.
+        bool last = askToBeToldOfShutdown(kShutdownToldLast);
+        eventLog(last ? "asked Windows to tell this supervisor last of the shutdown"
+                      : "could not ask Windows to tell this supervisor last of the shutdown (error " +
+                            to_string(GetLastError()) + ")");
+        struct ToldFirstAgain {
+            ~ToldFirstAgain() {
+                if (g_stop || askToBeToldOfShutdown(kShutdownToldFirst)) return;
+                DWORD error = GetLastError();
+                string msg = "could not ask Windows to tell this supervisor first of a shutdown again (error " +
+                             to_string(error) + "): at the next one Windows may end the app before this supervisor";
+                logWarning("anchorbolt") << msg;
+                eventLog(msg);
+            }
+        } toldFirstAgain;
+#endif
         string fail = runReboot();
         if (fail.empty()) {
             logNotice("anchorbolt") << "reboot command accepted; waiting for the system to stop us";
@@ -748,6 +801,14 @@ struct AppRun {
             state.waitWithInbox(waitSec);
             if (g_stop) return true;
             fail = "the machine did not go down within " + to_string(waitSec) + " s";
+            state.afterFailedReboot = true;
+            state.shortRuns = 0;
+#ifdef _WIN32
+            // Told last, we were not asked about a shutdown that another
+            // program held up, nor told of its end. SM_SHUTTINGDOWN then says
+            // nothing until the next query, as after a cancel we heard of.
+            g_sessionEndCancelled = true;
+#endif
         } else if (in.channel) {
             in.channel->reply(cmdId, false, "reboot failed: " + fail + "; restarting the app");
         }
@@ -879,6 +940,12 @@ SuperviseResult superviseApp(SuperviseInputs& in) {
         if (run.stopForShutdown(end)) break;
         if (end == RunEnd::Reboot && run.reboot()) break;
         run.rollbackUpdate();
+        if (state.afterFailedReboot && end != RunEnd::Reboot) {
+            if (chrono::steady_clock::now() - run.bootAt >= chrono::seconds(kAfterRebootShortSec))
+                state.afterFailedReboot = false;
+            else if (run.restartReason && run.restartReason->appEnded())
+                ++state.shortRuns;
+        }
         state.restart(run.restartReason);
     }
     state.recordStop();

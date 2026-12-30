@@ -1135,7 +1135,7 @@ An app without a health endpoint that ends by itself sooner than the boot grace
 
 An update asked for while a first-run check is open waits for its result before it
 makes a backup; the command's answer says so. Roll back and reboot work during the
-wait; a Roll back during the wait cancels the waiting update. After a
+wait; a Roll back during the wait cancels the waiting update, with a `note` event. After a
 restore that failed it does not wait: the backup stays as it is, and the update runs.
 It also goes on that way, with a `note` event, when the check is still open after 3
 restarts, or after 10 minutes or twice the boot grace, whichever is longer. On Windows
@@ -1150,8 +1150,8 @@ tries again every 5 s until the build is over.
 Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app, its binary or the backup (pressing Update
 "just in case" is free, and Roll back still goes to the older binary); and a
-failed attempt remembers the commit it failed at, so a retry on the same commit
-runs fully instead of being skipped. After a rollback, by hand or by the first-run
+failed attempt is remembered, so the next Update runs fully instead of being skipped
+even when nothing is new. After a rollback, by hand or by the first-run
 check, the next Update builds even when nothing is new, until `start` ends or an update
 has finished: a Roll back is not kept against the next Update, which installs the
 project's current commit again. The agent reports the project's git commit
@@ -1179,7 +1179,7 @@ Otherwise it stops the app the usual way, flushes the record spool to disk,
 records the event `reboot requested by <operator>` (as a `stop` event, so the
 offline that follows is the quiet kind) and gives the server up to 3 s to
 confirm it, then runs the reboot command — `systemctl reboot` on Linux,
-`shutdown /r /t 0` on Windows.
+`shutdown /r /f /t 0` on Windows.
 If the command fails, the reply carries its output (`not permitted: ...` when Linux
 refused it), an `alert` event records it, and the app is started again. The same
 happens when the command has not finished after 20 s (on Linux this needs the `timeout` tool), or succeeds but the
@@ -1187,6 +1187,31 @@ system has not stopped the supervisor 120 s later. The heartbeat's
 `venue.caps.reboot` says whether the platform has a reboot command and the operator
 of the machine has not refused it; the dashboard shows the button only
 then and only when the server sends `reboot`.
+
+When the app is back after a reboot that did not happen and then ends 3 times within
+10 s, it is started again every 30 s until it runs longer, on every platform: the
+shutdown may still be pending. A `note` event says so once, and a restart or reboot
+that is asked for does not wait.
+
+**On Windows the reboot is forced** (`/f`): other programs on that machine are closed
+without saving, and unsaved work in them is lost. The dashboard says so before it asks.
+A program that holds a shutdown up does not stop it, and neither does a locked screen
+(seen on Windows 11, with `start` in a console window and in Windows Terminal). The app
+itself is stopped before, as on every platform.
+
+What can still keep the machine up: the user that runs `start` may not shut the system
+down, or Windows does not carry the restart out. The `alert` then says what the command
+said (`Windows refused the restart because the PC is locked` if it comes to that). For
+the second case the supervisor asks, once the app is down, to be told last of this
+shutdown, so that it is still there to start the app again after 120 s. That works for a
+`start` from Task Scheduler and in a classic console window, whose window may be gone
+then. In Windows Terminal `start` ends with the tab as soon as the shutdown begins
+(`stop … console closed`); the reboot goes on without it, but if there is none, the app
+stays down until `start` is started again. For a PC that nobody attends, start it by
+Task Scheduler ([its settings](#shutdown-per-platform), at the end of that section).
+
+Whether a machine has rebooted is best read from its uptime or from `start` coming back:
+the Windows System log does not always have an entry 1074 for a forced restart.
 
 **Afterwards.** Whether the app runs again after the reboot depends on how the
 machine is set up to start it; that is up to whoever administers it, and `start`
@@ -2876,6 +2901,8 @@ stopped (`stop … system shutdown`, about a second after the shutdown began;
 seen on Windows 11), and nothing starts it again until the next sign-in or
 start of whatever launches it. After cancelling a shutdown, start the venue
 again, or sign out and in again if a sign-in task starts it.
+For a remote reboot the order is the other way round (*Remote reboot*), but only for
+the `start` that was asked: other venues on the same machine are told first as always.
 
 Not verified: Restart Manager during a real install (the row above is what the
 code does), Task Scheduler's 3-day limit, and shutdown on macOS and on a real

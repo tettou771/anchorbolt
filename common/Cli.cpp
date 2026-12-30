@@ -60,14 +60,18 @@ void useUtf8Console() {
 vector<string> testSwitches() {
     vector<string> names;
     auto add = [&](const auto* entry) {
-        const char prefix[] = "ANCHORBOLT_TEST_";
-        for (size_t i = 0; i < sizeof(prefix) - 1; ++i) {
-            auto c = entry[i];
+        auto begins = [&](const string& text) {
+            for (size_t i = 0; i < text.size(); ++i) {
+                auto c = entry[i];
 #ifdef _WIN32
-            if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+                if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
 #endif
-            if (c != prefix[i]) return;
-        }
+                if (c != text[i]) return false;
+            }
+            return true;
+        };
+        // The reboot command's test hook has a name of its own.
+        if (!begins("ANCHORBOLT_TEST_") && !begins("ANCHORBOLT_REBOOT_CMD=")) return;
         string name;
         for (size_t i = 0; entry[i] && entry[i] != '=' && i < 64; ++i) {
             auto c = entry[i];

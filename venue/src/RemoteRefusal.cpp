@@ -188,6 +188,12 @@ string refusalNote(const StartOptions& opt) {
 // Invoked by deny-selftest, which CI runs on Linux, macOS and Windows.
 static int updateFirstRunSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
     int skipped = 0;
+    for (const auto& [said, name] : vector<pair<string, string>>{
+             {"", ""}, {"1a2b3c4\n", "1a2b3c4"}, {"1a2b3c4\r\n", "1a2b3c4"}, {"1a2b3c4 \t\n", "1a2b3c4"},
+             {"1a2b3c4\nsecond\nthird\n", "1a2b3c4"}, {"\nsecond\n", ""},
+             {string(63, 'a') + "\n", string(63, 'a')}, {string(70000, 'b'), string(63, 'b')},
+             {string(62, 'c') + "  \n", string(62, 'c')}})
+        expect("commit name is one short line (" + to_string(said.size()) + " bytes)", commitName(said) == name);
     for (int grace : {0, 20, 120, 299, 300, 301, 600, 2147483647})
         expect("update wait seconds for grace " + to_string(grace),
             updateWaitSec(grace) == (grace <= 300 ? 600 : 2 * int64_t(grace)));
@@ -763,9 +769,31 @@ int cmdDenySelftest(const vector<string>&) {
     check(appArgs, Json::array(), "app args");
     expect("app args preserved", appArgs.appArgs == vector<string>{"--deny-call"});
     expect("Windows reboot command", windowsRebootCommand("C:\\Windows\\System32") ==
-           "\"C:\\Windows\\System32\\shutdown.exe\" /r /t 0");
+           "\"C:\\Windows\\System32\\shutdown.exe\" /r /f /t 0");
+    expect("reboot failure of a locked PC goes by the exit code", rebootFailure("cmd", 1271, "\x83\x52(1271)") ==
+           "Windows refused the restart because the PC is locked");
+    expect("other reboot failure says what the command said", rebootFailure("cmd", 5, "Access is denied.(5)") ==
+           "'cmd' failed: Access is denied.(5)" && rebootFailure("cmd", 1, "") == "'cmd' failed");
     expect("Windows reboot command with space", windowsRebootCommand("C:\\Windows Dir\\System32") ==
-           "\"C:\\Windows Dir\\System32\\shutdown.exe\" /r /t 0");
+           "\"C:\\Windows Dir\\System32\\shutdown.exe\" /r /f /t 0");
+
+#ifdef _WIN32
+    {
+        DWORD before = 0, beforeFlags = 0, level = 0, flags = 0;
+        expect("shutdown level is readable", GetProcessShutdownParameters(&before, &beforeFlags) != 0);
+        for (DWORD wanted : {kShutdownToldLast, kShutdownToldFirst, kShutdownToldLast})
+            expect("shutdown level can change while running " + to_string(wanted),
+                askToBeToldOfShutdown(wanted) && GetProcessShutdownParameters(&level, &flags) &&
+                level == wanted && flags == SHUTDOWN_NORETRY);
+        // Other applications are at 0x280.
+        expect("shutdown levels lie on both sides of the default",
+            kShutdownToldLast >= 0x100 && kShutdownToldLast < 0x280 && kShutdownToldFirst > 0x280 && kShutdownToldFirst <= 0x3FF);
+        SetProcessShutdownParameters(before, beforeFlags);
+    }
+#else
+    skipped += 5;
+    cout << "SKIP 5 shutdown order (Windows only)" << endl;
+#endif
 
     struct TempDir {
         fs::path path;
@@ -805,7 +833,7 @@ int cmdDenySelftest(const vector<string>&) {
             fs::path exe = command.starts_with('"') && end != string::npos
                 ? fs::u8path(command.substr(1, end - 1)) : fs::path();
             bool valid = error.empty() && exe.is_absolute() && fs::is_regular_file(exe) &&
-                         exe.filename() == "shutdown.exe" && command.substr(end + 1) == " /r /t 0";
+                         exe.filename() == "shutdown.exe" && command.substr(end + 1) == " /r /f /t 0";
             expect("Windows default reboot names an existing absolute file", valid);
             if (!valid) throw runtime_error("invalid default reboot command");
             // Only the quoted executable is reused; no reboot arguments can

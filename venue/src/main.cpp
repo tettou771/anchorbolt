@@ -160,7 +160,7 @@ static void printHelp(bool verbose) {
         "                     'denyReboot'). Without it an operator can reboot the machine.\n"
         "                     Whether the app runs again afterwards depends on how the machine\n"
         "                     starts it (see 'anchorbolt autostart'). Linux: systemctl reboot;\n"
-        "                     Windows: shutdown /r /t 0; macOS: not supported.\n"
+        "                     Windows: shutdown /r /f /t 0; macOS: not supported.\n"
         "                     The system must allow this user to reboot.\n"
         "                     Remote restarts are taken at most once per 60 s.\n"
         "  --deny-call        refuse every app tool call from the fleet server: the dashboard\n"

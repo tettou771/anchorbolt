@@ -416,7 +416,7 @@ string configTemplate() {
         "  // \"denyUpdate\": false,\n"
         "  // Without denyReboot an operator can reboot the machine. Whether the app runs again\n"
         "  // afterwards depends on how the machine starts it (see 'anchorbolt autostart').\n"
-        "  // Linux: systemctl reboot; Windows: shutdown /r /t 0; macOS: not supported.\n"
+        "  // Linux: systemctl reboot; Windows: shutdown /r /f /t 0; macOS: not supported.\n"
         "  // The system must allow this user to reboot. Set denyReboot true to refuse it.\n"
         "  // \"denyReboot\": false,\n"
         "  // Refuse every fleet app tool call: console, Screenshot, live mouse/keys and\n"

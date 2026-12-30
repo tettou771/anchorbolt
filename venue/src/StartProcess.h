@@ -98,6 +98,19 @@ struct ProcExit {
 };
 bool pollExit(Proc& p, ProcExit& exit);
 void terminateApp(Proc& p);
+
+#ifdef _WIN32
+// At a shutdown Windows tells the programs from the highest level down
+// (applications: 0x100-0x3FF, 0x280 by default).
+// First: we hear of it before the app we supervise does, so the stop is
+// recorded and the app is closed by us, not ended under us.
+// Last: for a remote reboot, once the app is down. A program that holds the
+// shutdown up is asked while we still run, so when it is cancelled the app
+// can be started again.
+constexpr DWORD kShutdownToldFirst = 0x3FF;
+constexpr DWORD kShutdownToldLast = 0x100;
+bool askToBeToldOfShutdown(DWORD level);
+#endif
 void closeProc(Proc& p);
 
 } // namespace startimpl
