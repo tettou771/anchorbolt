@@ -49,17 +49,35 @@ jobs:
           ref: main
           path: trussc
 
+      # Cache downloads by apt's content list; apt still chooses what to install.
+      - name: 'Linux packages: list'
+        id: apt
+        if: runner.os == 'Linux'
+        run: bash scripts/dev/ci-apt.sh plan "$HOME/apt-debs"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: apt-cache
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        with:
+          path: ~/apt-debs
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
+
+      - name: 'Linux packages: fetch'
+        if: runner.os == 'Linux'
+        run: bash scripts/dev/ci-apt.sh fetch "$HOME/apt-debs"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: ~/apt-debs
+          key: ${{ steps.apt.outputs.key }}
+
       - name: Linux dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libgl1-mesa-dev \
-            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-            libasound2-dev libgtk-3-dev libcurl4-openssl-dev \
-            libfontconfig-dev libjpeg-turbo8-dev pkg-config \
-            libavcodec-dev libavformat-dev libswscale-dev libavutil-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
+        run: bash scripts/dev/ci-apt.sh install "$HOME/apt-debs" build
 
       # The dashboard's vendored crypto bundle is the file that was reviewed.
       - name: Vendored bundle SHA-256
@@ -404,23 +422,29 @@ jobs:
         with:
           name: linux-binaries
 
+      - name: 'Linux packages: list'
+        id: apt
+        run: bash scripts/dev/ci-apt.sh plan "$HOME/apt-debs"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: apt-cache
+        continue-on-error: true
+        with:
+          path: ~/apt-debs
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
+
       # The binaries link GTK, GStreamer and FFmpeg: the build's packages.
       # liblz4 (records compression), inotify-tools (remote-desktop),
       # Xvfb and Mesa (real-app).
       - name: Dependencies
         run: |
           chmod +x venue/bin/anchorbolt server/bin/anchorbolt-server
-          sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-dev libx11-dev libxrandr-dev \
-            libxinerama-dev libxcursor-dev libxi-dev libasound2-dev libgtk-3-dev \
-            libcurl4-openssl-dev libfontconfig-dev libjpeg-turbo8-dev \
-            libavcodec-dev libavformat-dev libswscale-dev libavutil-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            jq curl liblz4-1 inotify-tools iproute2 procps tzdata
+          sets=(smoke)
           if [[ ${{ matrix.smoke }} == real-app ]]; then
-            sudo apt-get install -y build-essential cmake pkg-config xvfb \
-              libgl1-mesa-dri mesa-utils
+            sets+=(real-app)
           fi
+          bash scripts/dev/ci-apt.sh install "$HOME/apt-debs" "${sets[@]}"
           venue/bin/anchorbolt --version
           server/bin/anchorbolt-server --version
 
