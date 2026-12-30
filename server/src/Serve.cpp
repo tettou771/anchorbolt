@@ -429,6 +429,15 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
                 return false;
             }
         }
+        else if (a == "--e2e-preview") { opt.e2ePreview = true; }
+        else if (a == "--e2e-tenant-id") {
+            auto v = next("--e2e-tenant-id"); if (!v) return false;
+            if (!e2estate::validTenantId(*v)) {
+                cerr << "anchorbolt-server serve: --e2e-tenant-id needs 1 to 64 characters of a-z, 0-9 or -" << endl;
+                return false;
+            }
+            opt.e2eTenantId = *v;
+        }
         else if (a == "--open")              { opt.open = true; }
         else if (a == "--require-auth")      { requireAuth = true; }
         else if (a == "--public-url") {
@@ -748,7 +757,9 @@ int cmdServe(const vector<string>& args) {
             << " (--offline-after " << opt.offlineAfterSec << ")";
     }
     int backlog = listenBacklog(opt.threads, opt.httpQueueSize, opt.maxHeldPolls);
-    mountRoutes(svr, routes, opt, dataDir, oidcClient);
+    auto e2eState = make_shared<e2estate::Store>(dataDir, opt.e2ePreview, opt.e2eTenantId);
+    e2eState->announce();
+    mountRoutes(svr, routes, opt, dataDir, oidcClient, nullptr, e2eState);
     auto problems = httpauth::routeProblems(routes.seen());
     if (!problems.empty()) {
         for (const auto& problem : problems) cerr << problem << endl;

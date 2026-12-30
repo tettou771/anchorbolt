@@ -16,7 +16,7 @@
 #include "common/FileUtil.h"
 
 // Token management. Registries live under the data dir's config/ (human-set,
-// kept on cleanup) and state/ (machine-made, safe to wipe).
+// kept on cleanup) and state/ (machine-made; keep state/e2e/ in backups).
 //
 //   config/apps.json       {app-id: {token: hash, group?, hidden?, description?,
 //                                     scheduledHours?}}

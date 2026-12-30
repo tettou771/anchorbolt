@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ServeE2E.h"
+
 // Types, constants and shared state of `anchorbolt-server serve`, for the
 // files that make up serve. The globals are defined in Serve.cpp.
 
@@ -96,6 +98,8 @@ struct ServeOptions {
                                   // stored only (one summary per resend burst)
     int    messagesPerMin = kDefaultMessagesPerMin;  // venue alert/note storage cap; 0 = no limit
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
+    bool e2ePreview = false;
+    string e2eTenantId;
     bool   open = false;       // anonymous dashboard access while no operators exist
     string publicUrl;         // --public-url: our own address (OAuth); empty = per request
     oidc::Config oidcConfig;
@@ -897,7 +901,8 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f);
 void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                  const ServeOptions& opt, const fs::path& dataDir,
                  shared_ptr<oidc::Client> oidcClient = {},
-                 const atomic<bool>* precheck = nullptr);
+                 const atomic<bool>* precheck = nullptr,
+                 shared_ptr<e2estate::Store> e2eState = {});
 
 
 // Defined in ServeNotify.cpp.

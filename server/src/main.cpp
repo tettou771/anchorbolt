@@ -17,6 +17,7 @@
 #include "RecordGaps.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
+#include "ServeE2E.h"
 #include "Token.h"
 #include "common/Cli.h"
 #include "common/Proto.h"
@@ -168,6 +169,9 @@ static void printHelp(bool verbose) {
         "                     Default: all. Others are refused here with a message and\n"
         "                     the dashboard hides them. E.g. a shared hosting box:\n"
         "                     --allow-commands restart (no live)\n"
+        "  --e2e-preview      allow first enable of tenant E2E state on disposable servers.\n"
+        "                     Venues do not encrypt yet.\n"
+        "  --e2e-tenant-id <id>  1..64 a-z, 0-9 or -; the saved chain takes precedence.\n"
         "\n"
         "  OpenID Connect sign-in (requires an https --public-url):\n"
         "  --oidc-issuer <url>   https issuer identifier; paired with --oidc-client-id\n"
@@ -251,6 +255,7 @@ int main(int argc, char* argv[]) {
         if (cmd == "json-selftest") return jsafe::cmdSelftest(rest);
         // Not in the help: the E2E core's known-answer and negative tests
         // (scripts/dev/e2e-smoke.sh).
+        if (cmd == "e2e-state-selftest") return e2estate::cmdSelftest(rest);
         if (cmd == "e2e-selftest") return e2e::cmdSelftest(rest);
         // Not in the help: which Host values serve answers in open mode.
         if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
