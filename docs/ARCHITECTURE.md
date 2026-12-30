@@ -485,8 +485,10 @@ share one `--log-dir`.
   was confirmed as confirmed, says so in a `note` event (once per run), and its log
   goes on at its own position with batches that are resets; this lasts while the signs
   go on, and a minute longer (2 minutes for the log). So nothing is sent over and over.
-  What remains: a few records are stored twice, and log lines of the first seconds can be
-  missing on the server when both logs have the same length.
+  What remains: a few records are stored twice, and when both logs have the same length,
+  log lines of up to about 15 seconds after the second start can be missing on the
+  server. Some can be missing then, too, when no heartbeats go out for 2 minutes while
+  both send log lines.
 - The price: a server that is emptied, or goes back to an older copy, twice within
   2 minutes looks the same. Then the second loss is not filled again: neither the
   records the server had confirmed, nor the log lines between its older position and
