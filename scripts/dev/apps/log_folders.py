@@ -50,6 +50,23 @@ def require(value, message):
         raise AssertionError(message)
 
 
+def shared_clock():
+    # For a time that another process compares with its own. Not time.monotonic():
+    # on macOS with Python 3.9 it starts near 0 in every process. This clock is
+    # one for the whole system on Linux and macOS.
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def check_shared_clock():
+    # Age this process first: a clock that starts at 0 in every process then
+    # reads less in the new child than it did here before.
+    shared_clock()
+    time.sleep(0.5)
+    before = shared_clock()
+    child = float(subprocess.check_output([sys.executable, '-I', __file__, 'clock'], text=True))
+    require(before <= child <= shared_clock(), 'the clock differs between two processes')
+
+
 def app():
     directory = Path(os.environ['LF_RUN_DIR'])
     pid = os.getpid()
@@ -77,7 +94,7 @@ def app():
                 else:
                     print(line, flush=True)
                 if first_at is None:
-                    first_at = time.monotonic()
+                    first_at = shared_clock()
                 expected.append(line)
             write(directory / ('emitted-%d.json' % pid), dict(owner=owner, pid=pid, run=run, lines=expected, firstAt=first_at))
             time.sleep(0.05)
@@ -447,6 +464,10 @@ def main(args):
     mode, *args = args
     if mode == 'app':
         app()
+    elif mode == 'clock':
+        print(repr(shared_clock()))
+    elif mode == 'clock-check':
+        check_shared_clock()
     elif mode == 'exec':
         os.setsid()
         os.umask(0o022)
@@ -457,7 +478,7 @@ def main(args):
         if len(args) > 1:
             run = Path(args[1])
             child = read(run / 'current.json')['pid']
-            elapsed = time.monotonic() - read(run / ('emitted-%d.json' % child))['firstAt']
+            elapsed = shared_clock() - read(run / ('emitted-%d.json' % child))['firstAt']
             require(1 <= elapsed <= 2, 'power cut missed the 1 to 2 second window')
             write(run / 'crashed.json', dict(beforeHealth=True, elapsed=elapsed))
         os.killpg(pid, signal.SIGKILL)
@@ -631,7 +652,7 @@ def main(args):
     elif mode == 'cut-ready':
         run = Path(args[0])
         pid = read(run / 'current.json')['pid']
-        elapsed = time.monotonic() - read(run / ('emitted-%d.json' % pid))['firstAt']
+        elapsed = shared_clock() - read(run / ('emitted-%d.json' % pid))['firstAt']
         require(elapsed >= 1.2, 'waiting for power-cut window')
     elif mode == 'crashed':
         write(Path(args[0]) / 'crashed.json', dict(beforeHealth=False))

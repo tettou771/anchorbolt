@@ -201,6 +201,8 @@ stop_hook() {
 }
 
 log "temp dir $T"
+# Case p compares a time from the app process with one from a later helper.
+require 'helper clock is the same in every process' py clock-check
 log 'a. sequential apps sharing one --log-dir, including unsent A content'
 new_case a
 D=$CASE/shared
