@@ -41,9 +41,18 @@ struct BatchPacker {
 };
 
 // The record spool as the sender uses it. Thread-safe.
+struct OlderSegment;
+
 class RecordStore {
 public:
     virtual ~RecordStore() = default;
+    // Older-folder takeover is deliberately unavailable on memory stores.
+    virtual bool supportsTakeover() const { return false; }
+    virtual int64_t takeRoom() const { return 0; }
+    virtual bool takeSegment(const OlderSegment&) { return false; }
+    virtual bool recoverTaken(const fs::path&, const string&, size_t* = nullptr) { return false; }
+    virtual bool takingFrom(const string&) const { return false; }
+    virtual void recoverAbsentTaken(const set<string>&) {}
     // Any thread: a new record (JSON data, or a JPEG for thumb/image).
     // atMs preserves an event's original time; 0 uses the current time.
     virtual void add(const string& kind, Json data, int64_t atMs = 0) = 0;
@@ -132,6 +141,7 @@ public:
     // True when neither a cursor nor an accepted id has been saved:
     // the shippers then send from the start and ask the server for a reset.
     virtual bool logsStartFresh() const = 0;
+    virtual bool olderLogs() const { return false; }
     // Delete log files older than keepDays; `protect` maps a prefix to the
     // shipper's cursor file (not yet delivered, kept regardless of age).
     virtual void pruneLogs(int keepDays, const map<string, string>& protect) = 0;

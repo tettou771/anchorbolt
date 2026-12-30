@@ -8,6 +8,7 @@
 
 #include "ConfigKeys.h"
 #include "LogFolder.h"
+#include "OlderFolders.h"
 #include <TrussC.h>
 #include "RemoteRefusal.h"
 #include "Start.h"
@@ -117,8 +118,9 @@ static void printHelp(bool verbose) {
         "  --spool-keep <days>  record spool cap: heartbeats, events and images wait\n"
         "                     here while the fleet server is unreachable; unsent ones\n"
         "                     older than this are dropped, oldest first (default 3)\n"
-        "  --spool-max-mb <MB>  ...and the spool never grows past this (default 500;\n"
-        "                     0 = no limit for either)\n"
+        "  --spool-max-mb <MB>  spool size cap (default 500; 0 = no limit for either).\n"
+        "                     Over it, records taken from older folders are dropped\n"
+        "                     before records made in this folder.\n"
         "  --no-disk          write nothing to disk, for read-only system images whose\n"
         "                     writes go to RAM (config 'noDisk'). No log files, no push\n"
         "                     cursor, no spool: the app's output (captured from its\n"
@@ -263,6 +265,7 @@ int main(int argc, char* argv[]) {
         if (cmd == "app-id-selftest") return startimpl::cmdAppIdSelftest(rest);
         if (cmd == "config-selftest") return startimpl::cmdConfigSelftest(rest);
         if (cmd == "log-folder-selftest") return startimpl::cmdLogFolderSelftest(rest);
+        if (cmd == "older-folders-selftest") return startimpl::cmdOlderFoldersSelftest(rest);
         // Not in the help: reading odd MCP replies from the app.
         if (cmd == "appreply-selftest") return appreply::cmdSelftest(rest);
         // Not in the help: durable record sequences and restart gaps.

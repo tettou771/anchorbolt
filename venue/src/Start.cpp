@@ -482,6 +482,7 @@ int cmdStart(const vector<string>& args) {
     // a detached sender thread may still log at exit.
     const auto stateFolder = pairTokenFile(opt.runPath).parent_path();
     string logFallback, logFallbackNote;
+    OlderFoldersOptions olderFolders;
     if (opt.noDisk) {
         g_store = newMemoryStore((int64_t)opt.spoolMaxMB * 1048576, opt.spoolKeepDays,
                                   /*retain=*/!opt.serverUrl.empty(), initialSpoolId);
@@ -490,6 +491,7 @@ int cmdStart(const vector<string>& args) {
         auto mark = logFolderMark(opt.serverUrl, opt.token);
         LogFolderResult opened;
         string reason;
+        fs::path usedLogDir;
         if (!opt.logDir.empty()) {
             error_code ec;
             auto base = fs::absolute(opt.logDir, ec);
@@ -497,6 +499,7 @@ int cmdStart(const vector<string>& args) {
             if (ec) opened.error = ec.message();
             else opened = openLogFolder(base / installFolderName(opt.runPath), mark, logLock, true);
             if (opened.folder.empty()) reason = "cannot use --log-dir: " + opened.error;
+            else usedLogDir = base;
         }
         if (opened.folder.empty()) {
             opened = openLogFolder(stateFolder, mark, logLock);
@@ -506,6 +509,7 @@ int cmdStart(const vector<string>& args) {
             }
         }
         if (!opened.folder.empty()) {
+            olderFolders = {opened.folder, stateFolder, usedLogDir, datadir::stateBase()};
             g_store = newDiskStore(opened.folder, opt.spoolKeepDays,
                 (int64_t)opt.spoolMaxMB * 1048576, initialSpoolId, lastLogFolderPath(datadir::stateBase(), mark));
         } else {
@@ -635,7 +639,7 @@ int cmdStart(const vector<string>& args) {
                 << (opt.denyReboot ? " (remote reboot DENIED)" : "");
         }
         push = make_unique<PushSender>(opt, *g_store,
-            identityCallback(pairTokenFile(runPath), runPath, opt.token, opt.serverUrl, notifier));
+            identityCallback(pairTokenFile(runPath), runPath, opt.token, opt.serverUrl, notifier), olderFolders);
     } else if (opt.noServer) {
         logNotice("anchorbolt") << "local-only (--no-server): no fleet server; nothing is sent off this machine";
     } else {

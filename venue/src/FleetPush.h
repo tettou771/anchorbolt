@@ -2,8 +2,12 @@
 #pragma once
 #include "StartInternal.h"
 #include "VenueStore.h"
+#include "OlderFolders.h"
 
 namespace startimpl {
+namespace detail {
+inline thread_local function<void()> senderPassForTest;
+}
 
 
 // --- push sender ---------------------------------------------------------------
@@ -28,7 +32,7 @@ namespace startimpl {
 class PushSender {
 public:
     PushSender(const StartOptions& opt, VenueStore& store,
-               function<void(const string&)> onIdentity = {});
+               function<void(const string&)> onIdentity = {}, OlderFoldersOptions older = {});
     ~PushSender() { shutdown(); }
     PushSender(const PushSender&) = delete;
     PushSender& operator=(const PushSender&) = delete;
