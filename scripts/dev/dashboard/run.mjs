@@ -296,6 +296,11 @@ with open(sys.argv[1], 'a') as lock:
       };
     })()`);
     await click(`#app-${APP2}`);
+    await ev(`document.getElementById('dReboot').click()`);
+    check('reboot question says what a reboot on Windows does to other programs', await ev(`
+      document.getElementById('dRebootText').textContent.includes('On Windows the reboot is forced: other programs are closed without saving.') &&
+      document.getElementById('dReboot').title.includes('closed without saving')`), await ev(`document.getElementById('dRebootText').textContent`));
+    await ev(`document.getElementById('dRebootNo').click()`);
     check('no-CPU app: stats line without CPU', await until(`detailId === ${JSON.stringify(APP2)} && /fps/.test(document.getElementById('dStats').textContent) &&
           !/CPU/.test(document.getElementById('dStats').textContent)`),
           await ev(`document.getElementById('dStats').textContent`));

@@ -918,7 +918,8 @@ document.getElementById('dReboot').addEventListener('click', () => {
   if (!detailId) return;
   document.getElementById('dRebootText').textContent = 'Reboot the machine running "' + detailId +
     '"? The app stops and the machine restarts. Whether the app runs again afterwards depends on how that machine is set up to start it. ' +
-    'Every other app on that machine goes down too.';
+    'Every other app on that machine goes down too. ' +
+    'On Windows the reboot is forced: other programs are closed without saving.';
   document.getElementById('dRebootAsk').hidden = false;
 });
 document.getElementById('dRebootNo').addEventListener('click', () => {

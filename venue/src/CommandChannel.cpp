@@ -11,8 +11,10 @@ using namespace tc;
 namespace startimpl {
 
 // The absolute path: cmd.exe looks for a bare name in the current directory first.
+// /f: no program can hold the restart up, and a locked PC does not refuse it.
+// Other programs are closed without saving.
 string windowsRebootCommand(const string& directory) {
-    return "\"" + directory + "\\shutdown.exe\" /r /t 0";
+    return "\"" + directory + "\\shutdown.exe\" /r /f /t 0";
 }
 
 // Directory lookup failures are execution failures, not lack of support.

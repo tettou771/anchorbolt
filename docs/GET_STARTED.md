@@ -442,9 +442,10 @@ Monitoring alone needs only the HTTP route.
 > updated remotely opts out with `--deny-update`.
 >
 > **Reboot machine** restarts the whole venue machine (Linux: `systemctl reboot`;
-> Windows: `shutdown /r /t 0`; macOS: not supported). It is carried out when asked,
+> Windows: `shutdown /r /f /t 0`; macOS: not supported). It is carried out when asked,
 > unless the app was started with `--deny-reboot` or `--monitor-only` (below). The app is stopped first, then the
-> machine reboots; if the reboot command fails, the failure is shown and the app
+> machine reboots. On Windows the reboot is forced: other programs on the machine are
+> closed without saving. If the reboot command fails, the failure is shown and the app
 > starts again. **Whether the app runs again after the reboot depends on how you set
 > the machine up to start it.** `anchorbolt autostart on` is one way: it needs a
 > desktop login of that user, and automatic login if nobody is there (step 11). The
@@ -632,9 +633,7 @@ failure ends it at once, and it is not started again when power returns),
 *Conditions → Start the task only if the computer is on AC power* (a sign-in
 on battery does not start it), and *Settings → Stop the task if it runs longer
 than* (3 days). A shutdown that is cancelled after it began leaves the venue
-stopped: start it again. After a remote reboot that does not happen, a `start` from Task
-Scheduler brings the app back; one in a Windows Terminal window ends with the window
-([Remote reboot](ARCHITECTURE.md#remote-reboot)). What each platform tells the supervisor at shutdown, and what hibernation and
+stopped: start it again. What each platform tells the supervisor at shutdown, and what hibernation and
 a forced shutdown look like on the dashboard:
 [Architecture](ARCHITECTURE.md#shutdown-per-platform).
 
