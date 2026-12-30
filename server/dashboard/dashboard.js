@@ -242,6 +242,7 @@ function holdIfMoved(box, kept, inPage) {
 function named(table, key) { return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key; }
 const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
 const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
+const REBOOT_NOTE = 'On Windows the reboot is forced: other programs are closed without saving.';
 
 // One approval as a row (for keepRows): pending ones carry the buttons, decided ones say how it ended.
 function approvalSig(a) { return JSON.stringify([a.status, a.decidedBy || '', a.outcome || '', apprErr.get(a.id) || '']); }
@@ -256,6 +257,7 @@ function approvalRow(a) {
   if (!pending && a.outcome) what += ' · ' + named(APPR_DONE, a.outcome);
   const whatEl = el('span', 'awhat');
   line.append(name, whatEl);
+  if (a.action === 'reboot') line.append(el('span', 'awhat', REBOOT_NOTE));
   // The tool's arguments (operator+ only; a call's args over 16 KB come as their size).
   if (a.action === 'call' && a.args !== undefined) {
     const d = el('details', 'args');
@@ -919,7 +921,7 @@ document.getElementById('dReboot').addEventListener('click', () => {
   document.getElementById('dRebootText').textContent = 'Reboot the machine running "' + detailId +
     '"? The app stops and the machine restarts. Whether the app runs again afterwards depends on how that machine is set up to start it. ' +
     'Every other app on that machine goes down too. ' +
-    'On Windows the reboot is forced: other programs are closed without saving.';
+    REBOOT_NOTE;
   document.getElementById('dRebootAsk').hidden = false;
 });
 document.getElementById('dRebootNo').addEventListener('click', () => {

@@ -428,6 +428,26 @@ with open(sys.argv[1], 'a') as lock:
       : window.smokeFetch.call(window, input, init);
     window.smokeAt = e => { const r = e.querySelector('.aact').getBoundingClientRect(); return Math.round(r.left) + ',' + Math.round(r.top); };
   })()`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 3, y: 3 });
+  check('approval: reboot note is unclipped, absent on restart, and kept after approval', await ev(`(async () => {
+    const note = 'On Windows the reboot is forced: other programs are closed without saving.';
+    smokeApprovals.push({ ...${appr('ap-reboot', 3)}, action: 'reboot' }, ${appr('ap-restart', 2)});
+    try {
+      await pollApprovals();
+      const rows = document.querySelectorAll('#attnApprovals .arow');
+      const text = [...rows[0].querySelectorAll('.awhat')].find(e => e.textContent === note);
+      const pending = !!text && text.clientWidth > 0 && text.scrollWidth <= text.clientWidth && !rows[1].textContent.includes(note);
+      smokeApprovals[0].status = 'approved';
+      await pollApprovals();
+      renderApprovals();
+      const decided = document.querySelectorAll('#apprPanel .arow')[1];
+      return pending && /approved/.test(decided.textContent) && decided.textContent.includes(note);
+    } finally {
+      smokeApprovals.length = 0;
+      await pollApprovals();
+      renderApprovals();
+    }
+  })()`));
   check('approval: a pending request is a row on the wall', await ev(`(async () => {
     smokeApprovals.push(${appr('ap-mmmmmm', 40)});
     await pollApprovals();
