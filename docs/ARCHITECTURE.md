@@ -485,10 +485,9 @@ what older `logs*` folders of the same binary still hold:
 | Another token whose app id the server never confirmed (revoked or mistyped, for example) | No |
 
 Content not sent stays there; the console and supervisor log say so once per folder and start.
-When an older folder has something to send, `start` asks the server for the id even with
-a saved identity, and records and logs wait for the answer. It asks as often as for an
-unknown id: at the latest a minute after the server is back. Only the first id confirmed
-in a run counts.
+The records of the current folder never wait for an older one. Older folders are opened
+once the server has confirmed the id: by accepting a records or log request under it, or
+by answering whoami. Only the first id confirmed in a run counts.
 
 - `start` uses the folder whose mark matches its server and token, including when that
   token is used again, unless it is `joined`; otherwise it makes the next numbered folder.
@@ -498,8 +497,21 @@ in a run counts.
   Once every record is taken over, the older folder's `mark.json` gets `"joined": true`,
   and nothing new is written there. A folder that had no unsent records is left as it is.
   Images set aside in `undelivered/` stay in the older folder.
-- Older log lines go first, then current ones; after a token change the current log
-  can arrive later. Records do not wait for the older logs.
+- Right before a current records request, `start` asks how far the server is with the
+  spool it followed last, if that is an older one with unsent records. The current request
+  goes out whatever comes back, and the question is repeated only before the next one. The
+  server follows one spool per app, so once it has accepted a current record it can no
+  longer be asked: the older records are then taken over without the answer, and the console
+  says that a few of them can be stored twice.
+- Older log lines go first, then the current ones, for at most 10 minutes: counted from the
+  server's first answer, and anew from when the older folders are opened. Then the current
+  lines go, and whenever those are all sent the older ones get another minute, until they
+  are sent, too. So the server can hold older lines between current ones. Records never
+  wait for log lines.
+- An older folder is sent only when `start` can write there (its position in the log, and a
+  note in `spool.json` that records are being taken over). Otherwise (another owner, a full or
+  read-only disk) nothing from it is sent in this run; the console, the supervisor log and
+  a `note` event name the folder and the reason.
 - Interrupted takeover resumes at the next start without sending anything twice for it.
   Records stored by the server in the last minute before a kill or power cut can arrive
   twice if several tokens are used in between and that older spool's position can no longer be queried.

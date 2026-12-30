@@ -304,7 +304,8 @@ venue は id と token を保存して続けます。error なら `pairing faile
 ## POST /api/v/whoami
 
 agent token から app id を引きます。venue は、token があって id がまだ分からない時、
-保存した物と token が違う時、分かっている id で 401 か 403 を受けた時、古い log folder に送る物がある時（保存した id があっても）に尋ねます。
+保存した物と token が違う時、分かっている id で 401 か 403 を受けた時に尋ねます。
+分かっている id は、records か log の request が受け入れられた時にも確認できた事になります。
 拒否の後に尋ねるのは多くて1分に1回です。whoami が同じ id を返し、拒否が続く時も
 この間隔を守ります。
 
