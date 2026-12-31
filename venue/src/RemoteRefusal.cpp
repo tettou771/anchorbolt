@@ -801,79 +801,102 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     cout << "SKIP 10 consoleToUtf8 and runStep Windows line cases (Windows only)" << endl;
     skipped += 10;
 #endif
-    fs::path marker = dir / "marker", ready = dir / "ready";
+    fs::path stoppedMarker = dir / "already-stopped-marker";
     lines.clear();
-    result = sysutil::runStep("echo marker > " + quoted(marker), []() { return true; }, onLine);
+    result = sysutil::runStep("echo marker > " + quoted(stoppedMarker), []() { return true; }, onLine);
     expect("runStep already stopped starts nothing", result.end == StepResult::Stopped && !result.left &&
-           !fs::exists(marker) && lines.empty());
+           !fs::exists(stoppedMarker) && lines.empty());
 #ifdef _WIN32
     if (!sysutil::haveTool("powershell.exe")) {
         cout << "SKIP 10 runStep children (PowerShell is not installed), SIGTERM, own groups, stdin, NUL and closed pipe (POSIX only)" << endl;
         return skipped + 10;
     }
-    fs::path child = dir / fs::u8path("step child \xc3\xa9.cmd");
-    write(child, "@echo off\r\nset \"step_dir=%~dp0\"\r\n"
-                 "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \""
-                 "[IO.File]::WriteAllText($env:step_dir + 'ready', 'ready'); Start-Sleep -Milliseconds 1200; "
-                 "[IO.File]::WriteAllText($env:step_dir + 'marker', 'marker')\"\r\n");
-    string launch = "start \"\" /b cmd.exe /d /s /c \"" + quoted(child) + "\"";
-    string silent = launch + " & exit /b 0";
-    string leftover = "echo before&" + launch + " <nul >nul 2>&1 & exit /b 0";
-#else
-    fs::path child = dir / "child.sh";
-    string body = "echo ready > " + quoted(ready) + "; sleep 1; echo marker > " + quoted(marker) + "\n";
-    write(child, body);
-    string launch = "sh " + quoted(child);
-    string silent = launch + " & exit 0";
-    string leftover = launch + " </dev/null >/dev/null 2>&1 & exit 0";
 #endif
-    auto began = chrono::steady_clock::now(), childReady = began;
-    auto stopWhenReady = [&]() {
-        if (!fs::exists(ready) && !timeout()) return false;
-        childReady = chrono::steady_clock::now();
+    struct Child {
+        fs::path ready, go, marker;
+        string launch;
+    };
+    auto makeChild = [&](const char* name, const string& prefix = "") {
+        fs::path path = dir / name;
+        fs::create_directory(path);
+        Child child{path / "ready", path / "go", path / "marker", ""};
+#ifdef _WIN32
+        fs::path script = path / fs::path(u8"step child \u00e9.cmd");
+        write(script, prefix + "@echo off\r\nset \"step_dir=%~dp0\"\r\n"
+                     "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \""
+                     "$go = $env:step_dir + 'go'; [IO.File]::WriteAllText($env:step_dir + 'ready', 'ready'); "
+                     "for ($i = 0; $i -lt 1200 -and ![IO.File]::Exists($go); $i++) { Start-Sleep -Milliseconds 100 }; "
+                     "if ([IO.File]::Exists($go)) { [IO.File]::WriteAllText($env:step_dir + 'marker', 'marker') }\"\r\n");
+        child.launch = "cmd.exe /d /s /c \"" + quoted(script) + "\"";
+#else
+        fs::path script = path / "child.sh";
+        write(script, prefix + "echo ready > " + quoted(child.ready) + "; n=0\n"
+                     "while [ ! -f " + quoted(child.go) + " ] && [ \"$n\" -lt 120 ]; do sleep 1; n=$((n+1)); done\n"
+                     "if [ -f " + quoted(child.go) + " ]; then echo marker > " + quoted(child.marker) + "; fi\n");
+        child.launch = "sh " + quoted(script);
+#endif
+        return child;
+    };
+    auto waitFor = [](const fs::path& path, chrono::milliseconds limit) {
+        auto until = chrono::steady_clock::now() + limit;
+        while (!fs::exists(path)) {
+            if (chrono::steady_clock::now() >= until) return false;
+            this_thread::sleep_for(chrono::milliseconds(20));
+        }
         return true;
     };
-    deadline = began + chrono::seconds(20);
-    result = sysutil::runStep(silent, stopWhenReady, onLine);
-    expect("runStep silent stop is bounded", result.end == StepResult::Stopped && !result.left &&
-           chrono::steady_clock::now() - childReady < chrono::seconds(5) && lines.empty());
-    this_thread::sleep_until(childReady + chrono::milliseconds(1600));
-    expect("runStep stopped child cannot write marker", fs::exists(ready) && !fs::exists(marker));
-    fs::remove(ready);
-    fs::remove(marker);
-    deadline = chrono::steady_clock::now() + chrono::seconds(20);
-    result = sysutil::runStep(leftover, timeout, onLine);
-    bool returnedBeforeChild = !fs::exists(marker);
-    while (!fs::exists(marker) && !timeout()) this_thread::sleep_for(chrono::milliseconds(20));
+    auto stopCheck = [&](const string& name, const Child& child, const string& command) {
+        auto requested = chrono::steady_clock::now();
+        auto until = requested + chrono::seconds(60);
+        bool ready = false, silent = name == "silent";
+        lines.clear();
+        auto stopped = sysutil::runStep(command, [&]() {
+            ready = fs::exists(child.ready);
+            if (!ready && chrono::steady_clock::now() < until) return false;
+            requested = chrono::steady_clock::now();
+            return true;
+        }, onLine);
+        bool bounded = stopped.end == StepResult::Stopped && !stopped.left &&
+                       chrono::steady_clock::now() - requested < chrono::seconds(5);
+        if (!ready) expect("runStep " + name + ": child not ready before the step ended (limit 60 s)", false);
+        else if (silent) expect("runStep silent stop is bounded", bounded && lines.empty());
+        write(child.go, "go");
+        bool marker = waitFor(child.marker, chrono::milliseconds(2500));
+        if (ready) {
+            if (silent) expect("runStep stopped child cannot write marker", !marker);
+            else expect("runStep " + name + " is ended", bounded && !marker);
+        }
+    };
+    auto silent = makeChild("silent");
+#ifdef _WIN32
+    stopCheck("silent", silent, silent.launch);
+#else
+    stopCheck("silent", silent, silent.launch + " & exit 0");
+#endif
+    auto leftover = makeChild("leftover");
+    deadline = chrono::steady_clock::now() + chrono::seconds(60);
+    lines.clear();
+#ifdef _WIN32
+    result = sysutil::runStep("echo before&start \"\" /b " + leftover.launch + " <nul >nul 2>&1 & exit /b 0", timeout, onLine);
+#else
+    result = sysutil::runStep(leftover.launch + " </dev/null >/dev/null 2>&1 & exit 0", timeout, onLine);
+#endif
+    bool returnedBeforeChild = !fs::exists(leftover.marker);
+    write(leftover.go, "go");
+    bool marker = waitFor(leftover.marker, chrono::seconds(60));
     expect("runStep finished shell leaves redirected child alive", result.end == StepResult::Exited &&
-           result.code == 0 && returnedBeforeChild && fs::exists(marker));
+           result.code == 0 && returnedBeforeChild && marker);
 #ifdef _WIN32
     expect("runStep finished shell output before redirected child is complete", lines == vector<string>{"before"});
 #endif
 #ifndef _WIN32
-    fs::remove(ready);
-    fs::remove(marker);
-    write(child, "trap '' TERM; echo ready > " + quoted(ready) +
-                 "; sleep 2; echo marker > " + quoted(marker) + "\n");
-    began = childReady = chrono::steady_clock::now();
-    deadline = began + chrono::seconds(20);
-    result = sysutil::runStep(silent, stopWhenReady, onLine);
-    bool bounded = chrono::steady_clock::now() - childReady < chrono::seconds(5);
-    this_thread::sleep_until(childReady + chrono::milliseconds(2300));
-    expect("runStep child ignoring SIGTERM is ended", result.end == StepResult::Stopped && !result.left && bounded &&
-           fs::exists(ready) && !fs::exists(marker));
+    auto ignoring = makeChild("ignoring-term", "trap '' TERM; ");
+    stopCheck("child ignoring SIGTERM", ignoring, ignoring.launch + " & exit 0");
     if (sysutil::haveTool("bash")) {
         for (bool ignoreTerm : {false, true}) {
-            fs::remove(ready);
-            fs::remove(marker);
-            write(child, string(ignoreTerm ? "trap '' TERM; " : "") + "echo ready > " + quoted(ready) +
-                         "; sleep 2; echo marker > " + quoted(marker) + "\n");
-            deadline = chrono::steady_clock::now() + chrono::seconds(20);
-            result = sysutil::runStep("bash -c " + sysutil::quoteArg("set -m; " + launch + " & wait"), stopWhenReady, onLine);
-            bounded = chrono::steady_clock::now() - childReady < chrono::seconds(5);
-            this_thread::sleep_until(childReady + chrono::milliseconds(2300));
-            expect(ignoreTerm ? "runStep own group ignoring SIGTERM is ended" : "runStep own group is ended",
-                   result.end == StepResult::Stopped && !result.left && bounded && fs::exists(ready) && !fs::exists(marker));
+            auto child = makeChild(ignoreTerm ? "own-group-ignoring-term" : "own-group", ignoreTerm ? "trap '' TERM; " : "");
+            stopCheck(ignoreTerm ? "own group ignoring SIGTERM" : "own group", child,
+                      "bash -c " + sysutil::quoteArg("set -m; " + child.launch + " & wait"));
         }
     } else {
         cout << "SKIP 2 runStep own groups (bash is not installed)" << endl;
@@ -888,7 +911,7 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     result = sysutil::runStep("printf 'before\\000discarded\\r\\n\\r\\nafter\\r'", timeout, onLine);
     expect("runStep NUL and trailing CR", result.end == StepResult::Exited &&
            lines == vector<string>{"before", "after"});
-    fs::remove(ready);
+    fs::path ready = dir / "closed-pipe-ready";
     deadline = chrono::steady_clock::now() + chrono::seconds(20);
     result = sysutil::runStep("exec >/dev/null 2>&1; echo ready > " + quoted(ready) + "; exec sleep 8",
         [&]() { return fs::exists(ready) || timeout(); }, onLine);
