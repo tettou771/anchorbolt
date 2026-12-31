@@ -116,7 +116,7 @@ its data until the older side is upgraded.
 - **JSON nesting.** JSON from outside is limited to 64 levels (control bodies and JSON record bodies: 528); deeper input is malformed (`400 bad_request`).
 - **Protocol and version.** Every request carries `proto`, `protoMin`,
   `protoMax` (see [Protocol numbers](#protocol-numbers)) and `version` (the
-  venue's AnchorBolt version, e.g. `"0.18.0"`): JSON bodies at the top level,
+  venue's AnchorBolt version, e.g. `"0.19.0"`): JSON bodies at the top level,
   framed bodies in the first item's header. The server takes a request only
   when its `proto` is inside the server's range. Pair is checked before the code is
   looked at, so a code is not used up by a venue the server does not take.
@@ -193,7 +193,7 @@ Every error reply on a venue endpoint has this shape:
 
 ```json
 {"ok": false, "error": "version_mismatch",
- "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.18.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
+ "message": "AnchorBolt version mismatch: this venue (`anchorbolt start`, AnchorBolt 0.19.0) speaks protocol 0.16, this fleet server (`anchorbolt-server serve`, AnchorBolt 0.15.0) speaks protocol 0.15. Upgrade AnchorBolt on the fleet server.",
  "proto": "0.15", "protoMin": "0.15", "protoMax": "0.15", "version": "0.15.0"}
 ```
 
@@ -785,7 +785,7 @@ follows).
 says it once, in its log and its event log:
 
 ```
-[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.18.0, protocol 0.16). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
+[server] the fleet server does not take this venue (records, HTTP 404): this server has no /api/v venue endpoints: it runs an older AnchorBolt, or --server is not a fleet server (this venue runs AnchorBolt 0.19.0, protocol 0.16). Records and logs stay queued here and are retried every 60 s; the app is supervised as usual
 ```
 
 (for a mismatch the text after the status is the server's `message`; for a
