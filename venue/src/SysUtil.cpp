@@ -5,6 +5,7 @@
 #include <thread>
 
 #ifdef _WIN32
+#include "common/MessageText.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -24,6 +25,28 @@ using namespace std;
 namespace sysutil {
 
 #ifdef _WIN32
+bool toUtf8(const wstring& in, string& out) {
+    out.clear();
+    if (in.empty()) return true;
+    int n = WideCharToMultiByte(CP_UTF8, 0, in.data(), (int)in.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return false;
+    out.resize(n);
+    return WideCharToMultiByte(CP_UTF8, 0, in.data(), (int)in.size(), out.data(), n, nullptr, nullptr) == n;
+}
+
+string consoleToUtf8(const string& text, unsigned codePage) {
+    if (msgtext::validUtf8(text)) return text;
+    // GetOEMCP: start sets its console to UTF-8; GetConsoleOutputCP returns 0 without a console.
+    if (!codePage) codePage = GetOEMCP();
+    int n = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), (int)text.size(), nullptr, 0);
+    if (n <= 0) return text;
+    wstring wide(n, L'\0');
+    string out;
+    if (MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), (int)text.size(), wide.data(), n) != n ||
+        !toUtf8(wide, out)) return text;
+    return out;
+}
+
 filesystem::path windowsSystemDirectory(string& error) {
     error.clear();
     vector<wchar_t> directory(32768);
@@ -185,17 +208,26 @@ int runLimited(const string& cmd, int seconds, string& out) {
 StepResult runStep(const string& cmd, const function<bool()>& stop,
                    const function<void(const string&)>& onLine) {
     if (stop()) return {StepResult::Stopped, -1};
+#ifdef _WIN32
+    // Keep normal long lines whole for conversion; only a limit cut can split a character.
+    constexpr size_t lineLimit = 64 * 1024;
+#else
+    constexpr size_t lineLimit = 4095;
+#endif
     string line;
     auto emit = [&]() {
         string text = line.substr(0, line.find('\0'));
         while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+#ifdef _WIN32
+        text = consoleToUtf8(text);
+#endif
         if (!text.empty()) onLine(text);
         line.clear();
     };
     auto output = [&](const char* buf, size_t n) {
         for (size_t i = 0; i < n; ++i) {
             line += buf[i];
-            if (buf[i] == '\n' || line.size() == 4095) emit();
+            if (buf[i] == '\n' || line.size() == lineLimit) emit();
         }
     };
 #ifndef _WIN32

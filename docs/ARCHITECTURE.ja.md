@@ -352,7 +352,7 @@ anchorbolt-data/
 
 ## リモートアップデート
 
-ダッシュボードの **Update** ボタン（operator、デフォルトで許可）は、venue のマシン上でパイプラインを実行します——デフォルトでは `git pull --ff-only` → `trusscli update` → `trusscli build --release --yes` で、設定の `update` 配列で上書きできます（先頭に `trusscli upgrade` を足せば TrussC 自体も更新でき、TrussC 以外のプロジェクトには任意のコマンドを使えます）。コマンドは `start` の環境変数で動き（`ANCHORBOLT_TOKEN` と `TRUSSC_MCP_TOKEN` は除きます）、出力はフリートサーバーに送るログに入ります。
+ダッシュボードの **Update** ボタン（operator、デフォルトで許可）は、venue のマシン上でパイプラインを実行します——デフォルトでは `git pull --ff-only` → `trusscli update` → `trusscli build --release --yes` で、設定の `update` 配列で上書きできます（先頭に `trusscli upgrade` を足せば TrussC 自体も更新でき、TrussC 以外のプロジェクトには任意のコマンドを使えます）。コマンドは `start` の環境変数で動き（`ANCHORBOLT_TOKEN` と `TRUSSC_MCP_TOKEN` は除きます）、出力はフリートサーバーに送るログに入ります。Windows では、UTF-8 でない行をその PC のコンソールのコードページ（日本語の Windows では 932）として読みます。失敗した再起動コマンドの出力も同じです。
 
 パイプラインは**古いバイナリを動かしたまま**実行されるので、ビルドの失敗がインスタレーションを止めることは決してありません——ビルド出力はダッシュボードのログパネルへライブでストリームされ、アプリは成功したときにだけ新しいバイナリで再起動します。前のバイナリの backup は `<binary>.prev` です：**Roll back** ボタンでそれを復元できます。`start` は最初のステップの前に今のバイナリの backup を取ります。取れなければアップデートを始めず、コマンドの応答と `alert` イベントで理由を伝えます（backup に、応答を待てる 10 秒より長くかかった時は `alert` イベントだけ）。
 

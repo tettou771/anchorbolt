@@ -733,6 +733,7 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
 
 static int stepSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
     using sysutil::StepResult;
+    int skipped = 0;
     fs::path dir = root / "step";
     fs::create_directory(dir);
     auto write = [](const fs::path& path, const string& text) {
@@ -750,18 +751,56 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     auto deadline = chrono::steady_clock::now() + chrono::seconds(20);
     auto timeout = [&]() { return chrono::steady_clock::now() >= deadline; };
 #ifdef _WIN32
+    vector<string> pieces = {string(5000, 'x')};
     string command = "echo step-out&echo step-err>&2&echo " + string(5000, 'x') +
                      "&echo.&<nul set /p \"=last\"&exit /b 37";
 #else
+    vector<string> pieces = {string(4095, 'x'), string(905, 'x')};
     string command = "printf 'step-out\\n'; printf 'step-err\\n' >&2; printf '" + string(5000, 'x') +
                      "\\n\\nlast'; exit 37";
 #endif
     auto result = sysutil::runStep(command, timeout, onLine);
     expect("runStep exit code and stdout/stderr lines", result.end == StepResult::Exited && result.code == 37 &&
-           lines.size() == 5 && lines[0] == "step-out" && lines[1] == "step-err");
-    expect("runStep 5000 byte line in two pieces", lines.size() == 5 &&
-           lines[2] == string(4095, 'x') && lines[3] == string(905, 'x'));
-    expect("runStep last line without newline and no empty lines", lines.size() == 5 && lines[4] == "last");
+           lines.size() == pieces.size() + 3 && lines[0] == "step-out" && lines[1] == "step-err");
+    expect("runStep 5000 byte line pieces", lines.size() == pieces.size() + 3 &&
+           equal(pieces.begin(), pieces.end(), lines.begin() + 2));
+    expect("runStep last line without newline and no empty lines", lines.size() == pieces.size() + 3 && lines.back() == "last");
+#ifdef _WIN32
+    fs::path output = dir / "output.txt";
+    write(output, string(70000, 'x'));
+    lines.clear();
+    result = sysutil::runStep("type " + quoted(output), timeout, onLine);
+    expect("runStep 70000 byte line without newline", result.end == StepResult::Exited && result.code == 0 &&
+           lines == vector<string>{string(65536, 'x'), string(4464, 'x')});
+    string sjis = "\x83\x65\x83\x58\x83\x67", utf8 = "\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88";
+    if (IsValidCodePage(932)) {
+        expect("consoleToUtf8 CP932 Japanese", sysutil::consoleToUtf8(sjis, 932) == utf8);
+        expect("consoleToUtf8 ASCII unchanged", sysutil::consoleToUtf8("ascii", 932) == "ascii");
+        expect("consoleToUtf8 UTF-8 unchanged", sysutil::consoleToUtf8(utf8, 932) == utf8);
+        expect("consoleToUtf8 mixed ASCII and CP932", sysutil::consoleToUtf8("test " + sjis, 932) == "test " + utf8);
+        expect("consoleToUtf8 invalid bytes unchanged", sysutil::consoleToUtf8(sjis + "\x81", 932) == sjis + "\x81");
+        expect("consoleToUtf8 invalid code page unchanged", sysutil::consoleToUtf8(sjis, 99999) == sjis);
+    } else {
+        cout << "SKIP 6 consoleToUtf8 (CP932 table is unavailable)" << endl;
+        skipped += 6;
+    }
+    if (IsValidCodePage(932) && GetOEMCP() == 932) {
+        string long932 = "x", longUtf8 = "x";
+        for (int i = 0; i < 2501; ++i) { long932 += "\x83\x65"; longUtf8 += "\xe3\x83\x86"; }
+        write(output, sjis + "\r\n" + utf8 + "\r\n" + long932 + "\r\n");
+        lines.clear();
+        result = sysutil::runStep("type " + quoted(output), timeout, onLine);
+        expect("runStep CP932 and UTF-8 lines", result.end == StepResult::Exited && result.code == 0 &&
+               lines.size() == 3 && lines[0] == utf8 && lines[1] == utf8);
+        expect("runStep long CP932 line stays whole", lines.size() == 3 && lines[2] == longUtf8);
+    } else {
+        cout << "SKIP 2 runStep CP932 lines (requires CP932 table and OEM code page 932)" << endl;
+        skipped += 2;
+    }
+#else
+    cout << "SKIP 9 consoleToUtf8 and runStep Windows line cases (Windows only)" << endl;
+    skipped += 9;
+#endif
     fs::path marker = dir / "marker", ready = dir / "ready";
     lines.clear();
     result = sysutil::runStep("echo marker > " + quoted(marker), []() { return true; }, onLine);
@@ -770,7 +809,7 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
 #ifdef _WIN32
     if (!sysutil::haveTool("powershell.exe")) {
         cout << "SKIP 7 runStep children (PowerShell is not installed), SIGTERM, stdin, NUL and closed pipe (POSIX only)" << endl;
-        return 7;
+        return skipped + 7;
     }
     fs::path child = dir / fs::u8path("step child \xc3\xa9.cmd");
     write(child, "@echo off\r\nset \"step_dir=%~dp0\"\r\n"
@@ -835,10 +874,10 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
         [&]() { return fs::exists(ready) || timeout(); }, onLine);
     expect("runStep stop after pipe closes", result.end == StepResult::Stopped &&
            fs::exists(ready) && !timeout());
-    return 0;
+    return skipped;
 #else
     cout << "SKIP 4 runStep SIGTERM, stdin, NUL and closed pipe (POSIX only)" << endl;
-    return 4;
+    return skipped + 4;
 #endif
 }
 

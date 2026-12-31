@@ -22,6 +22,8 @@
 namespace sysutil {
 
 #ifdef _WIN32
+bool toUtf8(const std::wstring& in, std::string& out);
+std::string consoleToUtf8(const std::string& text, unsigned codePage = 0);
 // Native path; empty on failure, with a human-readable Windows error.
 std::filesystem::path windowsSystemDirectory(std::string& error);
 #endif

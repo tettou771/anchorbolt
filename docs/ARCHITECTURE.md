@@ -1109,7 +1109,9 @@ pipeline on the venue machine — by default `git pull --ff-only` →
 (prepend `trusscli upgrade` to also update TrussC itself; use any commands for
 non-TrussC projects). The commands run with `start`'s environment (without
 `ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN`), and what they print goes into the log that
-is sent to the fleet server.
+is sent to the fleet server. On Windows a line that is not UTF-8 is read in the
+console code page of the PC (932 on a Japanese one); the output of a failed reboot
+command, too.
 
 The pipeline runs **while the old binary keeps running**, so a failed build
 never takes the installation down — the build output streams live into the
