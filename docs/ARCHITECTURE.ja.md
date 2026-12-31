@@ -435,20 +435,21 @@ stateDiagram-v2
     [*] --> failed: Roll back
     failed --> pulling: 次の Update
     failed --> building: 次の Update、<br/>独自の update
-    checking --> [*]: 途中で切れた
+    checking --> [*]: 途中で切れた後、<br/>新しいバイナリが動いた
 ```
 
 | 切れた時 | ファイルの phase | 次の `start` がする事 |
 |---|---|---|
 | アップデートが始まる前、または update verified の後 | 無し | アプリを起動する |
 | `git pull` の間、または backup ができるまで | `pulling` | 今あるバイナリでアプリを起動する（ビルドのステップはまだ実行していない） |
+| `git pull` の間で、バイナリが無い | `pulling` | コピー `<binary>.prev.new`（動いていたバイナリそのもの）を戻して起動する。`.prev` はそのまま。完全なコピーが無ければ、`.prev` があればそれを戻す |
 | ビルドの間で、バイナリは前のまま | `building` | それを起動する |
 | ビルドの間で、バイナリが無いか変わっている（完成していても同じ） | `building` | `.prev` を戻して起動する |
-| first-run check の間 | `checking` | 新しいバイナリを check なしで起動する。Roll back が使える |
+| first-run check の間 | `checking` | 新しいバイナリを check なしで起動する。Roll back が使える。phase は、アプリが応答するか、boot grace の間動き続けるか、自分で終わるまで残る |
 | アップデートが失敗した後 | `failed` | アプリを起動する |
 
-- `pulling`、`building`、`failed` の後は、pull で新しい物が無くても、次の Update がビルドします。`failed` は、アップデートが成功するまで残ります。
-- 起動時に見つけた `pulling`、`building`、`checking` は、`alert` イベント1回で伝えます。
+- `pulling`、`building`、`failed`、読めないファイルの後は、pull で新しい物が無くても、次の Update がビルドします。`failed` は、アップデートが成功するまで残ります。
+- 起動時に見つけた `pulling`、`building`、`checking` は、`alert` イベント1回で伝えます。それが片付く前に `start` がまた途中で切れると、次の `start` がもう一度見つけて、もう一度伝えます。
 - 「変わっている」は、サイズか時刻がビルドの前と違うことです。だから、新しい backup を取らずに進んだアップデートでは、ビルドが触れていないバイナリはそのまま残り、`.prev` を戻すのはビルドが触れた時だけです。
 - 直すのは `.prev` をコピーして戻すことだけです。ステップもビルドも実行しないので、`--deny-update` や `--monitor-only` でも働きます。失敗した時は、次の `start` がもう一度試します。
 - 切れた後に手でビルドしたバイナリも置き換えます。それを残すには、`start` の前に `update.json` を削除してください。
@@ -463,11 +464,11 @@ stateDiagram-v2
 | Windows：プロセスを作れない。バイナリが無い、壊れている | `.prev` を戻す |
 | アプリが起動してから、クラッシュしたり終わったりする。途中までのバイナリがシグナルで終わる時、macOS でライブラリが無い時、Windows で DLL が無い時も含む | `start` は起動し直し続ける。Roll back を押す |
 | アプリの作業ディレクトリに入れない（Linux、macOS） | `start` は試し続ける。Roll back では直らない |
-| `.prev` が無い、または `.prev` も起動できない | `start` はあきらめて終わる |
+| アップデートが backup を取っていない、または `.prev` も起動できない | `start` はあきらめて終わる。前のアップデートが残した `.prev` は使わない |
 
 直せない物：
 
-- `start` だけが強制終了された時、実行中のステップは最後まで進むことがあります。次の `start` がバイナリを戻した時にまだ動いていれば、その後でもう一度置き換えることがあります。Linux と macOS では、出力を読む相手がいないので、次に何か出力した時に終わることがあります。systemd などのサービス管理が、`start` と一緒に終わらせることもあります。
+- `start` だけが強制終了された時、実行中のステップは最後まで進むことがあります。次の `start` がバイナリを戻した時にまだ動いていれば、その後でもう一度置き換えることがあります。Linux と macOS では、出力を読む相手がいないので、次に何か出力した時に終わることがあります。systemd などのサービス管理が、`start` と一緒に終わらせることもあります。こうして置き換わったバイナリは、次にアプリを起動し直した時に、first-run check なしで起動します。phase は `failed` のままで、Roll back が使えます。
 - Windows で、手での Roll back が 2 つの rename の間で切れた時：バイナリは `<binary>.old` に、backup は `<binary>.prev` に残っています。
 
 `<binary>.prev.new`、`<binary>.rollback`、`<binary>.old`（Windows）は、バイナリの隣で一時的に使う名前です。その名前のファイルは置かないでください。アップデートが残した `.prev.new` は、次に `start` を起動した時に消えます。

@@ -1279,21 +1279,24 @@ stateDiagram-v2
     [*] --> failed: Roll back
     failed --> pulling: next Update
     failed --> building: next Update,<br/>custom update
-    checking --> [*]: cut off
+    checking --> [*]: cut off, then<br/>the new binary runs
 ```
 
 | cut off | phase in the file | what the next `start` does |
 |---|---|---|
 | before the update began, or after it was verified | none | starts the app |
 | during `git pull`, or until the backup is made | `pulling` | starts the app on the binary in place: no build step has run |
+| during `git pull`, and the binary is missing | `pulling` | puts back the copy `<binary>.prev.new`, which is the binary that was running, and starts it; `.prev` stays. Without a complete copy it puts `.prev` back, when there is one |
 | during the build, the binary is as before | `building` | starts it |
 | during the build, the binary is missing or changed (also when it is complete) | `building` | puts `.prev` back and starts it |
-| during the first-run check | `checking` | starts the new binary, without a check; Roll back is available |
+| during the first-run check | `checking` | starts the new binary, without a check; Roll back is available. The phase stays until the app answers, runs for the boot grace or ends by itself |
 | after a failed update | `failed` | starts the app |
 
-- After `pulling`, `building` and `failed`, the next Update builds even when the pull brings
-  nothing new. `failed` stays until an update succeeds.
+- After `pulling`, `building`, `failed` and a file that cannot be read, the next Update builds
+  even when the pull brings nothing new. `failed` stays until an update succeeds.
 - `pulling`, `building` and `checking` found at the start are reported with one `alert` event.
+  When `start` is cut off again before that is settled, the next `start` finds it and reports it
+  again.
 - "Changed" means another size or time than before the build. When the update ran without a
   new backup, an untouched binary therefore stays, and `.prev` is put back only over a binary
   that the build touched.
@@ -1316,14 +1319,16 @@ and starts that, with an `alert` event.
 | Windows: the process cannot be created. The binary is missing or damaged | `.prev` is put back |
 | the app starts and then crashes or ends; this includes a cut off binary that dies by a signal, a missing library on macOS and a missing DLL on Windows | `start` keeps restarting it; press Roll back |
 | the working directory of the app cannot be entered (Linux, macOS) | `start` keeps trying; Roll back does not help |
-| there is no `.prev`, or it cannot be launched either | `start` gives up |
+| the update made no backup, or `.prev` cannot be launched either | `start` gives up; a `.prev` from an earlier update is not used |
 
 Not repaired:
 
 - When only `start` was killed, its running step may go on to its end. A step that still runs
   when the next `start` puts the binary back can replace it again afterwards. On Linux and macOS
   the next output of such a step can end it, because nobody reads it any more, and a service
-  manager such as systemd can end it together with `start`.
+  manager such as systemd can end it together with `start`. A binary replaced in this way is
+  started the next time the app is restarted, without a first-run check. The phase stays
+  `failed`, and Roll back is available.
 - On Windows, a Roll back by hand that is cut off between its two renames: the binary is then at
   `<binary>.old`, and the backup still at `<binary>.prev`.
 
