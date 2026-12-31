@@ -366,8 +366,9 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
                             << " on " << a.app << " (by " << a.requester() << ")";
     serveNotify(dataDir, a.app, "approval",
                 (a.action == "call" ? "call " + token::plainName(a.tool) : a.action) +
-                " requested by " + a.requester() + " (" + id +
-                ") - approve on the dashboard or `anchorbolt-server approvals`");
+                " requested by " + a.requester() + " (" + id + ")" +
+                (a.action == "restart" ? "; a restart during an update ends the update" : "") +
+                " - approve on the dashboard or `anchorbolt-server approvals`");
     for (int i = 0; i < 40 && !g_stop; i++) {
         this_thread::sleep_for(chrono::milliseconds(500));
         lock_guard<mutex> lock(g_approvalsMutex);

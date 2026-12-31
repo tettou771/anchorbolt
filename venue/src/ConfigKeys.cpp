@@ -102,6 +102,7 @@ const vector<ConfigKey>& configKeys() {
             member("update", ConfigType::Strings, &StartOptions::updateCmds, &StartOptions::updateCustom),
             member("grace", ConfigType::Number, &StartOptions::graceSec),
             member("watchdogTimeout", ConfigType::Number, &StartOptions::watchdogTimeoutSec),
+            member("updateTimeout", ConfigType::Number, &StartOptions::updateTimeoutSec),
             {"log", ConfigType::Object, true},
             member("log.dir", ConfigType::String, &StartOptions::logDir),
             member("log.keepDays", ConfigType::Number, &StartOptions::logKeepDays, &StartOptions::logKeepSet),

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Start.h"
+#include "UpdateMarker.h"
 #include "AppIdentity.h"
 #include "ConfigKeys.h"
 #include "RemoteRefusal.h"
@@ -106,6 +107,7 @@ struct StartOptions {
     int    port        = 47777;  // TRUSSC_MCP_PORT
     bool   portExplicit = false; // --port / config given -> exact, no scanning
     int    watchdogTimeoutSec = 10;  // unresponsive this long -> restart (0 = process-exit only)
+    int    updateTimeoutSec = 0;  // whole remote update; 0 or less means no limit
     int    graceSec    = 120;    // boot grace for endpoint notice and update audition;
                                  // a crash/exit still restarts immediately.
     string serverUrl;            // fleet server base URL (empty = no push; may be
@@ -210,7 +212,7 @@ extern atomic<bool> g_rebootPending;
 extern mutex g_rebootMutex;
 extern string g_rebootCmdId;
 extern string g_rebootBy;
-// Lock order: BackupResult, binary, state, reboot. Health checks use only state.
+// Lock order: BackupResult, binary, state, reboot, marker (leaf). Health checks use only state.
 // Wait for the supervision loop without holding any of these locks.
 extern mutex g_updateBinaryMutex;
 extern mutex g_updateMutex;
@@ -218,6 +220,8 @@ extern atomic<bool> g_updateVerify;
 extern uint64_t g_updateGeneration;
 extern bool g_updateBackupMade;
 extern bool g_updateCheckOpen, g_updateWaiting, g_updateRestoreFailed;
+extern bool g_updateCanEnd;
+extern atomic<bool> g_updateRestart;
 extern unsigned g_updateWaitRestarts;
 extern bool g_updateWaitCancelled;
 extern bool g_updateRolledBack;
@@ -236,7 +240,7 @@ extern mutex g_appMcpTokenMutex;
 extern string g_appMcpToken;
 extern atomic<bool> g_appMcp401Logged;
 extern atomic<bool> g_mismatchSaid;
-extern bool g_updateFailed;
+extern atomic<bool> g_updateFailed;
 extern atomic<int> g_outputReaders;
 #ifdef _WIN32
 extern atomic<bool> g_sessionWindowQuitting;
@@ -361,7 +365,8 @@ enum class FirstRunEnd { Exited, Signaled, CannotStart, Restarted, RebootFailed 
 enum class FirstRunDecision { Nothing, Pending, Rollback, NoBackup };
 FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, bool backupMade);
 // Manual rollback while the app may still be running. Empty reason on success.
-bool restorePreviousBinary(const fs::path& binary, string& reason);
+// Without `from` the backup at <binary>.prev is used.
+bool restorePreviousBinary(const fs::path& binary, string& reason, const fs::path& from = {});
 // Windows rename sequence, also exercised on POSIX with injected failures.
 using RollbackRename = function<void(const fs::path&, const fs::path&, error_code&)>;
 bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& reason,

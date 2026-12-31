@@ -930,6 +930,7 @@ int cmdDenySelftest(const vector<string>&) {
         if (temp.path.empty()) throw runtime_error("cannot create temp directory");
         skipped += rollbackSelftest(temp.path, expect);
         skipped += updateFirstRunSelftest(temp.path, expect);
+        skipped += updateMarkerSelftest(temp.path, expect);
         fs::path config = temp.path / "anchorbolt.json";
         auto write = [&](const fs::path& path, const string& content) {
             ofstream out(path, ios::binary);

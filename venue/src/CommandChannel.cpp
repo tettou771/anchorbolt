@@ -486,18 +486,28 @@ struct CommandChannel::Core {
             // click or a repeated request restarts the app once. The
             // supervisor's own restarts (exit, hang) are not counted.
             auto now = chrono::steady_clock::now();
-            if (lastRemoteRestart && now - *lastRemoteRestart < kRemoteRestartInterval) {
+            lock_guard<mutex> stateLock(g_updateMutex);
+            if (g_updateHold && !g_updateCanEnd) {   // built; about to start
+                reply["ok"] = true;
+                reply["result"] = {{"message", "the app is stopped for an update; it starts when the update is over"}};
+            } else if (lastRemoteRestart && now - *lastRemoteRestart < kRemoteRestartInterval) {
                 auto ago = chrono::duration_cast<chrono::seconds>(now - *lastRemoteRestart).count();
                 reply["ok"] = false;
                 reply["error"] = "restart refused: the last remote restart was requested " +
                                  to_string(ago) + " s ago (at most one per " +
                                  to_string(kRemoteRestartInterval.count()) + " s)";
+            } else if (g_updateCanEnd) {
+                // The way out of a step that never ends. The app starts, or is
+                // restarted, once the update is over.
+                lastRemoteRestart = now;
+                g_updateRestart = true;
+                reply["ok"] = true;
+                reply["result"] = {{"message", g_updateHold
+                    ? "restart initiated: the running update is ended and the app is started on the previous binary"
+                    : "restart initiated: the running update is ended, then the app is restarted"}};
             } else {
                 lastRemoteRestart = now;
-                {
-                    lock_guard<mutex> lock(g_updateMutex);
-                    g_restartRequested = true;
-                }
+                g_restartRequested = true;
                 reply["ok"] = true;
                 reply["result"] = {{"message", "restart initiated"}};
             }
@@ -567,6 +577,7 @@ struct CommandChannel::Core {
                     reply["ok"] = false;
                     reply["error"] = "restoring previous binary failed: " + reason;
                 } else {
+                    markUpdateFailed();
                     eventLog("[update] manual rollback: previous binary restored; restarting");
                     lock_guard<mutex> lock(g_updateMutex);
                     ++g_updateGeneration;

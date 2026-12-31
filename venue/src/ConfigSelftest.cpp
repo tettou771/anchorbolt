@@ -61,7 +61,7 @@ Json applied(const StartOptions& o) {
         {"denyCall", o.denyCall}, {"denyRestart", o.denyRestart}, {"denyUpdate", o.denyUpdate},
         {"denyReboot", o.denyReboot}, {"monitorOnly", o.monitorOnly}, {"noScreenshots", o.noScreenshots},
         {"noDisk", o.noDisk}, {"mcpToken", o.mcpToken}, {"update", o.updateCmds},
-        {"grace", o.graceSec}, {"watchdogTimeout", o.watchdogTimeoutSec},
+        {"grace", o.graceSec}, {"watchdogTimeout", o.watchdogTimeoutSec}, {"updateTimeout", o.updateTimeoutSec},
         {"log.dir", o.logDir}, {"log.keepDays", o.logKeepDays}, {"spool.keepDays", o.spoolKeepDays},
         {"spool.maxMB", o.spoolMaxMB}, {"thumb.interval", o.thumbIntervalSec},
         {"thumb.width", o.thumbWidth}, {"thumb.quality", o.thumbQuality}};
@@ -741,6 +741,11 @@ int cmdConfigSelftest(const vector<string>&) {
             StartOptions invalid;
             expect("parseArgs rejects " + row.second, !parseArgs(row.first, invalid));
         }
+        StartOptions timeout;
+        expect("update timeout default", timeout.updateTimeoutSec == 0);
+        for (int seconds : {45, 1800, 0, -1})
+            expect("update timeout flag " + to_string(seconds),
+                parseArgs({"--update-timeout", to_string(seconds)}, timeout) && timeout.updateTimeoutSec == seconds);
         fs::path selected;
         StartOptions repeated;
         expect("repeated config last counts", configArgument({"--config", "one", "--config", "two"}, selected) && selected == "two");

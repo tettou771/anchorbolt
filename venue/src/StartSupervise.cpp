@@ -149,7 +149,7 @@ struct SuperviseState {
 
     void pollInbox() {
         for (const auto& event : takeSuperviseEvents()) {
-            if (event.kind == "alert") fireEvent(event.kind, event.text);
+            if (event.kind != "note") fireEvent(event.kind, event.text);
             else if (in.push) in.push->alert(event.kind, event.text);
         }
         if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
@@ -254,6 +254,40 @@ struct AppRun {
     explicit AppRun(SuperviseState& supervisor)
         : state(supervisor), in(state.in), opt(in.opt), appGit(state.appGit) {}
 
+    // The first launch after an unfinished first-run check failed: put the
+    // previous binary back, once. False: give up as for any other binary.
+    bool restoreUnchecked() {
+        if (in.firstLaunch != FirstLaunch::UncheckedBackup) return false;
+        in.firstLaunch = FirstLaunch::Normal;
+        lock_guard<mutex> binaryLock(g_updateBinaryMutex);
+        // A cut from here on is found as a build to undo.
+        setUpdatePhase(UpdatePhase::Building, true);
+        string reason;
+        bool restored = false;
+        try { restored = restorePreviousBinary(opt.runPath, reason); }
+        catch (const exception& e) { reason = e.what(); }
+        catch (...) { reason = "unknown exception"; }
+        if (!restored) {
+            setUpdatePhase(UpdatePhase::Checking, true);
+            eventLog("[update] the previous binary could not be put back: " + reason);
+            return false;
+        }
+        markUpdateFailed();
+        string text = "the new binary could not be started and its first-run check had not finished; "
+                      "the previous binary was put back; starting it. The next Update builds the new one again";
+        eventLog("[update] " + text);
+        state.fireEvent("alert", text);
+        restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
+        return true;
+    }
+
+    // The unchecked binary could be launched: nothing is left to find at the next start.
+    void launchJudged() {
+        if (in.firstLaunch == FirstLaunch::Normal) return;
+        in.firstLaunch = FirstLaunch::Normal;
+        closeUpdateCheck();
+    }
+
     LaunchResult launch() {
 #ifdef _WIN32
         // A Windows replacement has a gap between renames. Look before the
@@ -307,6 +341,8 @@ struct AppRun {
             g_restartRequested = false;
             generation = g_updateGeneration;
         }
+        // An update or a Roll back since then put another binary in place.
+        if (audit || g_updateFailed) in.firstLaunch = FirstLaunch::Normal;
         if (g_stop) return LaunchResult::StopAsked;
         proc = spawnApp(opt, logFile, g_store, launchToken);
 #ifdef _WIN32
@@ -326,6 +362,7 @@ struct AppRun {
                 firstRunEnd = FirstRunEnd::CannotStart;
                 return LaunchResult::CannotStart;
             }
+            if (restoreUnchecked()) return LaunchResult::CannotStart;
             // CreateProcess fails synchronously — almost always a bad path.
             logError("anchorbolt") << "app failed to launch (bad path?); giving up";
             eventLog("app failed to launch; giving up");
@@ -372,6 +409,7 @@ struct AppRun {
         firstRunEnd = exit.giveUp ? FirstRunEnd::CannotStart :
             exit.signaled ? FirstRunEnd::Signaled : FirstRunEnd::Exited;
         if (exit.giveUp && !audit) {
+            if (restoreUnchecked()) return RunEnd::Restart;
             logError("anchorbolt") << how << "; giving up";
             eventLog(how + "; giving up");
             state.fireEvent("down", how + "; giving up");
@@ -379,6 +417,7 @@ struct AppRun {
             closeProc(proc);
             return RunEnd::GaveUp;
         }
+        launchJudged();
         logWarning("anchorbolt") << how;
         eventLog(how + " (" + machineMemNote() + ")");
         restartReason = makeRestartReason(exit.signaled ? RestartCause::EndedBySignal
@@ -606,6 +645,7 @@ struct AppRun {
                                 to_string(state.restarts) + ")");
             }
             finishAudit("update verified: app healthy on the new binary");
+            launchJudged();
         }
         discoverTools(pollLink);
         // New TrussC reports its grant directly; older apps expose tools.
@@ -700,6 +740,7 @@ struct AppRun {
             logNotice("anchorbolt") << msg;
             eventLog(msg);
             finishAudit("update verified: app survived the boot grace without a health endpoint");
+            launchJudged();
         }
         return nullopt;
     }
@@ -837,6 +878,7 @@ struct AppRun {
         eventLog("[update] " + text);
         state.fireEvent("update", text);
         closeCheck();
+        closeUpdateCheck();
     }
 
     void rollbackUpdate() {
@@ -873,19 +915,12 @@ struct AppRun {
             }
             if (decision == FirstRunDecision::Rollback) {
                 // Once begun, finish the restore and report it even on stop.
-                bool restored = false;
-                try {
-                    string reason;
-                    restored = restorePreviousBinary(opt.runPath, reason);
-                    text = !restored ? "rollback FAILED: " + reason :
-                        firstRunEnd == FirstRunEnd::CannotStart
-                        ? "rolling back: the new binary could not be started; previous binary restored"
-                        : "rolling back: the new binary exited before passing the boot grace; previous binary restored";
-                } catch (const exception& e) {
-                    text = string("rollback FAILED: ") + e.what();
-                } catch (...) {
-                    text = "rollback FAILED: unknown exception";
-                }
+                string reason;
+                bool restored = restoreUpdateBackup(opt.runPath, reason);
+                text = !restored ? "rollback FAILED: " + reason :
+                    firstRunEnd == FirstRunEnd::CannotStart
+                    ? "rolling back: the new binary could not be started; previous binary restored"
+                    : "rolling back: the new binary exited before passing the boot grace; previous binary restored";
                 {
                     lock_guard<mutex> lock(g_updateMutex);
                     g_updateBackupMade = !restored;
@@ -903,8 +938,10 @@ struct AppRun {
                 }
             }
         }
-        if (decision == FirstRunDecision::NoBackup)
+        if (decision == FirstRunDecision::NoBackup) {
+            closeUpdateCheck();
             text = "the new binary did not pass its first run and there is no previous binary from this update; it is not rolled back";
+        }
         if (!text.empty()) {
             eventLog("[update] " + text);
             state.fireEvent(decision == FirstRunDecision::NoBackup ? "alert" : "update", text);
@@ -942,7 +979,9 @@ SuperviseResult superviseApp(SuperviseInputs& in) {
         if (end == RunEnd::Update) {
             run.holdForUpdate();
             if (g_stop) break;
-            run.restartReason = makeRestartReason(RestartCause::UpdateOver);
+            // Set when a remote restart ended the update.
+            run.restartReason = makeRestartReason(g_restartRequested ? RestartCause::RequestedByCommand
+                                                                     : RestartCause::UpdateOver);
         }
         if (state.afterFailedReboot && end != RunEnd::Reboot) {
             if (chrono::steady_clock::now() - run.bootAt >= chrono::seconds(kAfterRebootShortSec))

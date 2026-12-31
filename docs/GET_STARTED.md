@@ -217,7 +217,11 @@ own with an empty input: a custom `update` step can no longer ask for a password
 passphrase at the terminal of `anchorbolt start`.
 
 After 0.17.0 a remote update stops the app before the build (before, it kept running until
-the build had succeeded): the screen is empty during the build.
+the build had succeeded): the screen is empty during the build. By default there is no
+time limit: a step that never ends keeps the app down until someone presses Restart, which ends
+the update. To end it by itself, set `updateTimeout` (in seconds) in `anchorbolt.json`. Set it
+also when nobody can press Restart: on a venue with `--deny-restart`, or with a server whose
+`--allow-commands` has `update` but not `restart`; or allow `restart`.
 
 ### Sign in with Google (self-hosted)
 
@@ -458,9 +462,10 @@ with `mcp::setToolLevel(mcp::ToolLevel::Control)`; no venue-side flag is needed
 Monitoring alone needs only the HTTP route.
 
 > Remote update is allowed for operators by default — the detail view's
-> **Update** button runs `git pull` + rebuild on the venue machine. The app is stopped
-> while it builds and started again afterwards; when the build fails, that is the
-> previous binary. An app that must never be updated remotely opts out with `--deny-update`.
+> **Update** button runs `git pull` + rebuild on the venue machine. If there is
+> something to build, the app is stopped while it builds and started again afterwards; when
+> the build fails, that is the previous binary. An app that must never be updated remotely
+> opts out with `--deny-update`.
 >
 > **Reboot machine** restarts the whole venue machine (Linux: `systemctl reboot`;
 > Windows: `shutdown /r /f /t 0`; macOS: not supported). It is carried out when asked,
@@ -624,6 +629,7 @@ from; `anchorbolt start` next to an `anchorbolt.json` picks it up automatically:
   "args": ["--fullscreen"],
   "tokenFile": "osaka.token",
   "watchdogTimeout": 10,
+  "updateTimeout": 0,
   "notify": [ { "preset": "slack", "urlFile": "slack.url" } ]
 }
 ```

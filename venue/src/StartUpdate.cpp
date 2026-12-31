@@ -148,7 +148,7 @@ bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& r
     return true;
 }
 
-bool restorePreviousBinary(const fs::path& binary, string& reason) {
+bool restorePreviousBinary(const fs::path& binary, string& reason, const fs::path& from) {
     reason.clear();
     error_code ec;
 #ifdef _WIN32
@@ -185,7 +185,8 @@ bool restorePreviousBinary(const fs::path& binary, string& reason) {
         target = next.is_absolute() ? next : directory / next;
     }
 #endif
-    fs::path prev = binary.string() + ".prev", tmp = target.string() + ".rollback";
+    fs::path prev = from.empty() ? fs::path(binary.string() + ".prev") : from;
+    fs::path tmp = target.string() + ".rollback";
     if (!copyBinary(prev, tmp, reason, true)) return false;
 #ifdef _WIN32
     bool replaced = replaceRunningBinary(tmp, target, reason, renameBinary);
@@ -269,6 +270,15 @@ string deriveProjectDir(const fs::path& runPath, const string& cwd) {
     return cwd;
 }
 
+// Under g_updateMutex. A restart that was asked for meanwhile happens now.
+static void updateOver() {
+    if (g_updateRestart.exchange(false)) g_restartRequested = true;
+    g_updateCanEnd = false;
+    g_updateWaiting = false;
+    g_updateHold = false;
+    g_updateRunning = false;
+}
+
 // Runs detached: pipeline output streams into the supervisor event log line
 // by line (prefixed "[update]"), which the log push forwards live — the
 // dashboard's log panel doubles as the build console.
@@ -305,9 +315,24 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         }
         BinaryBackup backup;
         bool keepPrevious = false, committed = false;
-        uintmax_t originalSize = 0;
-        fs::file_time_type originalTime{};
-        bool originalKnown = false;
+        optional<pair<uint64_t, int64_t>> before;
+        bool markerWritten = false, appStopped = false;
+        bool stepLeft = false;
+        string gitBefore, gitAfter;
+        optional<chrono::steady_clock::time_point> began;
+        enum class EndUpdate { No, StartEnds, Restart, Limit };
+        auto endUpdate = [&]() {
+            if (stopping()) return EndUpdate::StartEnds;
+            if (g_updateRestart) return EndUpdate::Restart;
+            if (began && opt.updateTimeoutSec > 0 &&
+                chrono::steady_clock::now() - *began >= chrono::seconds(opt.updateTimeoutSec))
+                return EndUpdate::Limit;
+            return EndUpdate::No;
+        };
+        auto limitText = [&]() {
+            return opt.updateTimeoutSec % 60 == 0 ? to_string(opt.updateTimeoutSec / 60) + " min" :
+                to_string(opt.updateTimeoutSec) + " s";
+        };
         string waitLimit;
         struct StagedBackup {
             const string& binary;
@@ -327,48 +352,105 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (backup.status == BackupStatus::Failed) return;
             staged.pending = false;
             committed = true;
-            error_code ec;
-            originalSize = fs::file_size(opt.runPath, ec);
-            if (!ec) {
-                originalTime = fs::last_write_time(opt.runPath, ec);
-                originalKnown = !ec;
-            }
+            before = binaryStamp(opt.runPath);
             if (!keepPrevious) {
                 lock_guard<mutex> lock(g_updateMutex);
                 // An earlier check stays pending; .prev no longer belongs to it.
                 g_updateBackupMade = false;
             }
         };
-        auto putBack = [&]() {
-            if (!committed || backup.status != BackupStatus::Kept) return;
-            lock_guard<mutex> binaryLock(g_updateBinaryMutex);
-            error_code ec;
-            if (fs::exists(opt.runPath, ec) && originalKnown) {
-                auto size = fs::file_size(opt.runPath, ec);
-                if (!ec && size == originalSize) {
-                    auto time = fs::last_write_time(opt.runPath, ec);
-                    if (!ec && time == originalTime) return;
-                }
+        enum class PutBack { Running, Restored, Unchanged, NoBackup, Failed };
+        auto stateText = [](PutBack state) -> string {
+            switch (state) {
+                case PutBack::Running: return "the app keeps running";
+                case PutBack::Restored: return "the previous binary was put back and the app is started again";
+                case PutBack::Unchanged: return "the app is started again on the previous binary";
+                case PutBack::NoBackup: return "there is no previous binary";
+                case PutBack::Failed: return "the previous binary could not be put back";
             }
+            return "";
+        };
+        auto putBack = [&]() {
+            if (!committed) return PutBack::Unchanged;
+            lock_guard<mutex> binaryLock(g_updateBinaryMutex);
+            if (foundBinary(opt.runPath, before) == FoundBinary::Same) return PutBack::Unchanged;
+            if (backup.status != BackupStatus::Kept) return PutBack::NoBackup;
             string reason;
-            if (restorePreviousBinary(opt.runPath, reason)) {
-                eventLog("[update] the previous binary was put back");
-                if (keepPrevious) {
-                    lock_guard<mutex> lock(g_updateMutex);
-                    ++g_updateGeneration;
-                    g_updateVerify = false;
-                    g_updateBackupMade = false;
-                    g_updateCheckOpen = false;
-                    g_updateRestoreFailed = false;
-                    g_updateRolledBack = true;
-                }
-            } else eventLog("[update] the previous binary could not be put back: " + reason);
+            if (!restorePreviousBinary(opt.runPath, reason)) {
+                eventLog("[update] the previous binary could not be put back: " + reason);
+                return PutBack::Failed;
+            }
+            eventLog("[update] the previous binary was put back");
+            if (keepPrevious) {
+                lock_guard<mutex> lock(g_updateMutex);
+                ++g_updateGeneration;
+                g_updateVerify = false;
+                g_updateBackupMade = false;
+                g_updateCheckOpen = false;
+                g_updateRestoreFailed = false;
+                g_updateRolledBack = true;
+            }
+            return PutBack::Restored;
+        };
+        // A pull that changed nothing leaves the previous check or failure intact.
+        auto beforeBuild = [&](bool unchanged) {
+            if (!unchanged) { markUpdateFailed(); return; }
+            bool checking, kept;
+            {
+                lock_guard<mutex> lock(g_updateMutex);
+                checking = g_updateCheckOpen;
+                kept = g_updateBackupMade;
+            }
+            if (checking && !g_updateFailed) {
+                setUpdateMarker({opt.runPath, UpdatePhase::Checking, kept, nullopt, gitBefore, gitAfter});
+                bool open;   // the check can have ended meanwhile
+                { lock_guard<mutex> lock(g_updateMutex); open = g_updateCheckOpen; }
+                if (!open) closeUpdateCheck();
+            } else if (!g_updateFailed) clearUpdateMarker();
+            // Looked at last: a binary can also be put back during the pull.
+            if (g_updateFailed)
+                setUpdateMarker({opt.runPath, UpdatePhase::Failed, false, nullopt, gitBefore, gitAfter});
+        };
+        auto failed = [&]() {
+            if (!markerWritten) return appStopped ? PutBack::Unchanged : PutBack::Running;
+            if (!appStopped) {
+                string now = gitHash(opt.projectDir);
+                beforeBuild(!stepLeft && now == gitBefore);
+                return PutBack::Running;
+            }
+            g_updateFailed = true;
+            PutBack state;
+            try { state = putBack(); }
+            catch (const exception& e) {
+                eventLog(string("[update] the previous binary could not be put back: ") + e.what());
+                return PutBack::Failed;
+            } catch (...) {
+                eventLog("[update] the previous binary could not be put back: unknown exception");
+                return PutBack::Failed;
+            }
+            if (state != PutBack::Failed) markUpdateFailed();
+            return state;
+        };
+        auto alert = [&](const string& text, PutBack state, bool exception = false) {
+            if (!stopping()) queueSuperviseEvent("alert", text + "; " + stateText(state) +
+                (exception ? ". The reason is in the log" : ". The output is in the log"));
         };
         auto stopped = [&](const string& cmd = "", bool left = false) {
-            eventLog("[update] stopped: start is ending" +
-                     (cmd.empty() ? string() : (left ? "; a program of the step is still running: " : "; the step was ended: ") + cmd));
-            g_updateFailed = true;
-            putBack();
+            stepLeft = left;
+            auto end = endUpdate();
+            string why = end == EndUpdate::Limit ? "stopped after " + limitText() + " (--update-timeout)" :
+                end == EndUpdate::Restart ? "stopped: a restart was requested" : "stopped: start is ending";
+            if (!cmd.empty())
+                why += (left ? "; a program of the step may still be running: " : "; the step was ended: ") + cmd;
+            eventLog("[update] " + why);
+            auto state = failed();
+            if (end == EndUpdate::Limit) alert("update stopped after " + limitText(), state);
+            if (end == EndUpdate::Restart) {
+                const string text = "update ended by a restart request";
+                if (state == PutBack::NoBackup || state == PutBack::Failed) alert(text, state);
+                else if (!stopping()) queueSuperviseEvent("update", text + "; " +
+                    (state == PutBack::Running ? "the app is restarted" : stateText(state)));
+            }
         };
         {
             unique_lock<mutex> binaryLock(g_updateBinaryMutex, defer_lock);
@@ -391,6 +473,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     if (!waiting || (!g_rebootPending &&
                         (!g_updateCheckOpen || g_updateRestoreFailed || restarts || expired))) {
                         g_updateWaiting = false;
+                        g_updateCanEnd = true;
                         keepPrevious = g_updateRestoreFailed || (waiting && g_updateCheckOpen);
                         if (keepPrevious && !g_updateRestoreFailed)
                             waitLimit = restarts ? to_string(kUpdateWaitRestarts) + " restarts" :
@@ -424,128 +507,162 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 queueSuperviseEvent("alert", text);
                 result->released = true;
                 lock_guard<mutex> stateLock(g_updateMutex);
-                g_updateRunning = false;
+                updateOver();
             }
             result->reason = reason;
             result->done = true;
         }
         result->cv.notify_one();
         if (backup.status == BackupStatus::Failed) return;
-        if (stopping()) { stopped(); return; }
+        try {
+            if (endUpdate() != EndUpdate::No) { stopped(); return; }
 #ifdef _WIN32
-        _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
+            _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
 #else
-        setenv("GIT_TERMINAL_PROMPT", "0", 1);  // never hang on a credential prompt
+            setenv("GIT_TERMINAL_PROMPT", "0", 1);  // never hang on a credential prompt
 #endif
-        eventLog("[update] started (" + to_string(opt.updateCmds.size()) +
-                         " steps in " + opt.projectDir + ")");
-        string gitBefore = gitHash(opt.projectDir);
-
-        auto beginBuild = [&]() {
-            eventLog("[update] stopping the app for the build");
-            g_updateHold = true;
-            while (!g_updateAppDown && !stopping())
-                this_thread::sleep_for(chrono::milliseconds(10));
-            if (stopping()) { stopped(); return false; }
-            unique_lock<mutex> binaryLock(g_updateBinaryMutex);
-            if (stopping()) { binaryLock.unlock(); stopped(); return false; }
-            commitBackup();
-            if (backup.status == BackupStatus::Failed) {
-                string text = "update stopped: the current binary could not be kept (" +
-                              backup.reason + "). The build did not run.";
-                eventLog(text);
-                queueSuperviseEvent("alert", text);
-                g_updateFailed = true;
-                return false;
+            began = chrono::steady_clock::now();
+            eventLog("[update] started (" + to_string(opt.updateCmds.size()) +
+                     " steps in " + opt.projectDir + ")");
+            gitBefore = gitHash(opt.projectDir);
+            if (endUpdate() != EndUpdate::No) { stopped(); return; }
+            if (!opt.updateCustom) {
+                error_code ec;
+                bool kept = backup.status == BackupStatus::Kept || fs::is_regular_file(opt.runPath + ".prev", ec);
+                setUpdateMarker({opt.runPath, UpdatePhase::Pulling, kept, binaryStamp(opt.runPath), gitBefore, ""});
+                markerWritten = true;
             }
-            return true;
-        };
-        if (opt.updateCustom && !beginBuild()) return;
-
-        bool ok = true;
-        for (size_t i = 0; i < opt.updateCmds.size(); ++i) {
-            if (stopping()) { stopped(); return; }
-            const string& cmd = opt.updateCmds[i];
-            eventLog("[update] $ " + cmd);
-#ifdef _WIN32
-            string full = "cd /d " + quotePath(opt.projectDir) + " && (" + cmd + ") 2>&1";
-#else
-            string full = "cd " + quotePath(opt.projectDir) + " && (" + cmd + ") 2>&1";
-#endif
-            auto step = sysutil::runStep(full, stopping,
-                [](const string& line) { eventLog("[update] " + line); });
-            if (step.end == sysutil::StepResult::Stopped) { stopped(cmd, step.left); return; }
-            if (step.end == sysutil::StepResult::NotStarted) {
-                eventLog("[update] FAILED to launch: " + cmd);
-                ok = false;
-                break;
-            }
-            int code = step.code;
-            if (code != 0) {
-                // A shared stop signal can end the step before start observes it.
-                auto until = chrono::steady_clock::now() + chrono::milliseconds(500);
-                while (!stopping() && chrono::steady_clock::now() < until)
+            auto beginBuild = [&]() {
+                if (endUpdate() != EndUpdate::No) { stopped(); return false; }
+                gitAfter = gitHash(opt.projectDir);
+                if (endUpdate() != EndUpdate::No) { stopped(); return false; }
+                eventLog("[update] stopping the app for the build");
+                queueSuperviseEvent("update", (gitAfter.empty() ? string("update") : "update to " + gitAfter) +
+                                   ": app stopped for the build");
+                appStopped = true;
+                g_updateHold = true;
+                while (!g_updateAppDown && endUpdate() == EndUpdate::No)
                     this_thread::sleep_for(chrono::milliseconds(10));
-                if (stopping()) { stopped(cmd); return; }
-                string fmsg = "update FAILED (exit " + to_string(code) + "): " + cmd +
-                              " - the previous binary is used";
-                eventLog("[update] " + fmsg);
-                if (auto n = g_notifier) n->notify("update", fmsg);
-                ok = false;
-                break;
-            }
-            // Smart skip, DEFAULT pipeline only (there step 1 IS the pull; a
-            // custom pipeline makes no such promise, so it always runs fully
-            // and restarts): if the pull brought nothing new, stop here —
-            // no regeneration, no rebuild, no restart. Pressing Update "just
-            // in case" costs seconds and touches nothing. After a rollback the
-            // binary is not the one this commit built, so it is built again.
-            if (i == 0 && !opt.updateCustom && (!keepPrevious || !waitLimit.empty()) &&
-                backup.status == BackupStatus::Kept) {
-                string gitAfter = gitHash(opt.projectDir);
-                bool rolledBack;
-                {
-                    lock_guard<mutex> lock(g_updateMutex);
-                    rolledBack = g_updateRolledBack;
+                if (endUpdate() != EndUpdate::No) { stopped(); return false; }
+                unique_lock<mutex> binaryLock(g_updateBinaryMutex);
+                if (endUpdate() != EndUpdate::No) { binaryLock.unlock(); stopped(); return false; }
+                commitBackup();
+                if (backup.status == BackupStatus::Failed) {
+                    string text = "update stopped: the current binary could not be kept (" +
+                                  backup.reason + "). The build did not run.";
+                    eventLog(text);
+                    queueSuperviseEvent("alert", text);
+                    markUpdateFailed();
+                    return false;
                 }
-                bool same = !gitAfter.empty() && gitAfter == gitBefore;
-                if (same && rolledBack)
-                    eventLog("[update] nothing new in the project (" + gitAfter +
-                             "), but the binary was rolled back: building again");
-                else if (same && g_updateFailed)
-                    eventLog("[update] nothing new in the project (" + gitAfter +
-                             "), but the last update failed: building again");
-                else if (same) {
-                    eventLog("[update] already up to date (" + gitAfter +
-                                     "); nothing to do, app keeps running");
+                setUpdateMarker({opt.runPath, UpdatePhase::Building, backup.status == BackupStatus::Kept,
+                                 before, gitBefore, gitAfter});
+                markerWritten = true;
+                return true;
+            };
+            if (opt.updateCustom && !beginBuild()) return;
+
+            int throwAfter = 0;
+            if (const char* value = getenv("ANCHORBOLT_TEST_UPDATE_THROW")) {
+                char* end = nullptr;
+                long n = strtol(value, &end, 10);
+                if (end != value && !*end && n >= 1 && n <= 99) throwAfter = (int)n;
+            }
+            for (size_t i = 0; i < opt.updateCmds.size(); ++i) {
+                if (endUpdate() != EndUpdate::No) { stopped(); return; }
+                const string& cmd = opt.updateCmds[i];
+                eventLog("[update] $ " + cmd);
+#ifdef _WIN32
+                string full = "cd /d " + quotePath(opt.projectDir) + " && (" + cmd + ") 2>&1";
+#else
+                string full = "cd " + quotePath(opt.projectDir) + " && (" + cmd + ") 2>&1";
+#endif
+                auto step = sysutil::runStep(full, [&] { return endUpdate() != EndUpdate::No; },
+                    [](const string& line) { eventLog("[update] " + line); });
+                stepLeft = step.left;
+                if (throwAfter == (int)i + 1) throw runtime_error("test");
+                if (step.end == sysutil::StepResult::Stopped || endUpdate() != EndUpdate::No) {
+                    stopped(cmd, step.left);
                     return;
                 }
+                if (step.end == sysutil::StepResult::NotStarted) {
+                    eventLog("[update] FAILED to launch: " + cmd);
+                    alert("update failed at step " + to_string(i + 1) + " (it could not be started)", failed());
+                    return;
+                }
+                if (step.code != 0) {
+                    // A shared stop signal can end the step before start observes it.
+                    auto until = chrono::steady_clock::now() + chrono::milliseconds(500);
+                    while (endUpdate() == EndUpdate::No && chrono::steady_clock::now() < until)
+                        this_thread::sleep_for(chrono::milliseconds(10));
+                    if (endUpdate() != EndUpdate::No) { stopped(cmd, step.left); return; }
+                    eventLog("[update] update FAILED (exit " + to_string(step.code) + "): " + cmd +
+                             (appStopped ? " - the previous binary is used" : " - the app keeps running"));
+                    alert("update failed at step " + to_string(i + 1) + " (exit " + to_string(step.code) + ")", failed());
+                    return;
+                }
+                // Smart skip, DEFAULT pipeline only (there step 1 IS the pull; a
+                // custom pipeline makes no such promise, so it always runs fully
+                // and restarts): if the pull brought nothing new, stop here —
+                // no regeneration, no rebuild, no restart. Pressing Update "just
+                // in case" costs seconds and touches nothing. After a rollback the
+                // binary is not the one this commit built, so it is built again.
+                if (i == 0 && !opt.updateCustom && (!keepPrevious || !waitLimit.empty()) &&
+                    backup.status == BackupStatus::Kept) {
+                    gitAfter = gitHash(opt.projectDir);
+                    if (endUpdate() != EndUpdate::No) { stopped(cmd, step.left); return; }
+                    bool rolledBack;
+                    {
+                        lock_guard<mutex> lock(g_updateMutex);
+                        rolledBack = g_updateRolledBack;
+                    }
+                    bool same = !gitAfter.empty() && gitAfter == gitBefore;
+                    if (same && rolledBack)
+                        eventLog("[update] nothing new in the project (" + gitAfter +
+                                 "), but the binary was rolled back: building again");
+                    else if (same && g_updateFailed)
+                        eventLog("[update] nothing new in the project (" + gitAfter +
+                                 "), but the last update failed: building again");
+                    else if (same) {
+                        eventLog("[update] already up to date (" + gitAfter + "); nothing to do, app keeps running");
+                        beforeBuild(true);
+                        return;
+                    }
+                }
+                if (i == 0 && !opt.updateCustom && !beginBuild()) return;
             }
-            if (i == 0 && !opt.updateCustom && !beginBuild()) return;
-        }
-        if (ok) {
-            error_code e2;
-            if (!fs::exists(opt.runPath, e2)) {
+            if (endUpdate() != EndUpdate::No) { stopped(); return; }
+            if (foundBinary(opt.runPath, before) == FoundBinary::Missing) {
                 // A "successful" pipeline that produced no binary (custom
-                // pipeline oddity): nothing to restart onto.
+                // pipeline oddity): nothing to start.
                 eventLog("[update] pipeline produced no binary at " + opt.runPath);
-                ok = false;
+                alert("update failed: there is no binary after the last step", failed());
+                return;
             }
-        }
-        if (ok) {
+            bool kept, ended;
+            {
+                lock_guard<mutex> lock(g_updateMutex);
+                ended = g_updateRestart;
+                g_updateCanEnd = false;   // from here on the new binary is started
+                kept = keepPrevious ? g_updateBackupMade : backup.status == BackupStatus::Kept;
+            }
+            if (ended) { stopped(); return; }
+            setUpdateMarker({opt.runPath, UpdatePhase::Checking, kept, nullopt, gitBefore, gitAfter});
             g_updateFailed = false;
             eventLog("[update] pipeline succeeded; starting the new binary");
             lock_guard<mutex> lock(g_updateMutex);
             ++g_updateGeneration;
-            // A kept backup counts only if the last update had made one.
-            if (!keepPrevious) g_updateBackupMade = backup.status == BackupStatus::Kept;
+            g_updateBackupMade = kept;
             g_updateCheckOpen = true;
             g_updateRestoreFailed = false;
             g_updateRolledBack = false;
             g_updateVerify = true;
-        } else {
-            g_updateFailed = true;
-            putBack();
+        } catch (const exception& e) {
+            eventLog(string("[update] failed: ") + e.what());
+            alert("update failed: an error in the update itself", failed(), true);
+        } catch (...) {
+            eventLog("[update] failed: unknown exception");
+            alert("update failed: an error in the update itself", failed(), true);
         }
     };
     bool waiting;
@@ -555,6 +672,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         if (g_rebootPending) return {false, "a reboot is in progress; try again after it"};
         if (g_updateRunning.exchange(true)) return {false, "an update is already running"};
         waiting = g_updateWaiting = g_updateCheckOpen && !g_updateRestoreFailed;
+        g_updateCanEnd = !waiting;
         g_updateWaitRestarts = 0;
         g_updateWaitCancelled = false;
         waitBegan = chrono::steady_clock::now();
@@ -566,9 +684,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 ~Finish() {
                     if (!result.released) {
                         lock_guard<mutex> lock(g_updateMutex);
-                        g_updateWaiting = false;
-                        g_updateHold = false;
-                        g_updateRunning = false;
+                        updateOver();
                     }
                 }
             } finish{*result};
@@ -582,13 +698,11 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     result->released = true;
                     {
                         lock_guard<mutex> stateLock(g_updateMutex);
-                        g_updateWaiting = false;
-                        g_updateRunning = false;
+                        updateOver();
                     }
                     result->done = true;
                     result->cv.notify_one();
                 } else {
-                    g_updateFailed = true;
                     eventLog("[update] failed: " + detail);
                 }
             };
@@ -599,8 +713,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         }).detach();
     } catch (...) {
         lock_guard<mutex> lock(g_updateMutex);
-        g_updateWaiting = false;
-        g_updateRunning = false;
+        updateOver();
         throw;
     }
     if (waiting)
@@ -612,7 +725,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
     if (!result->done)
         return {true, "update started: keeping the current binary first - progress streams into the log"};
     if (!result->reason.empty()) return {false, failureText(result->reason)};
-    return {true, "update started - progress streams into the log; the app is stopped while it builds"};
+    return {true, "update started - progress streams into the log; the app is stopped only if there is something to build"};
 }
 
 } // namespace startimpl

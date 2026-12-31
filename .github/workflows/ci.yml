@@ -448,7 +448,7 @@ jobs:
 
       # The binaries link GTK, GStreamer and FFmpeg: the build's packages.
       # liblz4 (records compression), inotify-tools (remote-desktop),
-      # Xvfb and Mesa (real-app).
+      # strace (command-limits), Xvfb and Mesa (real-app).
       - name: Dependencies
         run: |
           chmod +x venue/bin/anchorbolt server/bin/anchorbolt-server

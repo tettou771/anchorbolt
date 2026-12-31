@@ -1095,7 +1095,8 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   the venue's own refusal, and that is its result).
 - **Remote restart interval.** A venue takes a remote `restart` at most once
   per 60 s; a second one inside the window is refused with how long ago the
-  last one was requested. The supervisor's own restarts (exit, hang) are not
+  last one was requested. During an update a restart ends the update (see
+  *Remote update*). The supervisor's own restarts (exit, hang) are not
   counted.
 
 Delivery takes up to one poll: at most 3 s for an idle venue (plus the round
@@ -1171,6 +1172,26 @@ with the app running again, on the binary from before the update. The build outp
 live into the dashboard log panel. While the app is down `start` keeps sending heartbeats
 (without a `pid`), so the venue does not show as offline.
 
+**A step that never ends.** By default an update has no time limit: a step that never ends
+keeps the app down until someone presses **Restart**, or until the time limit you set.
+
+- **Restart ends the update.** The running step is ended, the steps after it do not run, the
+  previous binary is put back when the build touched it, and the app is started. During
+  `git pull` the app still runs: the pull is ended, then the app is restarted. The answer
+  and an `update` event say so. It counts as a remote restart (one per 60 s). The next Update
+  builds even when nothing is new; only when the pull had changed nothing is everything as
+  before the update. When all steps have succeeded, a Restart ends nothing any more: the
+  answer says that the app starts when the update is over. An update that still waits for an
+  earlier first-run check goes on waiting, and the app is restarted. There is no
+  Restart on a venue with `--deny-restart`, nor from a server whose `--allow-commands` has
+  `update` but not `restart` (the dashboard hides the button): set a time limit on the venue
+  in that case, or allow `restart`.
+- **Time limit:** `--update-timeout <sec>`, or `updateTimeout` in `anchorbolt.json`, for all
+  steps together (the wait for an earlier first-run check is not counted); the default `0`
+  means no limit. Past the limit the running step is ended, the previous binary is put back
+  and the app is started again, with an `alert` event. Choose more than your longest build
+  takes.
+
 ```mermaid
 flowchart TD
     U([Update]) --> W{"first-run check of the<br/>last update still open?"}
@@ -1179,22 +1200,24 @@ flowchart TD
     C -- not possible --> N["not started: answer or alert<br/>says why, app untouched"]
     C --> K{"custom update?"}
     K -- yes --> S
-    K -- no --> P["git pull<br/>(the app keeps running)"]
-    P -- "nothing new" --> E["already up to date:<br/>app and backup untouched"]
-    P -- failed --> PF["update failed:<br/>app untouched"]
-    P -- "something new, or the last<br/>update failed or was rolled back" --> S["stop the app"]
+    K -- no --> MP[/"phase: pulling"/] --> P["git pull<br/>(the app keeps running)"]
+    P -- "nothing new" --> E["already up to date:<br/>app and backup untouched,<br/>phase removed"]
+    P -- failed --> PF["alert, app untouched,<br/>phase as before the update"]
+    P -- "something new, or the last<br/>build failed or was rolled back" --> S["stop the app"]
     S --> B["rename .prev.new<br/>to .prev"]
-    B -- not possible --> O
-    B --> R["run the other steps<br/>(the app is down)"]
-    R -- "a step failed, or<br/>there is no binary" --> X["put .prev back when the binary<br/>is missing or was changed"]
-    X --> O["start the app again"]
-    R -- "all succeeded" --> F["start the new binary"]
+    B -- not possible --> MF
+    B --> MB[/"phase: building"/] --> R["run the other steps<br/>(the app is down)"]
+    R -- "a step failed, time limit,<br/>Restart, or there is no binary" --> X["put .prev back when the binary<br/>is missing or was changed"]
+    X --> MF[/"phase: failed<br/>and an event"/] --> O["start the app again"]
+    R -- "all succeeded" --> MC[/"phase: checking"/] --> F["start the new binary"]
     F --> G{"first-run check"}
-    G -- passed --> V([update verified])
-    G -- failed --> Y["restore .prev"] --> O2["start the previous binary"]
+    G -- passed --> V(["update verified,<br/>phase removed"])
+    G -- failed --> Y["restore .prev"] --> MG[/"phase: failed"/] --> O2["start the previous binary"]
 ```
 
 An update that runs without a new backup (two cases, below) has no copy and no rename.
+The time limit and a Restart count as a failed step. When the limit is reached during `git pull`, the app keeps
+running.
 
 The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
 it. Before the first step runs, `start` copies the current binary to `<binary>.prev.new`;
@@ -1239,7 +1262,8 @@ When `start` ends during an update (a stop, Ctrl+C, the end of the session), it 
 running step and the programs that step started, the steps after it do not run, and the
 binary is put back in the same way before `start` leaves. This takes up to about 2 s when
 a program does not end by itself; when one is still running after that (one that runs as
-another user, for example), the log says so, and it can still change the binary.
+another user, for example), the log says so, and it can still change the binary. If there is
+no time left to put the binary back, the next `start` does it.
 A program that a finished step left running is not touched. On Linux and macOS a step runs
 in a session of its own with an empty input, so it cannot ask at the terminal of `start`.
 Every program in that session is ended, also one in a process group of its own; a program
@@ -1251,22 +1275,100 @@ left behind keeps the output open there even when its own is redirected. So a st
 wait for the programs whose work the next step needs. On Linux and macOS, redirect the
 output of a program that stays (`>/dev/null 2>&1`).
 
-When `start` itself is killed, nothing puts the binary back, and the steps after the
-running one do not run. The running step may go on to its end or be cut off: on Linux and
-macOS its next output can end it, because nobody reads it any more, and a service manager
-such as systemd can end it together with `start`.
+**An update that is cut off.** When `start` itself is killed or the power fails, the next
+`start` repairs what is left. For this, an update keeps its phase in
+`<state dir>/<binary>-<hash>/update.json`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> pulling: before git pull
+    [*] --> building: custom update,<br/>app is down
+    pulling --> [*]: nothing new,<br/>or the pull changed nothing
+    pulling --> building: app is down,<br/>backup is made
+    pulling --> failed: cut off, or ended after<br/>the pull brought something
+    building --> checking: all steps succeeded
+    building --> failed: failed step, time limit,<br/>Restart, stop, or cut off
+    checking --> [*]: update verified
+    checking --> failed: previous binary restored
+    [*] --> failed: Roll back
+    failed --> pulling: next Update
+    failed --> building: next Update,<br/>custom update
+    checking --> [*]: cut off, then<br/>the new binary runs
+```
+
+| cut off | phase in the file | what the next `start` does |
+|---|---|---|
+| before the update began, or after it was verified | none | starts the app |
+| during `git pull`, or until the backup is made | `pulling` | starts the app on the binary in place: no build step has run |
+| during `git pull`, and the binary is missing | `pulling` | puts back the copy `<binary>.prev.new`, which is the binary that was running, and starts it; `.prev` stays. Without a complete copy it puts `.prev` back, when there is one |
+| during the build, the binary is as before | `building` | starts it |
+| during the build, the binary is missing or changed (also when it is complete) | `building` | puts `.prev` back and starts it |
+| during the first-run check | `checking` | starts the new binary, without a check; Roll back is available. The phase stays until the app answers, runs for the boot grace or ends by itself |
+| while `.prev` is put back after a failed first-run check | `building` | puts `.prev` back and starts it |
+| after an update that failed or was ended | `failed` | starts the app |
+
+- After `pulling`, `building`, `failed` and a file that cannot be read, the next Update builds
+  even when the pull brings nothing new. `failed` stays until an update succeeds.
+- `pulling`, `building` and `checking` found at the start are reported with one `alert` event.
+  When `start` is cut off again before that is settled, the next `start` finds it and reports it
+  again.
+- "Changed" means another size or time than before the build. When the update ran without a
+  new backup, an untouched binary therefore stays, and `.prev` is put back only over a binary
+  that the build touched.
+- The repair only copies `.prev` into place: it runs no step and starts no build, so it also
+  works with `--deny-update` and `--monitor-only`. If it fails, the next `start` tries again.
+- It replaces a binary you built by hand after the cut, too. To keep that one, delete
+  `update.json` before you run `start`.
+- Without a `.prev` from this update there is nothing to put back; the event says so.
+- A file that cannot be read is renamed to `update.unreadable-<date>.json`, with an `alert`
+  event, and the app is started. If the file cannot be written, the update goes on and the log
+  says that a cut is not repaired. `--no-disk` neither writes nor reads it.
+
+The first launch after `checking` has one exception. When the new binary cannot be launched at
+all, `start` would give up, and nobody could press Roll back. So it puts `.prev` back, once,
+and starts that, with an `alert` event.
+
+| at the first launch after `checking` | |
+|---|---|
+| Linux, macOS: the launch ends with exit code 127. The binary is missing, not executable, or refused by the system; on Linux also when a shared library is missing; also an app that itself ends with 127 | `.prev` is put back |
+| Windows: the process cannot be created. The binary is missing or damaged | `.prev` is put back |
+| the app starts and then crashes or ends; this includes a cut off binary that dies by a signal, a missing library on macOS and a missing DLL on Windows | `start` keeps restarting it; press Roll back |
+| the working directory of the app cannot be entered (Linux, macOS) | `start` keeps trying; Roll back does not help |
+| the update made no backup, or `.prev` cannot be launched either | `start` gives up; a `.prev` from an earlier update is not used |
+
+Not repaired:
+
+- When only `start` was killed, its running step may go on to its end. A step that still runs
+  when the next `start` puts the binary back can replace it again afterwards. On Linux and macOS
+  the next output of such a step can end it, because nobody reads it any more, and a service
+  manager such as systemd can end it together with `start`. A binary replaced in this way is
+  started the next time the app is restarted, without a first-run check. The phase stays
+  `failed`, and Roll back is available.
+- On Windows, a Roll back by hand that is cut off between its two renames: the binary is then at
+  `<binary>.old`, and the backup still at `<binary>.prev`.
 
 `<binary>.prev.new`, `<binary>.rollback` and (Windows) `<binary>.old` are temporary names
-beside the binary; do not keep files of these names there.
+beside the binary; do not keep files of these names there. A `.prev.new` that an update left
+behind is removed at the next start of `start`.
 
 Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app, its binary or the backup (pressing Update
 "just in case" is free, and Roll back still goes to the older binary); and a
-failed attempt is remembered, so the next Update runs fully instead of being skipped
-even when nothing is new. After a rollback, by hand or by the first-run
-check, the next Update builds even when nothing is new, until `start` ends or an update
-has finished: a Roll back is not kept against the next Update, which installs the
-project's current commit again. The agent reports the project's git commit
+failed build is remembered, so the next Update runs fully instead of being skipped
+even when nothing is new, also after another start of `start`. A `git pull` that fails is not a
+failed build: it leaves everything as it was. After a rollback, by hand or by the first-run
+check, the next Update builds in the same way: a Roll back is not kept against the next
+Update, which installs the project's current commit again.
+
+An update sends these events; the commands and their output are only in the log:
+
+| event | when |
+|---|---|
+| `update` | the app is stopped for the build; a Restart ended the update; the first-run check passed, or the previous binary was restored after it |
+| `alert` | a step failed (its number and exit code), the time limit was reached, the backup could not be made or put back, or an update that was cut off was found at the start |
+| `note` | an update waited too long for an earlier check, or a Roll back cancelled it while it waited |
+
+The agent reports the project's git commit
 under `venue.git` on every heartbeat, so the wall shows which app runs which version.
 
 It is remote code execution by definition, so it is gated on the operator role

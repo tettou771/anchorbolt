@@ -22,6 +22,7 @@ struct SuperviseInputs {
     RdScanner* rdScanner;
     bool canReboot;
     string& pruneDay;   // the day old logs were last pruned
+    FirstLaunch firstLaunch = FirstLaunch::Normal;   // until that launch is judged
 };
 
 struct SuperviseResult {

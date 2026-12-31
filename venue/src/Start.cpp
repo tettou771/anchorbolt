@@ -128,6 +128,8 @@ uint64_t g_updateGeneration = 0;
 bool g_updateBackupMade = false;
 bool g_updateCheckOpen = false;
 bool g_updateWaiting = false;
+bool g_updateCanEnd = false;             // a remote restart ends the running update
+atomic<bool> g_updateRestart{false};     // one asked for that
 bool g_updateWaitCancelled = false;
 bool g_updateRestoreFailed = false;
 unsigned g_updateWaitRestarts = 0;
@@ -230,8 +232,8 @@ atomic<bool> g_mismatchSaid{false};
 // a retry must not be short-circuited by the "already up to date" skip, or a
 // transient build failure (disk full etc.) could never be retried. Whichever
 // commit it was: a lookup of it could fail as well.
-// Single writer: only one update thread runs at a time (g_updateRunning).
-bool g_updateFailed = false;
+// Set again at the next start from the update marker.
+atomic<bool> g_updateFailed{false};
 
 // The store `start` runs with; set once in cmdStart, never destroyed
 // (a detached sender thread may still log at exit).
@@ -366,6 +368,18 @@ static int runStart(const vector<string>& args) {
     // don't depend on our cwd.
     vector<string> tried;
     fs::path runPath = resolveApp(opt.runPath, tried);
+    // An update that was cut off can have removed the binary. recoverUpdate puts
+    // it back once this start holds the supervisor lock.
+    if (runPath.empty() && !opt.noDisk) {
+        for (const auto& path : tried) {
+            UpdateMarker marker;
+            if (readUpdateMarker(pairTokenFile(path).parent_path() / "update.json", path, marker) == MarkerRead::Ok &&
+                marker.phase != UpdatePhase::Failed && !updateBackup(marker, path).empty()) {
+                runPath = path;
+                break;
+            }
+        }
+    }
     if (runPath.empty()) {
         cerr << "anchorbolt start: no app found. Looked for:" << endl;
         for (auto& t : tried) cerr << "  " << t << endl;
@@ -758,6 +772,7 @@ static int runStart(const vector<string>& args) {
         logNotice("anchorbolt") << "cannot check autostart information; continuing start";
         eventLog("cannot check autostart information; continuing start");
     }
+    FirstLaunch firstLaunch = recoverUpdate(opt, stateFolder);
     if (push) channel.emplace(opt, runId);
     const bool canReboot = rebootSupported();
     // Remote desktop report: scanned only when there is a server to tell,
@@ -776,7 +791,7 @@ static int runStart(const vector<string>& args) {
     }
     SuperviseInputs superviseInputs{opt, inbox, inheritedMcpToken, mcpTokenFile,
         mcpTokenWritten, notifier.get(), push.get(), channel ? &*channel : nullptr,
-        rdScanner.get(), canReboot, pruneDay};
+        rdScanner.get(), canReboot, pruneDay, firstLaunch};
     SuperviseResult result = superviseApp(superviseInputs);
     if (result.gaveUp) return finish(1);
     if (channel) channel->stop();   // its last results go out while the records drain
