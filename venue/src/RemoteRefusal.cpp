@@ -804,12 +804,12 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     fs::path marker = dir / "marker", ready = dir / "ready";
     lines.clear();
     result = sysutil::runStep("echo marker > " + quoted(marker), []() { return true; }, onLine);
-    expect("runStep already stopped starts nothing", result.end == StepResult::Stopped &&
+    expect("runStep already stopped starts nothing", result.end == StepResult::Stopped && !result.left &&
            !fs::exists(marker) && lines.empty());
 #ifdef _WIN32
     if (!sysutil::haveTool("powershell.exe")) {
-        cout << "SKIP 7 runStep children (PowerShell is not installed), SIGTERM, stdin, NUL and closed pipe (POSIX only)" << endl;
-        return skipped + 7;
+        cout << "SKIP 9 runStep children (PowerShell is not installed), SIGTERM, own groups, stdin, NUL and closed pipe (POSIX only)" << endl;
+        return skipped + 9;
     }
     fs::path child = dir / fs::u8path("step child \xc3\xa9.cmd");
     write(child, "@echo off\r\nset \"step_dir=%~dp0\"\r\n"
@@ -835,7 +835,7 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     };
     deadline = began + chrono::seconds(20);
     result = sysutil::runStep(silent, stopWhenReady, onLine);
-    expect("runStep silent stop is bounded", result.end == StepResult::Stopped &&
+    expect("runStep silent stop is bounded", result.end == StepResult::Stopped && !result.left &&
            chrono::steady_clock::now() - childReady < chrono::seconds(5) && lines.empty());
     this_thread::sleep_until(childReady + chrono::milliseconds(1600));
     expect("runStep stopped child cannot write marker", fs::exists(ready) && !fs::exists(marker));
@@ -857,8 +857,25 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     result = sysutil::runStep(silent, stopWhenReady, onLine);
     bool bounded = chrono::steady_clock::now() - childReady < chrono::seconds(5);
     this_thread::sleep_until(childReady + chrono::milliseconds(2300));
-    expect("runStep child ignoring SIGTERM is ended", result.end == StepResult::Stopped && bounded &&
+    expect("runStep child ignoring SIGTERM is ended", result.end == StepResult::Stopped && !result.left && bounded &&
            fs::exists(ready) && !fs::exists(marker));
+    if (sysutil::haveTool("bash")) {
+        for (bool ignoreTerm : {false, true}) {
+            fs::remove(ready);
+            fs::remove(marker);
+            write(child, string(ignoreTerm ? "trap '' TERM; " : "") + "echo ready > " + quoted(ready) +
+                         "; sleep 2; echo marker > " + quoted(marker) + "\n");
+            deadline = chrono::steady_clock::now() + chrono::seconds(20);
+            result = sysutil::runStep("bash -c " + sysutil::quoteArg("set -m; " + launch + " & wait"), stopWhenReady, onLine);
+            bounded = chrono::steady_clock::now() - childReady < chrono::seconds(5);
+            this_thread::sleep_until(childReady + chrono::milliseconds(2300));
+            expect(ignoreTerm ? "runStep own group ignoring SIGTERM is ended" : "runStep own group is ended",
+                   result.end == StepResult::Stopped && !result.left && bounded && fs::exists(ready) && !fs::exists(marker));
+        }
+    } else {
+        cout << "SKIP 2 runStep own groups (bash is not installed)" << endl;
+        skipped += 2;
+    }
     deadline = chrono::steady_clock::now() + chrono::seconds(20);
     lines.clear();
     result = sysutil::runStep("cat; printf 'stdin-ended\\n'", timeout, onLine);
@@ -872,12 +889,12 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     deadline = chrono::steady_clock::now() + chrono::seconds(20);
     result = sysutil::runStep("exec >/dev/null 2>&1; echo ready > " + quoted(ready) + "; exec sleep 8",
         [&]() { return fs::exists(ready) || timeout(); }, onLine);
-    expect("runStep stop after pipe closes", result.end == StepResult::Stopped &&
+    expect("runStep stop after pipe closes", result.end == StepResult::Stopped && !result.left &&
            fs::exists(ready) && !timeout());
     return skipped;
 #else
-    cout << "SKIP 4 runStep SIGTERM, stdin, NUL and closed pipe (POSIX only)" << endl;
-    return skipped + 4;
+    cout << "SKIP 6 runStep SIGTERM, own groups, stdin, NUL and closed pipe (POSIX only)" << endl;
+    return skipped + 6;
 #endif
 }
 

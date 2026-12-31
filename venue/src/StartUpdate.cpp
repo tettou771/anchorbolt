@@ -424,9 +424,9 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 eventLog("[update] the previous binary was put back");
             else eventLog("[update] the previous binary could not be put back: " + reason);
         };
-        auto stopped = [&](const string& cmd = "") {
+        auto stopped = [&](const string& cmd = "", bool left = false) {
             eventLog("[update] stopped: start is ending" +
-                     (cmd.empty() ? string() : "; the step was ended: " + cmd));
+                     (cmd.empty() ? string() : (left ? "; a program of the step is still running: " : "; the step was ended: ") + cmd));
             g_updateFailed = true;
             putBack();
         };
@@ -514,7 +514,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
 #endif
             auto step = sysutil::runStep(full, stopping,
                 [](const string& line) { eventLog("[update] " + line); });
-            if (step.end == sysutil::StepResult::Stopped) { stopped(cmd); return; }
+            if (step.end == sysutil::StepResult::Stopped) { stopped(cmd, step.left); return; }
             if (step.end == sysutil::StepResult::NotStarted) {
                 eventLog("[update] FAILED to launch: " + cmd);
                 ok = false;

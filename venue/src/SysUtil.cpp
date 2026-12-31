@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include "common/MessageText.h"
@@ -13,11 +14,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <vector>
 #else
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#else
+#include <filesystem>
+#include <fstream>
+#endif
 #endif
 
 using namespace std;
@@ -205,6 +211,42 @@ int runLimited(const string& cmd, int seconds, string& out) {
 #endif
 }
 
+#ifndef _WIN32
+// Collect the live processes of the step's session, including those in their own process groups.
+static bool sessionMembers(pid_t sid, bool shellExited, vector<pid_t>& members) {
+    members.clear();
+    if (!shellExited) members.push_back(sid);
+#ifdef __APPLE__
+    int count = proc_listallpids(nullptr, 0);
+    if (count <= 0) return false;
+    vector<pid_t> pids(count + 128);
+    count = proc_listallpids(pids.data(), (int)(pids.size() * sizeof(pid_t)));
+    if (count <= 0 || (size_t)count >= pids.size()) return false;
+    pids.resize(count);
+    for (pid_t pid : pids)
+        if (pid > 1 && pid != getpid() && pid != sid && getsid(pid) == sid)
+            members.push_back(pid);
+#else
+    error_code ec;
+    filesystem::directory_iterator it("/proc", ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        pid_t pid = strtol(it->path().filename().c_str(), nullptr, 10);
+        if (pid <= 1 || pid == getpid() || pid == sid) continue;
+        ifstream in(it->path() / "stat");
+        string stat;
+        if (!getline(in, stat, '\0')) continue;
+        auto pos = stat.rfind(')');
+        char state;
+        int parent, group, session;
+        if (pos != string::npos && sscanf(stat.c_str() + pos + 1, " %c %d %d %d", &state, &parent, &group, &session) == 4 &&
+            session == sid && state != 'Z' && state != 'X') members.push_back(pid);
+    }
+    if (ec) return false;
+#endif
+    return true;
+}
+#endif
+
 StepResult runStep(const string& cmd, const function<bool()>& stop,
                    const function<void(const string&)>& onLine) {
     if (stop()) return {StepResult::Stopped, -1};
@@ -269,37 +311,47 @@ StepResult runStep(const string& cmd, const function<bool()>& stop,
         close(pfd[0]);
         return {StepResult::NotStarted, -1};
     }
-    bool reaped = false, ended = false;
-    int status = 0;
-    auto reap = [&]() {
-        if (!reaped) {
-            pid_t result = waitpid(pid, &status, WNOHANG);
-            if (result == pid) reaped = true;
-            else if (result < 0 && errno == ECHILD) { reaped = true; status = -1; }
+    bool shellExited = false, ended = false;
+    int code = -1;
+    auto observe = [&]() {
+        if (!shellExited) {
+            siginfo_t info{};
+            // WNOWAIT keeps the pid, also the session id, from being reused until the step is over.
+            int result = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT);
+            if (!result && info.si_pid == pid) {
+                shellExited = true;
+                if (info.si_code == CLD_EXITED) code = info.si_status;
+            } else if (result < 0 && errno == ECHILD) shellExited = true;
         }
     };
-    auto endGroup = [&]() {
-        bool gone = false;
+    auto endSession = [&]() {
+        vector<pid_t> members;
         for (int sig : {SIGTERM, SIGKILL}) {
-            reap();
-            if (reaped && kill(-pid, 0) < 0) break;
-            if (kill(-pid, sig) < 0 && !reaped) kill(pid, sig);
+            bool first = true;
             auto until = chrono::steady_clock::now() + chrono::seconds(1);
             do {
-                reap();
-                if (reaped && kill(-pid, 0) < 0) { gone = true; break; }
+                observe();
+                bool listed = sessionMembers(pid, shellExited, members);
+                if (first || sig == SIGKILL) {
+                    kill(-pid, sig);
+                    for (pid_t member : members)
+                        if (getpgid(member) != pid) kill(member, sig);
+                }
+                if (listed && members.empty()) return false;
+                first = false;
                 this_thread::sleep_for(chrono::milliseconds(20));
             } while (chrono::steady_clock::now() < until);
-            if (gone) break;
         }
-        reap();
+        observe();
+        return !sessionMembers(pid, shellExited, members) || !members.empty();
     };
     struct Cleanup {
         int fd;
+        pid_t pid;
         bool& ended;
         const function<void()> stop;
-        ~Cleanup() { if (!ended) stop(); close(fd); }
-    } cleanup{pfd[0], ended, endGroup};
+        ~Cleanup() { if (!ended) stop(); waitpid(pid, nullptr, WNOHANG); close(fd); }
+    } cleanup{pfd[0], pid, ended, endSession};
     bool eof = false;
     for (;;) {
         char buf[4096];
@@ -308,13 +360,13 @@ StepResult runStep(const string& cmd, const function<bool()>& stop,
             n = read(pfd[0], buf, sizeof(buf));
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) eof = true;
         }
-        reap();
-        if (reaped && eof) {
+        observe();
+        if (shellExited && eof) {
             ended = true;
             emit();
-            return {StepResult::Exited, status >= 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1};
+            return {StepResult::Exited, code};
         }
-        if (stop()) return {StepResult::Stopped, -1};
+        if (stop()) { bool left = endSession(); ended = true; return {StepResult::Stopped, -1, left}; }
         if (n > 0) output(buf, (size_t)n);
         else this_thread::sleep_for(chrono::milliseconds(20));
     }
@@ -376,19 +428,21 @@ StepResult runStep(const string& cmd, const function<bool()>& stop,
     close(input);
     // Let the step finish if start is killed: nobody can then put the binary back.
     job = CreateJobObjectW(nullptr, nullptr);
-    if (job && !AssignProcessToJobObject(job, pi.hProcess)) close(job);
+    DWORD jobError = job ? ERROR_SUCCESS : GetLastError();
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) { jobError = GetLastError(); close(job); }
     auto end = [&]() {
         if (!job || !TerminateJobObject(job, 1)) TerminateProcess(pi.hProcess, 1);
         auto until = chrono::steady_clock::now() + chrono::seconds(2);
-        do {
+        for (;;) {
             bool shellEnded = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
             bool childrenEnded = !job ||
                 (QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
                                            &accounting, sizeof(accounting), nullptr) && !accounting.ActiveProcesses);
-            if (shellEnded && childrenEnded) break;
+            if (shellEnded && childrenEnded) return false;
+            if (chrono::steady_clock::now() >= until) return true;
             Sleep(20);
-        } while (chrono::steady_clock::now() < until);
+        }
     };
     bool ended = false;
     struct Cleanup {
@@ -396,6 +450,7 @@ StepResult runStep(const string& cmd, const function<bool()>& stop,
         const function<void()> stop;
         ~Cleanup() { if (!ended) stop(); }
     } cleanup{ended, end};
+    if (jobError) onLine("the step could not be put in a job (error " + to_string(jobError) + "): a stop ends only its shell");
     if (ResumeThread(pi.hThread) == (DWORD)-1) return {StepResult::NotStarted, -1};
     close(pi.hThread);
     auto finish = [&]() -> StepResult {
@@ -413,7 +468,7 @@ StepResult runStep(const string& cmd, const function<bool()>& stop,
         if (bytes && !ReadFile(rd, buf, min<DWORD>(bytes, sizeof(buf)), &n, nullptr)) eof = true;
         bool shellEnded = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
         if (shellEnded && eof) return finish();
-        if (stop()) return {StepResult::Stopped, -1};
+        if (stop()) { bool left = end(); ended = true; return {StepResult::Stopped, -1, left}; }
         if (n) output(buf, n);
         else Sleep(20);
     }

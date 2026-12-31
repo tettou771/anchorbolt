@@ -95,6 +95,7 @@ int runLimited(const std::string& cmd, int seconds, std::string& out);
 struct StepResult {
     enum End { Exited, NotStarted, Stopped } end;
     int code;
+    bool left = false;
 };
 
 StepResult runStep(const std::string& cmd, const std::function<bool()>& stop,

@@ -1441,7 +1441,7 @@ cat > "$T/app/silent-step" <<'STEP'
 printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
 case "${1:-}" in
     removed|gaveup) rm -f mcpapp || exit 1 ;;
-    replaced|together) rm -f mcpapp && printf 'cut off\n' > mcpapp || exit 1 ;;
+    replaced|together|owngroup) rm -f mcpapp && printf 'cut off\n' > mcpapp || exit 1 ;;
 esac
 sleep 25 &
 child=$!
@@ -1462,17 +1462,31 @@ silent_cut_received() {
     curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$SILENT_LOG_AFTER" |
         jq -e '.lines | any(.text | contains("[update] stopped: start is ending; the step was ended"))' >/dev/null
 }
-for scenario in up frozen removed replaced together gaveup; do
-    jq -n --arg step "exec ./silent-step $scenario" '{noScreenshots:true, update:[$step]}' > "$ENTRY_CONFIG"
+for scenario in up frozen removed replaced together gaveup owngroup; do
+    step="exec ./silent-step $scenario"
+    if [ "$scenario" = owngroup ]; then
+        if command -v timeout >/dev/null 2>&1; then step="timeout 60 ./silent-step owngroup"
+        else step='bash -c "set -m; ./silent-step owngroup & wait"'; fi
+    fi
+    jq -n --arg step "$step" '{noScreenshots:true, update:[$step]}' > "$ENTRY_CONFIG"
     rm -f "$T/app/step.pid" "$T/app/step-child.pid"
     start_venue "$T/reboot-ok"
-    if [ "$scenario" = replaced ] || [ "$scenario" = together ]; then
+    if [ "$scenario" = replaced ] || [ "$scenario" = together ] || [ "$scenario" = owngroup ]; then
         SILENT_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
         check "6f2. $scenario: read the server log cursor" [ -n "$SILENT_LOG_AFTER" ]
     fi
     r=$(cmd '{"action":"update"}')
     check "6f2. $scenario: silent update accepted" jq -e '.ok == true' <<<"$r"
     check "6f2. $scenario: the step and its child run" ab_wait_until 10 silent_step
+    if [ "$scenario" = owngroup ]; then
+        step_group=$(ps -o pgid= -p "$STEP_PID" | tr -d ' ')
+        step_session=$(ps -o sess= -p "$STEP_PID" 2>/dev/null | tr -d ' ')
+        if [ "$(uname -s)" != Darwin ]; then
+            session_group=$(ps -o pgid= -p "$step_session" | tr -d ' ')
+            check "6f2. $scenario: the step has its own group in the session" \
+                test -n "$step_group" -a -n "$session_group" -a "$step_group" != "$session_group"
+        fi
+    fi
     if [ "$scenario" = frozen ]; then kill -STOP "$SERVE_PID"; sleep 4; fi
     if [ "$scenario" = together ]; then
         kill -TERM "$STEP_PID" "$STEP_CHILD_PID" "$START_PID"
@@ -1495,7 +1509,7 @@ for scenario in up frozen removed replaced together gaveup; do
     fi
     start_venue "$T/reboot-ok"
     check "6f2. $scenario: another start runs" kill -0 "$START_PID"
-    if [ "$scenario" = replaced ] || [ "$scenario" = together ]; then
+    if [ "$scenario" = replaced ] || [ "$scenario" = together ] || [ "$scenario" = owngroup ]; then
         check "6f2. $scenario: the cut reaches the server after the next start connects" ab_wait_until 20 silent_cut_received
         r=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$SILENT_LOG_AFTER")
         check "6f2. $scenario: no failed update in the server log" jq -e '.lines | all(.text | contains("update FAILED") | not)' <<<"$r"
