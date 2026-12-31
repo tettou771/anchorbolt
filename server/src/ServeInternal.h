@@ -894,6 +894,7 @@ string fleetInstructions();
 Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args,
                    int rank, const optional<token::Operator>& op);
 const dashboard::File* dashboardPage(const string& name);
+// CSS, JS and icon assets by their hashed URL path.
 const dashboard::File* dashboardAsset(const string& path);
 void replyDashboardFile(httplib::Response& res, const dashboard::File& f);
 

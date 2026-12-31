@@ -72,7 +72,7 @@ namespace fs = std::filesystem;
 namespace serveimpl {
 
 
-// Dashboard: server/dashboard/ (index.html, dashboard.css, dashboard.js),
+// Dashboard: server/dashboard/ (HTML, CSS, JS and icon),
 // embedded at build time (DashboardFiles.h); nothing loads from elsewhere.
 // Polls /api/apps and refreshes each card's thumbnail whenever its upload
 // sequence changes. Clicking a card opens a detail view: live thumbnail,
@@ -85,7 +85,7 @@ const dashboard::File* dashboardPage(const string& name) {
     return nullptr;
 }
 
-// An asset (CSS, JS) by its URL path, /assets/<stem>.<hash>.<ext>; null when
+// An asset (CSS, JS, icon) by its URL path, /assets/<stem>.<hash>.<ext>; null when
 // there is none.
 const dashboard::File* dashboardAsset(const string& path) {
     for (size_t i = 0; i < dashboard::kFileCount; i++)
@@ -121,6 +121,7 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     };
     const char* type = ends(".css")  ? "text/css; charset=utf-8"
                      : ends(".js")   ? "text/javascript; charset=utf-8"
+                     : ends(".svg")  ? "image/svg+xml"
                      : "text/html; charset=utf-8";
     // X-Content-Type-Options comes with every reply (post-routing handler).
     if (*f.path) {
