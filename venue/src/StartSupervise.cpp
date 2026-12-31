@@ -61,7 +61,7 @@ void sleepChecked(double sec) {
 
 // Why the app is started again, and the text the "restart" event gives for it.
 enum class RestartCause {
-    EndedBySignal, ExitedByItself, Unresponsive, RequestedByCommand, RebootFailed
+    EndedBySignal, ExitedByItself, Unresponsive, RequestedByCommand, RebootFailed, UpdateOver
 };
 
 struct RestartReason {
@@ -81,6 +81,7 @@ RestartReason makeRestartReason(RestartCause cause, const string& how = "",
             break;
         case RestartCause::RequestedByCommand: text = "remote restart requested"; break;
         case RestartCause::RebootFailed: text = "reboot failed"; break;
+        case RestartCause::UpdateOver: text = "update over"; break;
     }
     if (addMemory) text += " (" + machineMemNote() + ")";
     return {cause, std::move(text)};
@@ -107,6 +108,7 @@ struct SuperviseState {
     const StartOptions& opt;
     string& pruneDay;
     int restarts = 0;
+    string appGit;   // commit of the last app launched
     uint64_t rollbackFailureGeneration = 0;
     bool afterFailedReboot = false;   // no longer run of the app since
     int shortRuns = 0;                // in a row, counted only then
@@ -192,7 +194,7 @@ struct SuperviseState {
         logNotice("anchorbolt") << "restarting app (#" << restarts << ") in " << waitSec << "s";
         eventLog("restarting app (#" + to_string(restarts) + ")");
         // What an operator asks for does not wait for the slower pace.
-        waitWithInbox(waitSec, [&] { return slow && (g_restartRequested || g_rebootRequested); });
+        waitWithInbox(waitSec, [&] { return g_updateHold || (slow && (g_restartRequested || g_rebootRequested)); });
         if (!g_stop)
             if (StopReason r = systemGoingDown(); r != kStopUnknown) requestStop(r);
         // Fire only if we are actually going to respawn — if g_stop arrived
@@ -212,6 +214,7 @@ enum class RunEnd {
     StopAsked,  // start is to stop; the app still runs
     GaveUp,     // the app cannot run here
     Reboot,     // for a remote reboot
+    Update,     // stopped for the build
     Restart     // AppRun::restartReason says why
 };
 enum class PollStep { Next, Again, Ended };
@@ -249,7 +252,7 @@ struct AppRun {
     cpuusage::Reading cpuLast;    // CPU counters of the last health reply
 
     explicit AppRun(SuperviseState& supervisor)
-        : state(supervisor), in(state.in), opt(in.opt) {}
+        : state(supervisor), in(state.in), opt(in.opt), appGit(state.appGit) {}
 
     LaunchResult launch() {
 #ifdef _WIN32
@@ -257,20 +260,6 @@ struct AppRun {
         // preparation below, and do not hold the lock during it.
         if (!unique_lock<mutex>(g_updateBinaryMutex, try_to_lock).owns_lock()) {
             state.waitWithInbox(0.1);
-            return LaunchResult::Retry;
-        }
-        // Nothing to start while a build has the binary away: no preparation
-        // either. The build may put a new one there before it is over.
-        bool away;
-        {
-            lock_guard<mutex> lock(g_updateMutex);
-            away = g_updateBinaryAway;
-        }
-        if (error_code ec; away && !fs::exists(opt.runPath, ec)) {
-            string msg = "app not started while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
-            logWarning("anchorbolt") << msg;
-            eventLog(msg);
-            state.waitWithInbox(kForkRetrySec);
             return LaunchResult::Retry;
         }
 #endif
@@ -309,19 +298,14 @@ struct AppRun {
         }
 #endif
         // Claim the check for this spawn. No file work under the state lock.
-#ifdef _WIN32
-        bool building;   // an update has or had the binary away for its build
-#endif
         {
             lock_guard<mutex> lock(g_updateMutex);
+            if (g_updateHold) return LaunchResult::Retry;
             audit = g_updateVerify.exchange(false);
             // This start is the restart that was asked for until now (whoever
             // asks has put the binary in place before).
             g_restartRequested = false;
             generation = g_updateGeneration;
-#ifdef _WIN32
-            building = g_updateBinaryAway;
-#endif
         }
         if (g_stop) return LaunchResult::StopAsked;
         proc = spawnApp(opt, logFile, g_store, launchToken);
@@ -336,16 +320,6 @@ struct AppRun {
                 eventLog("app not started again: the session is ending");
                 requestStop(r);
                 return LaunchResult::StopAsked;
-            }
-            // An update has the binary away for its build: not a bad path.
-            if (building) {
-                string msg = "app failed to launch while an update builds; retrying in " + to_string(kForkRetrySec) + "s";
-                logWarning("anchorbolt") << msg;
-                eventLog(msg);
-                firstRunEnd = FirstRunEnd::Restarted;   // says nothing about the binary
-                rollbackUpdate();
-                state.waitWithInbox(kForkRetrySec);
-                return LaunchResult::Retry;
             }
             if (audit) {
                 restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
@@ -363,10 +337,11 @@ struct AppRun {
             eventLog("fork failed; retrying in " + to_string(kForkRetrySec) + "s");
             firstRunEnd = FirstRunEnd::Restarted;
             rollbackUpdate();
-            state.waitWithInbox(kForkRetrySec);
+            state.waitWithInbox(kForkRetrySec, [] { return g_updateHold.load(); });
             return LaunchResult::Retry;
 #endif
         }
+        state.appGit = appGit;
         logNotice("anchorbolt") << "app launched (pid " << proc.pid << ")";
         eventLog("app launched (pid " + to_string(proc.pid) + ")");
         g_appWinW = g_appWinH = 0;
@@ -414,11 +389,11 @@ struct AppRun {
 
     bool waitForPoll() {
         // An exit goes straight to the exit handling above, unless a remote
-        // reboot or restart is pending: those run as before, so an app that
-        // keeps exiting within the interval cannot hold them off. Observe
-        // only while the child is owned: pollExit reaps it.
-        if (state.waitWithInbox(opt.pollSec(), [&] { return appExited(proc); }) &&
-            !g_rebootRequested && !g_restartRequested)
+        // reboot or restart or an update is pending: those run as before, so
+        // an app that keeps exiting within the interval cannot hold them off.
+        // Observe only while the child is owned: pollExit reaps it.
+        if (state.waitWithInbox(opt.pollSec(), [&] { return g_updateHold || appExited(proc); }) &&
+            !g_updateHold && !g_rebootRequested && !g_restartRequested)
             return true;
         return false;
     }
@@ -432,6 +407,20 @@ struct AppRun {
         }
 
         if (in.push) in.push->shipLogs();
+    }
+
+    // The app is down: say so and wait until the update lets it start again.
+    void holdForUpdate() {
+        if (!g_updateHold) return;
+        mcpState = "closed";
+        hasControlTools = false;
+        g_updateAppDown = true;
+        while (g_updateHold && !g_stop) {
+            sendHeartbeat({{"venue", Json::object()}});
+            pollMaintenance();
+            state.waitWithInbox(opt.pollSec(), [] { return !g_updateHold; });
+        }
+        g_updateAppDown = false;
     }
 
     void endForCommand(FirstRunEnd requested) {
@@ -462,6 +451,14 @@ struct AppRun {
             eventLog("remote reboot requested by " + by + "; terminating app");
             endForCommand(FirstRunEnd::RebootFailed);
             return RunEnd::Reboot;
+        }
+
+        if (g_updateHold) {
+            g_restartRequested = false;
+            logNotice("anchorbolt") << "stopping the app for an update";
+            eventLog("stopping the app for an update");
+            endForCommand(FirstRunEnd::Restarted);
+            return RunEnd::Update;
         }
 
         // Remote restart (dashboard button relayed over the command
@@ -743,7 +740,7 @@ struct AppRun {
         // (Windows may end it before we hear of the session end; a Linux
         // session takes its display away): that is the stop, not an
         // incident. No restart event, no respawn, no update rollback.
-        if (StopReason r = end == RunEnd::Reboot ? kStopUnknown : systemGoingDown(); r != kStopUnknown) {
+        if (StopReason r = end == RunEnd::Reboot || end == RunEnd::Update ? kStopUnknown : systemGoingDown(); r != kStopUnknown) {
             string msg = "app ended (" + (restartReason ? restartReason->text : "") + "), " + stopReasonText(r) + ": stopping";
             logNotice("anchorbolt") << msg;
             eventLog(msg);
@@ -924,6 +921,8 @@ SuperviseResult superviseApp(SuperviseInputs& in) {
     while (!g_stop) {
         state.pollInbox();
         AppRun run(state);
+        run.holdForUpdate();
+        if (g_stop) break;
         LaunchResult launch = run.launch();
         if (launch == LaunchResult::GaveUp) return {true, 1};
         if (launch == LaunchResult::Failed) { exitCode = 1; break; }
@@ -940,6 +939,11 @@ SuperviseResult superviseApp(SuperviseInputs& in) {
         if (run.stopForShutdown(end)) break;
         if (end == RunEnd::Reboot && run.reboot()) break;
         run.rollbackUpdate();
+        if (end == RunEnd::Update) {
+            run.holdForUpdate();
+            if (g_stop) break;
+            run.restartReason = makeRestartReason(RestartCause::UpdateOver);
+        }
         if (state.afterFailedReboot && end != RunEnd::Reboot) {
             if (chrono::steady_clock::now() - run.bootAt >= chrono::seconds(kAfterRebootShortSec))
                 state.afterFailedReboot = false;

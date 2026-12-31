@@ -216,6 +216,9 @@ After 0.17.0, on Linux and macOS, the steps of a remote update run in a session 
 own with an empty input: a custom `update` step can no longer ask for a password or a
 passphrase at the terminal of `anchorbolt start`.
 
+After 0.17.0 a remote update stops the app before the build (before, it kept running until
+the build had succeeded): the screen is empty during the build.
+
 ### Sign in with Google (self-hosted)
 
 **Not yet tested against Google.** In Google Cloud Console, create an OAuth
@@ -455,9 +458,9 @@ with `mcp::setToolLevel(mcp::ToolLevel::Control)`; no venue-side flag is needed
 Monitoring alone needs only the HTTP route.
 
 > Remote update is allowed for operators by default — the detail view's
-> **Update** button runs `git pull` + rebuild on the venue machine while the
-> app keeps running, switching over only on success. An app that must never be
-> updated remotely opts out with `--deny-update`.
+> **Update** button runs `git pull` + rebuild on the venue machine. The app is stopped
+> while it builds and started again afterwards; when the build fails, that is the
+> previous binary. An app that must never be updated remotely opts out with `--deny-update`.
 >
 > **Reboot machine** restarts the whole venue machine (Linux: `systemctl reboot`;
 > Windows: `shutdown /r /f /t 0`; macOS: not supported). It is carried out when asked,

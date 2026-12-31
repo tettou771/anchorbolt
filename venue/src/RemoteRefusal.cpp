@@ -243,78 +243,18 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
         dropCurrentBinary(path);
         return backup;
     };
-    const string denied = make_error_code(errc::permission_denied).message();
-    for (bool haveOld : {false, true}) for (bool fail : {false, true}) {
-        reset();
-        write(prev, "previous");
-        fs::path old = binary.string() + ".old";
-        if (haveOld) write(old, "leftover");
-        string reason;
-        bool renamed = false;
-        bool moved = moveBinaryAsideWindows(binary, reason,
-            [&](const fs::path& from, const fs::path& to, error_code& ec) {
-                renamed = from == binary && to == old && !fs::exists(old);
-                if (fail) ec = make_error_code(errc::permission_denied);
-                else fs::rename(from, to, ec);
-            });
-        string label = "update Windows kept backup " + to_string(haveOld) + to_string(fail);
-        expect(label + " removes leftover before rename", renamed);
-        expect(label + " result", moved == !fail && (fail ? reason.find(denied) != string::npos : reason.empty()));
-        expect(label + " files", read(prev) == "previous" && (fail
-            ? read(binary) == "current" && !fs::exists(old)
-            : !fs::exists(binary) && read(old) == "current"));
-    }
-    for (bool havePrev : {false, true}) for (bool haveOld : {false, true})
-        for (int failure : {0, 1, 2, 3}) {
-            if (!havePrev && failure > 1) continue;
-            reset();
-            fs::path old = prev.string() + ".old";
-            fs::path aside = haveOld ? fs::path(old.string() + ".1") : old;
-            if (havePrev) write(prev, "previous");
-            if (haveOld) write(old, "older");
-            vector<pair<fs::path, fs::path>> calls;
-            auto kept = keepCurrentBinaryWindows(binary,
-                [&](const fs::path& from, const fs::path& to, error_code& ec) {
-                    calls.emplace_back(from, to);
-                    int n = (int)calls.size();
-                    if ((failure == 1 && n == 1) || (failure >= 2 && n == 2))
-                        ec = make_error_code(errc::permission_denied);
-                    else if (failure == 3 && n == 3)
-                        ec = make_error_code(errc::device_or_resource_busy);
-                    else if (fs::exists(fs::symlink_status(to)))
-                        ec = make_error_code(errc::file_exists);
-                    else fs::rename(from, to, ec);
-                });
-            vector<pair<fs::path, fs::path>> wanted;
-            if (havePrev) wanted.emplace_back(prev, aside);
-            if (!havePrev || failure != 1) wanted.emplace_back(binary, prev);
-            if (havePrev && failure >= 2) wanted.emplace_back(aside, prev);
-            string label = "backup Windows " + to_string(havePrev) + to_string(haveOld) + to_string(failure);
-            expect(label + " order", calls == wanted);
-            expect(label + " result and path-free reason", failure == 0 ? kept.status == BackupStatus::Kept && kept.reason.empty() :
-                kept.status == BackupStatus::Failed &&
-                kept.reason == denied + (failure == 3 ? "; " + make_error_code(errc::device_or_resource_busy).message() : ""));
-            expect(label + " files", failure == 0
-                ? !fs::exists(binary) && read(prev) == "current" && (!havePrev || !fs::exists(aside))
-                : read(binary) == "current" && (failure == 3
-                    ? !fs::exists(prev) && read(aside) == "previous"
-                    : (havePrev ? read(prev) == "previous" : !fs::exists(prev)) &&
-                      (!havePrev || !fs::exists(aside))));
-            expect(label + " existing old kept", !haveOld || read(old) == "older");
-        }
     for (bool havePrev : {false, true}) {
         reset();
         if (havePrev) write(prev, "previous");
         const auto mode = fs::status(binary).permissions();
+        fs::last_write_time(binary, fs::file_time_type::clock::now() - chrono::hours(1));
+        const auto time = fs::last_write_time(binary);
         auto staged = stageCurrentBinary(binary);
         expect("backup stage leaves binary and older prev " + to_string(havePrev),
             staged.status == BackupStatus::Kept && staged.reason.empty() && read(binary) == "current" &&
             (havePrev ? read(prev) == "previous" : !fs::exists(prev)));
-#ifdef _WIN32
-        expect("backup Windows stage touches no file", !fs::exists(tmp));
-#else
         expect("backup stage has finished copy and mode", read(tmp) == "current" && fs::status(tmp).permissions() == mode);
-#endif
+        expect("backup stage keeps last write time", fs::last_write_time(tmp) == time);
         dropCurrentBinary(binary);
         expect("backup drop leaves binary and older prev " + to_string(havePrev),
             read(binary) == "current" && fs::status(binary).permissions() == mode && !fs::exists(tmp) &&
@@ -324,20 +264,11 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
         expect("backup commit replaces older prev and keeps mode " + to_string(havePrev),
             commitCurrentBinary(binary).status == BackupStatus::Kept && read(prev) == "current" &&
             fs::status(prev).permissions() == mode && !fs::exists(tmp));
-#ifndef _WIN32
-        expect("backup leaves running path", read(binary) == "current");
-#else
-        expect("backup Windows commit moves binary", !fs::exists(binary));
-#endif
+        expect("backup leaves running path and time", read(binary) == "current" &&
+            fs::last_write_time(binary) == time && fs::last_write_time(prev) == time);
         reset();
         if (havePrev) write(prev, "previous");
         fs::remove(binary);
-        int renames = 0;
-        auto missingWindows = keepCurrentBinaryWindows(binary,
-            [&](const fs::path&, const fs::path&, error_code&) { ++renames; });
-        expect("backup Windows missing binary never renames " + to_string(havePrev),
-            missingWindows.status == BackupStatus::NothingToKeep && missingWindows.reason.empty() &&
-            renames == 0 && (havePrev ? read(prev) == "previous" : !fs::exists(prev)));
         auto kept = keepCurrentBinary(binary);
         expect("backup missing binary " + to_string(havePrev),
             kept.status == BackupStatus::NothingToKeep && kept.reason.empty() &&
@@ -356,24 +287,16 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
     closeProc(neverStarted);
     expect("failed launch has no process or job to close", !neverStarted.valid() &&
         neverStarted.job == nullptr && neverStarted.pid == 0);
-    reset(); write(prev, "previous");
-    expect("backup Windows stages before sharing failure", stageCurrentBinary(binary).status == BackupStatus::Kept);
-    HANDLE held = CreateFileW(binary.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (held == INVALID_HANDLE_VALUE) throw runtime_error("cannot hold backup fixture open");
-    auto kept = commitCurrentBinary(binary);
-    dropCurrentBinary(binary);
-    CloseHandle(held);
-    expect("backup Windows open without sharing", kept.status == BackupStatus::Failed && read(binary) == "current" &&
-        read(prev) == "previous" && !fs::exists(prev.string() + ".old") && !fs::exists(tmp) &&
-        kept.reason.find(dir.string()) == string::npos);
-    skip(13, "POSIX mode, link, and directory flush cases");
+    skip(9, "POSIX mode, link, and directory flush cases");
 #else
+    skip(1, "Windows process handle case");
     const auto mode = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
     reset(); fs::permissions(binary, mode);
     expect("backup stage keeps executable mode", stageCurrentBinary(binary).status == BackupStatus::Kept &&
         fs::status(tmp).permissions() == mode);
     expect("backup commit keeps executable mode", commitCurrentBinary(binary).status == BackupStatus::Kept &&
         fs::status(prev).permissions() == mode);
+#endif
     reset(); fs::create_directory(prev); write(prev / "older", "previous");
     expect("backup stages before commit failure", stageCurrentBinary(binary).status == BackupStatus::Kept);
     auto failedCommit = commitCurrentBinary(binary);
@@ -386,6 +309,7 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
     reset(); write(tmp, "leftover");
     expect("backup replaces leftover staging file", keepCurrentBinary(binary).status == BackupStatus::Kept &&
         read(binary) == "current" && read(prev) == "current" && !fs::exists(tmp));
+#ifndef _WIN32
     reset(); write(prev, "previous"); write(dir / "untouched", "untouched");
     fs::create_symlink("untouched", tmp);
     expect("backup removes staging link", keepCurrentBinary(binary).status == BackupStatus::Kept &&
@@ -407,7 +331,8 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
         fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec);
         auto kept = keepCurrentBinary(binary);
         fs::permissions(dir, fs::perms::owner_all);
-        expect("backup unwritable directory unchanged", kept.status == BackupStatus::Failed && kept.reason == denied && read(binary) == "current" &&
+        expect("backup unwritable directory unchanged", kept.status == BackupStatus::Failed &&
+            kept.reason == make_error_code(errc::permission_denied).message() && read(binary) == "current" &&
             read(prev) == "previous" && !fs::exists(tmp));
     } else skip(1, "unwritable directory (root bypasses it)");
     {
@@ -429,7 +354,7 @@ static int updateFirstRunSelftest(const fs::path& root, const function<void(cons
 static int rollbackSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
     fs::path dir = root / "rollback";
     fs::create_directory(dir);
-    fs::path binary = dir / "app", prev = dir / "app.prev", old = dir / "app.old";
+    fs::path binary = dir / "app", prev = dir / "app.prev", old = dir / "app.old", tmp = dir / "app.rollback";
     auto write = [](const fs::path& path, const string& data) {
         ofstream out(path, ios::binary);
         out << data;
@@ -443,11 +368,11 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
     // Actual files plus injected errors: the same sequence is tested on every
     // host, including a retry after recovery also fails.
     for (int failure : {0, 1, 2, 3}) {
-        write(binary, "current"); write(prev, "previous"); write(old, "stale");
+        write(binary, "current"); write(prev, "previous"); write(tmp, "previous"); write(old, "stale");
         vector<pair<fs::path, fs::path>> calls;
         bool oldRemoved = false;
         string reason;
-        bool ok = restorePreviousBinaryWindows(binary, reason,
+        bool ok = replaceRunningBinary(tmp, binary, reason,
             [&](const fs::path& from, const fs::path& to, error_code& ec) {
                 calls.emplace_back(from, to);
                 size_t n = calls.size();
@@ -459,62 +384,68 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
                 else fs::rename(from, to, ec);
             });
         vector<pair<fs::path, fs::path>> wanted{{binary, old}};
-        if (failure != 1) wanted.emplace_back(prev, binary);
+        if (failure != 1) wanted.emplace_back(tmp, binary);
         if (failure >= 2) wanted.emplace_back(old, binary);
-        string label = "rollback Windows case " + to_string(failure);
+        string label = "replace running binary case " + to_string(failure);
         expect(label + " remove and rename order", oldRemoved && calls == wanted);
         expect(label + " result", ok == (failure == 0));
         expect(label + " files", failure == 0
-            ? read(binary) == "previous" && read(old) == "current" && !fs::exists(prev)
+            ? read(binary) == "previous" && !fs::exists(old) && !fs::exists(tmp) && read(prev) == "previous"
             : failure == 3
-            ? !fs::exists(binary) && read(old) == "current" && read(prev) == "previous"
-            : read(binary) == "current" && !fs::exists(old) && read(prev) == "previous");
+            ? !fs::exists(binary) && read(old) == "current" && read(tmp) == "previous" && read(prev) == "previous"
+            : read(binary) == "current" && !fs::exists(old) && read(tmp) == "previous" && read(prev) == "previous");
         expect(label + " reason", failure == 0 ? reason.empty()
             : reason.find(make_error_code(errc::permission_denied).message()) != string::npos &&
-              (failure < 2 || reason.find(prev.string()) != string::npos) &&
+              (failure < 2 || reason.find(tmp.string()) != string::npos) &&
               (failure != 3 || (reason.find(old.string()) != string::npos &&
                 reason.find("also failed") != string::npos &&
                 reason.find(make_error_code(errc::device_or_resource_busy).message()) != string::npos)));
         if (failure == 3) {
             calls.clear();
-            ok = restorePreviousBinaryWindows(binary, reason,
+            ok = replaceRunningBinary(tmp, binary, reason,
                 [&](const fs::path& from, const fs::path& to, error_code& ec) {
                     calls.emplace_back(from, to);
                     fs::rename(from, to, ec);
                 });
-            expect("rollback Windows retry after both renames failed", ok && reason.empty() &&
-                calls == vector<pair<fs::path, fs::path>>{{prev, binary}} &&
-                read(binary) == "previous" && read(old) == "current" && !fs::exists(prev));
+            expect("replace running binary retry after both renames failed", ok && reason.empty() &&
+                calls == vector<pair<fs::path, fs::path>>{{tmp, binary}} &&
+                read(binary) == "previous" && !fs::exists(old) && !fs::exists(tmp) && read(prev) == "previous");
         }
     }
     for (bool haveOld : {false, true}) for (bool fail : {false, true}) {
         fs::remove(binary); fs::remove(old);
-        write(prev, "previous");
+        write(prev, "previous"); write(tmp, "previous");
         if (haveOld) write(old, "saved current");
         vector<pair<fs::path, fs::path>> calls;
         string reason;
-        bool ok = restorePreviousBinaryWindows(binary, reason,
+        bool ok = replaceRunningBinary(tmp, binary, reason,
             [&](const fs::path& from, const fs::path& to, error_code& ec) {
                 calls.emplace_back(from, to);
                 if (fail) ec = make_error_code(errc::permission_denied);
                 else fs::rename(from, to, ec);
             });
-        string label = "rollback Windows missing binary " + string(haveOld ? "with old " : "without old ") +
+        string label = "replace missing binary " + string(haveOld ? "with old " : "without old ") +
             (fail ? "failure" : "success");
-        expect(label + " order", calls == vector<pair<fs::path, fs::path>>{{prev, binary}});
-        expect(label + " files", ok == !fail && fs::exists(binary) == !fail && fs::exists(prev) == fail &&
-            read(fail ? prev : binary) == "previous" && fs::exists(old) == haveOld &&
-            (!haveOld || read(old) == "saved current"));
+        expect(label + " order", calls == vector<pair<fs::path, fs::path>>{{tmp, binary}});
+        expect(label + " files", ok == !fail && fs::exists(binary) == !fail && fs::exists(tmp) == fail &&
+            read(fail ? tmp : binary) == "previous" && fs::exists(old) == (fail && haveOld) && read(prev) == "previous");
         expect(label + " reason", !fail ? reason.empty() :
             reason.find(make_error_code(errc::permission_denied).message()) != string::npos &&
-            reason.find(prev.string()) != string::npos &&
-            (reason.find(old.string()) != string::npos) == haveOld);
+            reason.find(tmp.string()) != string::npos && reason.find(old.string()) == string::npos);
     }
     int skipped = 0;
     auto skip = [&](int count, const string& why) {
         skipped += count;
         cout << "SKIP " << count << " rollback " << why << endl;
     };
+    fs::remove(tmp);
+    write(binary, "current"); write(prev, "previous");
+    fs::last_write_time(prev, fs::file_time_type::clock::now() - chrono::hours(1));
+    const auto time = fs::last_write_time(prev);
+    string restoreReason;
+    expect("rollback restores copy and keeps backup", restorePreviousBinary(binary, restoreReason) &&
+        restoreReason.empty() && read(binary) == "previous" && read(prev) == "previous" && !fs::exists(tmp));
+    expect("rollback keeps last write time", fs::last_write_time(binary) == time && fs::last_write_time(prev) == time);
 #ifndef _WIN32
     // Compare the complete file/link state with automatic rollback's copy_file.
     fs::path comparison = dir / "comparison";
@@ -586,7 +517,6 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
         expect("rollback rejects a " + kind, !ok && untouched && ec && before == snapshot() &&
             reason.find("leads to a directory") != string::npos);
     }
-    fs::path tmp = dir / "app.rollback";
     const auto mode = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
     auto reset = [&] {
         fs::remove(binary); fs::remove(prev); fs::remove(tmp);

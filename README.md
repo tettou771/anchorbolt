@@ -45,8 +45,8 @@ and notification parts work for any program you can launch.
   alert, or a machine going silent *without* a clean shutdown lands in Slack /
   Discord / ntfy / Uptime Kuma, or a red badge on the wall.
 - **Remote update** — press a button to `git pull` + rebuild on the venue
-  machine while the app keeps running; it only switches over if the build
-  succeeds, and rolls back automatically if the new build won't start.
+  machine. The app is stopped for the build and started again afterwards, on the
+  previous binary if the build fails or the new one won't start.
 - **Live view + remote control** — watch the app's screen live and, when you
   allow it, click and type into it from the browser.
 - **Graphs & status** — fps, CPU, memory (the app's and the whole machine's), and

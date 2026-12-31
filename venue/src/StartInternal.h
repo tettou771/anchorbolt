@@ -203,6 +203,7 @@ extern atomic<bool> g_stop;
 extern atomic<int64_t> g_appFrameNs;
 extern atomic<bool> g_restartRequested;
 extern atomic<bool> g_updateRunning;
+extern atomic<bool> g_updateHold, g_updateAppDown;
 extern atomic<bool> g_updateEnd;
 extern atomic<bool> g_rebootRequested;
 extern atomic<bool> g_rebootPending;
@@ -210,6 +211,7 @@ extern mutex g_rebootMutex;
 extern string g_rebootCmdId;
 extern string g_rebootBy;
 // Lock order: BackupResult, binary, state, reboot. Health checks use only state.
+// Wait for the supervision loop without holding any of these locks.
 extern mutex g_updateBinaryMutex;
 extern mutex g_updateMutex;
 extern atomic<bool> g_updateVerify;
@@ -218,7 +220,7 @@ extern bool g_updateBackupMade;
 extern bool g_updateCheckOpen, g_updateWaiting, g_updateRestoreFailed;
 extern unsigned g_updateWaitRestarts;
 extern bool g_updateWaitCancelled;
-extern bool g_updateBinaryAway, g_updateRolledBack;
+extern bool g_updateRolledBack;
 extern atomic<uint64_t> g_appLaunch;
 extern atomic<int> g_appWinW, g_appWinH;
 extern atomic<int> g_appFps;
@@ -362,10 +364,8 @@ FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, b
 bool restorePreviousBinary(const fs::path& binary, string& reason);
 // Windows rename sequence, also exercised on POSIX with injected failures.
 using RollbackRename = function<void(const fs::path&, const fs::path&, error_code&)>;
-bool moveBinaryAsideWindows(const fs::path& binary, string& reason, const RollbackRename& rename);
-BinaryBackup keepCurrentBinaryWindows(const fs::path& binary, const RollbackRename& rename);
-bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
-                                  const RollbackRename& rename);
+bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& reason,
+                          const RollbackRename& rename);
 
 // StartConfig.cpp
 bool configArgument(const vector<string>& args, fs::path& path);
