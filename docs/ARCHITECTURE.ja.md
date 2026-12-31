@@ -438,7 +438,7 @@ stateDiagram-v2
     [*] --> failed: Roll back
     failed --> pulling: 次の Update
     failed --> building: 次の Update、<br/>独自の update
-    checking --> [*]: 途中で切れた後、<br/>新しいバイナリが動いた
+    checking --> [*]: 途中で切れた後、<br/>新しいバイナリを起動
 ```
 
 | 切れた時 | ファイルの phase | 次の `start` がする事 |
