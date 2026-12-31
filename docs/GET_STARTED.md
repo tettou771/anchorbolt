@@ -217,7 +217,8 @@ own with an empty input: a custom `update` step can no longer ask for a password
 passphrase at the terminal of `anchorbolt start`.
 
 After 0.17.0 a remote update stops the app before the build (before, it kept running until
-the build had succeeded): the screen is empty during the build.
+the build had succeeded): the screen is empty during the build. An update is ended after
+30 minutes; if your build takes longer, set `updateTimeout` (in seconds) in `anchorbolt.json`.
 
 ### Sign in with Google (self-hosted)
 
@@ -624,6 +625,7 @@ from; `anchorbolt start` next to an `anchorbolt.json` picks it up automatically:
   "args": ["--fullscreen"],
   "tokenFile": "osaka.token",
   "watchdogTimeout": 10,
+  "updateTimeout": 1800,
   "notify": [ { "preset": "slack", "urlFile": "slack.url" } ]
 }
 ```
