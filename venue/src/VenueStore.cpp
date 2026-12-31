@@ -2,6 +2,7 @@
 #include "common/JsonSafe.h"
 #include "VenueStore.h"
 #include "LogFolder.h"
+#include "OlderFolders.h"
 
 using namespace std;
 using namespace tc;
@@ -84,7 +85,12 @@ public:
     // --- sender thread ------------------------------------------------------
 
     string id() const override { lock_guard<mutex> lock(mu_); return id_; }
-    uint64_t lastSeq() const override { lock_guard<mutex> lock(mu_); return nextSeq_ - 1; }
+    uint64_t lastSeq() const override {
+        lock_guard<mutex> lock(mu_);
+        uint64_t last = nextSeq_ - 1;
+        for (auto it = segs_.rbegin(); it != segs_.rend() && it->pending; ++it) last = min(last, it->first - 1);
+        return last;
+    }
     // Flush every segment to disk before a reboot.
     void syncAll() override {
         lock_guard<mutex> lock(mu_);
@@ -209,7 +215,7 @@ public:
         uint64_t newestEnd;
         {
             lock_guard<mutex> lock(mu_);
-            for (auto& g : segs_) segs.push_back({g.first, dir_ / g.name});
+            for (auto& g : segs_) if (!g.pending) segs.push_back({g.first, dir_ / g.name});
             newestEnd = nextSeq_;
         }
         BatchPacker pack(maxRecs);
@@ -331,7 +337,7 @@ public:
     // their images) that lie wholly below it.
     void settle(uint64_t acked) override {
         lock_guard<mutex> lock(mu_);
-        while (segs_.size() > 1 && lastOf(0) <= acked) {
+        while (segs_.size() > 1 && !segs_.front().pending && lastOf(0) <= acked) {
             bool pending = false;
             for (auto [a, b] : skipped_.r) {
                 a = max(a, max(lastOf(0), fromLocked()) + 1);
@@ -390,6 +396,41 @@ public:
             for (;;) {
                 auto oldest = nextFile < files.size() ? files[nextFile] : undelivered_.end();
                 bool over = maxBytes_ > 0 && total > maxBytes_;
+                optional<size_t> taken;
+                for (size_t i = 0; i < segs_.size(); ++i) {
+                    auto& g = segs_[i];
+                    if (!g.taken || (!over && g.lastAt >= cutoff)) continue;
+                    if (!taken || g.lastAt < segs_[*taken].lastAt) taken = i;
+                }
+                // A young taken front must not hide expired segments made here.
+                if (!taken && !over && !segs_.empty() && segs_.front().taken)
+                    for (size_t i = 1; i + 1 < segs_.size(); ++i)
+                        if (segs_[i].lastAt < cutoff) { taken = i; break; }
+                if (taken) {
+                    size_t i = *taken;
+                    const auto& g = segs_[i];
+                    uint64_t last = lastOf(i), a = max(g.first, acked + 1);
+                    if (last >= a) {
+                        uint64_t n = last - a + 1 - done.countIn(a, last);
+                        if (n) {
+                            if (!lost) { lostFirst = a; lostFromAt = g.firstAt; }
+                            lost += n; lostLast = last; lostToAt = g.lastAt;
+                        }
+                    }
+                    total -= g.bytes + g.blobBytes;
+                    // Close the preceding segment before removing a middle range.
+                    if (i && !segs_[i - 1].last) segs_[i - 1].last = g.first - 1;
+                    skipped_.add(g.first, last);
+                    saveLocked(savedAcked_);
+                    error_code ec;
+                    fs::remove(dir_ / g.name, ec);
+                    fs::remove(dir_ / ("take-" + g.name + ".json"), ec);
+                    for (auto seq : g.blobs) fs::remove(blobPath(seq), ec);
+                    fileutil::syncPath(dir_, true);
+                    segs_.erase(segs_.begin() + i);
+                    cursorSeq_ = cursorFirst_ = 0;
+                    continue;
+                }
                 bool segment = segs_.size() > 1;
                 bool image = oldest != undelivered_.end();
                 bool oldSegment = segment && segs_.front().lastAt < cutoff;
@@ -467,7 +508,86 @@ public:
         return saveLocked(acked);
     }
 
+    bool supportsTakeover() const override { return true; }
+    bool takingFrom(const string& spool) const override {
+        lock_guard<mutex> lock(mu_);
+        return any_of(segs_.begin(), segs_.end(), [&](const Seg& s) {
+            return s.pending && jsafe::str(s.take, "spool") == spool;
+        });
+    }
+    int64_t takeRoom() const override {
+        lock_guard<mutex> lock(mu_);
+        return takeRoomLocked();
+    }
+    bool recoverTaken(const fs::path& folder, const string& spool, size_t* recovered = nullptr) override {
+        lock_guard<mutex> lock(mu_);
+        for (auto& g : segs_) if (g.pending && jsafe::str(g.take, "spool") == spool) {
+            if (!finishTakeLocked(g, folder)) return false;
+            if (recovered) *recovered += (size_t)(*g.last - g.first + 1);
+        }
+        return true;
+    }
+    void recoverAbsentTaken(const set<string>& found) override {
+        lock_guard<mutex> lock(mu_);
+        for (auto& g : segs_) if (g.pending && !found.count(jsafe::str(g.take, "spool")))
+            finishTakeLocked(g, {});
+    }
+    bool takeSegment(const OlderSegment& s) override {
+        lock_guard<mutex> lock(mu_);
+        if (s.rows.empty() || takenSegmentBytes(s, nextSeq_) > takeRoomLocked() || nextSeq_ > kMaxSeq - s.rows.size() - kSeqBlock) return false;
+        uint64_t first = nextSeq_, end = first + s.rows.size();
+        // Reserve before writing: an interrupted import can never reuse numbers.
+        if (!saveLocked(savedAcked_, max(reserved_, end + kSeqBlock))) return false;
+        nextSeq_ = end;
+        if (!segs_.empty() && !segs_.back().last) segs_.back().last = first - 1;
+        Seg g;
+        g.first = first; g.last = end - 1; g.name = segName(first);
+        g.taken = g.pending = true;
+        g.take = {{"file", s.file.filename().string()},
+                  {"spool", s.spool}, {"images", s.images}, {"moves", Json::array()},
+                  {"modified", (int64_t)s.modified.time_since_epoch().count()}, {"blobBytes", s.imageBytes}};
+        string data = takenSegmentData(s, first);
+        uint64_t seq = first;
+        for (const auto& row : s.rows) {
+            uint64_t old = jsafe::u64(row, "seq");
+            string kind = jsafe::str(row, "kind");
+            if (kind == "thumb" || kind == "image") {
+                g.take["moves"].push_back(Json::array({old, seq}));
+                g.blobs.push_back(seq);
+                error_code ec;
+                auto bytes = fs::file_size(s.file.parent_path() / ("img-" + to_string(old) + ".jpg"), ec);
+                if (!ec) g.blobBytes += (int64_t)bytes;
+            }
+            ++seq;
+        }
+        auto journal = dir_ / ("take-" + g.name + ".json");
+        auto unused = [&] {
+            skipped_.add(first, end - 1);
+            saveLocked(savedAcked_);
+            return false;
+        };
+        if (!fileutil::writeDurable(journal, dumpSafe(g.take) + "\n")) return unused();
+        if (!detail::takeStep(detail::TakeStep::Journal, s.file)) return false;
+        bool wrote = fileutil::writeDurable(dir_ / g.name, data);
+        error_code ec;
+        if (!fs::exists(dir_ / g.name, ec)) return unused();
+        g.bytes = (int64_t)data.size();
+        fs::last_write_time(dir_ / g.name, s.modified, ec);
+        g.firstAt = g.lastAt = fileAt(dir_ / g.name);
+        segs_.push_back(std::move(g));
+        cursorSeq_ = cursorFirst_ = 0;
+        if (!wrote || ec || !detail::takeStep(detail::TakeStep::Written, s.file)) return false;
+        return finishTakeLocked(segs_.back(), s.file.parent_path().parent_path());
+    }
+
 private:
+    int64_t takeRoomLocked() const {
+        if (maxBytes_ <= 0) return INT64_MAX;
+        int64_t used = 0;
+        for (auto& g : segs_) used += max<int64_t>(0, g.bytes) + g.blobBytes;
+        for (auto& [name, f] : undelivered_) used += f.bytes;
+        return max<int64_t>(0, maxBytes_ - used);
+    }
     static constexpr int64_t kLiveWindowMs    = 10 * 60 * 1000;
     static constexpr int64_t kSegmentBytes    = 1024 * 1024;
     static constexpr int64_t kSegmentMs       = 3600 * 1000;
@@ -487,12 +607,72 @@ private:
         uint64_t first = 0;
         optional<uint64_t> last;   // known end before a restart's skipped seqs
         bool unreadable = false;
+        bool taken = false, pending = false;
+        Json take;
         bool syncDir = false;     // first successful append must sync the new entry
         string   name;
         int64_t  bytes = 0, blobBytes = 0;
         int64_t  firstAt = 0, lastAt = 0;   // spool intake time, not the event's original time
         vector<uint64_t> blobs;
     };
+
+    bool finishTakeLocked(Seg& g, const fs::path& folder) {
+        const auto oldDir = folder / "spool";
+        const string oldName = jsafe::str(g.take, "file");
+        if (!olderSegmentNumber(oldName)) return false;
+        const auto oldFile = oldDir / oldName;
+        error_code timeError;
+        fs::last_write_time(dir_ / g.name, fs::file_time_type(fs::file_time_type::duration(jsafe::i64(g.take, "modified"))), timeError);
+        if (timeError) return false;
+        g.firstAt = g.lastAt = fileAt(dir_ / g.name);
+        if (!fileutil::syncPath(dir_ / g.name)) return false;
+        if (!folder.empty()) for (const auto& move : jsafe::array(g.take, "moves")) {
+            if (!move.is_array() || move.size() != 2 || !move[0].is_number_unsigned() || !move[1].is_number_unsigned()) return false;
+            uint64_t old = move[0].get<uint64_t>(), seq = move[1].get<uint64_t>();
+            auto src = oldDir / ("img-" + to_string(old) + ".jpg"), dst = blobPath(seq);
+            error_code ec;
+            bool have = fs::is_regular_file(fs::symlink_status(dst, ec));
+            if (!have) {
+                ec.clear();
+                auto status = fs::symlink_status(src, ec);
+                if (status.type() == fs::file_type::not_found) continue;
+                if (ec || !fs::is_regular_file(status)) return false;
+                fs::rename(src, dst, ec);
+                if (ec) {
+                    if (ec != errc::cross_device_link) return false;
+                    // Copies need a durable destination before removing their source.
+                    ifstream in(src, ios::binary);
+                    string bytes((istreambuf_iterator<char>(in)), {});
+                    if (!in || in.bad() || !fileutil::writeDurable(dst, bytes)) return false;
+                }
+            }
+            fs::remove(src, ec);
+            if (ec) return false;
+            if (!detail::takeStep(detail::TakeStep::ImageMoved, oldFile)) return false;
+        }
+        // Commit all renames together before removing the source segment.
+        error_code ec;
+        if (!fileutil::syncPath(dir_, true)) return false;
+        if (!folder.empty()) {
+            bool sourceExists = fs::exists(oldDir, ec);
+            if (ec || (sourceExists && !fileutil::syncPath(oldDir, true))) return false;
+            OlderSegment old;
+            old.file = oldFile;
+            for (const auto& n : jsafe::array(g.take, "images")) if (n.is_number_unsigned()) old.images.push_back(n.get<uint64_t>());
+            if (!removeOlderSegment(old) || !detail::takeStep(detail::TakeStep::Removed, oldFile)) return false;
+        }
+        fs::remove(dir_ / ("take-" + g.name + ".json"), ec);
+        if (ec || !fileutil::syncPath(dir_, true)) return false;
+        g.pending = false;
+        g.take = Json();
+        g.blobBytes = 0;
+        for (auto seq : g.blobs) {
+            auto bytes = fs::file_size(blobPath(seq), ec);
+            if (!ec) g.blobBytes += (int64_t)bytes;
+        }
+        cursorSeq_ = cursorFirst_ = 0;
+        return true;
+    }
 
     struct Undelivered { int64_t bytes = 0, at = 0; };
     map<string, Undelivered> undelivered_;
@@ -592,7 +772,7 @@ private:
             segs_.back().firstAt = msgtime::clampStoredAt(segs_.back().firstAt, at);
             segs_.back().lastAt = msgtime::clampStoredAt(segs_.back().lastAt, at);
         }
-        if (!segs_.empty() && !segs_.back().last && !segs_.back().unreadable && segs_.back().bytes < kSegmentBytes &&
+        if (!segs_.empty() && !segs_.back().last && !segs_.back().taken && !segs_.back().unreadable && segs_.back().bytes < kSegmentBytes &&
             at - segs_.back().firstAt < kSegmentMs)
             return;
         Seg g;
@@ -706,7 +886,7 @@ private:
         Json j = {{"id", id_}, {"acked", acked}, {"reserved", bound}};
         if (!skipped_.r.empty()) j["skipped"] = skipped_.toJson();
         if (clean) j["clean"] = true;
-        return j.dump() + "\n";
+        return dumpSafe(j) + "\n";
     }
 
     bool saveLocked(uint64_t acked, optional<uint64_t> reserve = nullopt) {
@@ -777,7 +957,9 @@ private:
         string chunk(kReadChunk, '\0'), line;
         auto seq = [&]() {
             reverse(line.begin(), line.end());
-            uint64_t s = jsafe::u64(jsafe::parse(line, jsafe::kMaxStoredNesting), "seq");
+            auto row = jsafe::parse(line, jsafe::kMaxStoredNesting);
+            uint64_t s = jsafe::u64(row, "seq");
+            if (row.contains("takenFrom") && row["takenFrom"].is_array() && row["takenFrom"].size() == 2) g.taken = true;
             line.clear();
             return s <= kDiskSeq ? s : 0;
         };
@@ -847,6 +1029,12 @@ private:
         map<uint64_t, string> names;
         for (auto& e : fs::directory_iterator(dir_, ec)) {
             string n = e.path().filename().string();
+            if (n.rfind("take-", 0) == 0 && n.size() > 10 && n.compare(n.size() - 5, 5, ".json") == 0) {
+                string segment = n.substr(5, n.size() - 10);
+                error_code missing;
+                if (olderSegmentNumber(segment) && !fs::exists(dir_ / segment, missing) && !missing)
+                    fs::remove(e.path(), missing);
+            }
             if (n.size() >= 26 && n.size() <= 30 && n.rfind("rec-", 0) == 0 &&
                 n.compare(n.size() - 6, 6, ".jsonl") == 0) {
                 try {
@@ -877,6 +1065,9 @@ private:
             Seg& g = segs_[i];
             bool newest = i + 1 == segs_.size();
             auto row = lastRowSeq(g, newest);
+            g.take = readOlderJson(dir_ / ("take-" + g.name + ".json"));
+            g.pending = g.take.is_object();
+            g.taken |= g.pending;
             if (!row) {
                 g.unreadable = true;
                 // Size bounds row count, not seq range if appends failed for
@@ -894,7 +1085,7 @@ private:
                 newestRows = i;
             }
             uint64_t end = last > 0 ? last : g.first - 1;
-            if (newest || end != segs_[i + 1].first - 1) g.last = end;
+            if (g.taken || newest || end != segs_[i + 1].first - 1) g.last = end;
             // File mtime is the last intake time. A record's `at` can be
             // much older; after reopening, allow up to one more hour here.
         }
@@ -959,7 +1150,7 @@ private:
             if (!valid || !in.eof() || in.bad()) clipped.clear();
         }
         skipped_ = std::move(clipped);
-        if (!segs_.empty() && segs_.back().last == nextSeq_ - 1) segs_.back().last.reset();
+        if (!segs_.empty() && !segs_.back().taken && segs_.back().last == nextSeq_ - 1) segs_.back().last.reset();
         if (nextSeq_ > lastRow + 1) {
             string declared;
             if (skipped_.countIn(lastRow + 1, nextSeq_ - 1) == nextSeq_ - lastRow - 1)
@@ -992,6 +1183,12 @@ private:
             if (!owner || (!owner->unreadable && seq >= strayFrom)) { fs::remove(e.path(), e2); continue; }
             owner->blobBytes += (int64_t)fs::file_size(e.path(), e2);
             owner->blobs.push_back(seq);
+        }
+        for (auto& g : segs_) if (g.pending) {
+            g.blobs.clear();
+            for (const auto& move : jsafe::array(g.take, "moves"))
+                if (move.is_array() && move.size() == 2 && move[1].is_number_unsigned()) g.blobs.push_back(move[1].get<uint64_t>());
+            g.blobBytes = jsafe::i64(g.take, "blobBytes");
         }
     }
 
@@ -1105,7 +1302,7 @@ public:
     }
 
     void acceptedId(const string& id, PushKind kind) override {
-        if (!idSaved_) idSaved_ = setLogFolderId(dir_, id);
+        if (idSaved_ != id && setLogFolderId(dir_, id)) idSaved_ = id;
         if (lastLogFolder_.empty()) return;
         if (lastSentStale_[(int)kind]) {
             readLastSent();
@@ -1116,7 +1313,7 @@ public:
         if (jsafe::str(lastSent_, key) == self) return;
         Json now = lastSent_;
         now[key] = self;
-        if (fileutil::writeAtomic(lastLogFolder_, now.dump() + "\n")) lastSent_ = std::move(now);
+        if (fileutil::writeAtomic(lastLogFolder_, dumpSafe(now) + "\n")) lastSent_ = std::move(now);
     }
 
     void forgetLastSent() override { lastSentStale_[0] = lastSentStale_[1] = true; }
@@ -1193,7 +1390,7 @@ public:
 
     // Atomic (never a half-written cursor).
     bool saveCursor(const Json& cursor) override {
-        return fileutil::writeAtomic(cursorPath_, cursor.dump() + "\n");
+        return fileutil::writeAtomic(cursorPath_, dumpSafe(cursor) + "\n");
     }
     string cursorLocation() const override { return cursorPath_.string(); }
 
@@ -1216,7 +1413,7 @@ private:
     }
 
     const fs::path dir_, cursorPath_, lastLogFolder_;
-    bool idSaved_ = false;
+    string idSaved_;
     Json lastSent_ = Json::object();   // The token's last accepted log and record spool ids.
     // Re-read once per kind after a sign: another start can write between their first acceptances.
     bool lastSentStale_[2] = {};

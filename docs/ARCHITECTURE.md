@@ -160,12 +160,15 @@ nothing — the records go out when the server is reachable again:
 
 ```
 <log folder>/spool/
-├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?} — identity + confirmed position + reservation
+├── spool.json                  # {"id": <random>, "acked": <seq>, "reserved": <seq>, "skipped"?, "clean"?, "taken"?} — identity + confirmed position + reservation
 ├── rec-0000000000000001.jsonl  # one record per line: {"seq","at","kind","data"}
 ├── rec-0000000000001207.jsonl  #   a new segment every 1 MiB or hour
+├── take-<segment>.json         # only while taking over a segment from an older folder
 ├── img-1210.jpg                # the JPEG of a thumb / image record
 └── undelivered/                # images the path refused as too large (below)
 ```
+
+Taken-over rows keep their times and carry `takenFrom: [<old spool id>, <old seq>]` on disk only.
 
 On Linux/macOS, events are fsynced at once; other records at most a minute
 later (SD-card wear). On Windows, events are handed to the OS at once but
@@ -175,6 +178,7 @@ The spool has a cap — **3 days or 500 MB, whichever is reached first**
 (`--spool-keep <days>`, `--spool-max-mb <MB>`, config
 `"spool": {"keepDays", "maxMB"}`; 0 = no limit for that one) — past which the
 oldest segments are dropped even unsent, with a line in the supervisor log.
+Over the size cap, taken-over records are dropped before records made in this folder.
 Heartbeats are not thinned: three days of a 3 s heartbeat is about 86,000
 records, sent in batches of up to 500.
 
@@ -273,10 +277,10 @@ does not come, and the JPEG moves to
 (the time the image was made, venue local time). It stays there after the server
 settled the record, until the spool's rules remove it: older than `--spool-keep` by
 the venue's clock (the file's modification time, which is when the image was made),
-or the oldest first while the spool is over `--spool-max-mb`, before any record
-still to be sent. With `--no-disk` nothing is kept. An image that was given up is
-not sent again, also not when the path takes larger bodies later; copy it from the
-venue if it is needed.
+or the oldest first while the spool is over `--spool-max-mb`, after taken-over records
+but before records made here still to be sent. With `--no-disk` nothing is kept.
+An image that was given up is not sent again, also not when the path takes larger
+bodies later; copy it from the venue if it is needed.
 
 The operator gets one `alert` when the first image is given up: "images are not
 reaching the server: 1.5 MB is larger than the path accepts (largest request taken:
@@ -455,7 +459,7 @@ server it is started with:
 <state dir>/<binary>-<hash>/      the binary's name and a hash of its path
     anchorbolt.token.json  supervisor.lock  inbox/  mcp-token
     logs/                         the first token and server
-        mark.json                 whose content this is: hashes of the server and the token, and the app id
+        mark.json                 whose content this is: server and token hashes, app id; joined after record takeover
         in-use.lock               held while `start` runs
         app-<day>.log  anchorbolt-<day>.log
         push-cursor.json          the position of what has been sent; without it the server's position counts
@@ -468,11 +472,54 @@ With `--log-dir <dir>` (config `log.dir`) the `logs*` folders are in
 `<dir>/<binary>-<hash>/`; the rest stays in the state directory. So several apps can
 share one `--log-dir`.
 
-- `start` takes the folder whose mark names exactly its server and token, and makes
-  a new one, with the next number, when there is none. What was not sent yet stays
-  in the older folder and goes out when that token is used again.
-- A folder that another `start` is using is passed over. A folder without a readable
-  mark is never used, and its number is not used again.
+Once the server confirms which app the current token belongs to, `start` also sends
+what older `logs*` folders of the same binary still hold:
+
+| Older folder compared with this start | Send? |
+|---|---|
+| Same server and token | Yes |
+| Another token, same server and confirmed app id (a new token for the app) | Yes |
+| Another server, same token and confirmed app id (the server has moved) | Yes |
+| Another token or server, another app id | No |
+| Server and token both different | No |
+| Another token whose app id the server never confirmed (revoked or mistyped, for example) | No |
+
+Content not sent stays there; the console and supervisor log say so once per folder and start.
+The records of the current folder never wait for an older one. Older folders are opened
+once the server has confirmed the id: by accepting a records or log request under it, or
+by answering whoami. Only the first id confirmed in a run counts.
+
+- `start` uses the folder whose mark matches its server and token, including when that
+  token is used again, unless it is `joined`; otherwise it makes the next numbered folder.
+- Records move into the current spool with new numbers and their own times; new records
+  go first. `--spool-keep` and `--spool-max-mb` apply: the newest segments that fit are
+  taken over, the rest wait for room. Over the size cap, taken-over records are dropped before those made here.
+  Once every record is taken over, the older folder's `mark.json` gets `"joined": true`,
+  and nothing new is written there. A folder that had no unsent records is left as it is.
+  Images set aside in `undelivered/` stay in the older folder.
+- Right before a current records request, `start` asks how far the server is with the
+  spool it followed last, if that is an older one with unsent records. The current request
+  goes out whatever comes back, and the question is repeated only before the next one. The
+  server follows one spool per app, so once it has accepted a current record it can no
+  longer be asked: the older records are then taken over without the answer. When a start
+  asked and got no answer, the console says that a few of them can be stored twice.
+- Older log lines go first, then the current ones, for at most 10 minutes: counted from the
+  server's first answer, and anew from when the older folders are opened. Then the current
+  lines go, and whenever those are all sent the older ones get another minute, until they
+  are sent, too. So the server can hold older lines between current ones. Records never
+  wait for log lines.
+- An older folder is sent only when `start` can write there (its position in the log, and a
+  note in `spool.json` that records are being taken over). Otherwise (another owner, a full or
+  read-only disk) nothing from it is sent in this run; the console, the supervisor log and
+  a `note` event name the folder and the reason.
+- An interrupted takeover resumes at the next start. The server's answer is kept only while
+  `start` runs. So records and log lines stored by the server in the last minute before a kill
+  or power cut can arrive twice when the next start, with another token, did not finish the
+  takeover: it was ended before, or could not read or write the older folder. The
+  console does not say so then.
+- A folder that another `start` is using is left alone for this run. A folder without a readable
+  mark is never used, and its number is not used again. The console names neither of them,
+  also when the folder cannot be read at all (no permission).
 - The first log batch from a new folder is a reset (see below): the server's position
   is one in another folder's file, which can have the same name. The same goes for a
   start that comes back to a folder after another one has sent in between with the same
@@ -512,6 +559,7 @@ share one `--log-dir`.
   `mark.json`, `push-cursor.json` and `in-use.lock` are the owner's alone.
 - The log folders of version 0.16.0 and older (`<state dir>/<app id>/`, or the files
   directly in `<dir>`) are left as they are: not read, not sent, not deleted.
+  Nothing is taken over from `logs-local/`, or with `--no-disk`.
 
 `anchorbolt where` lists the log folders in the state directory with their app ids.
 

@@ -66,7 +66,8 @@ bool validMark(const Json& j) {
     if (!j.is_object()) return false;
     if (j.contains("local")) return j.size() == 1 && j["local"].is_boolean() && j["local"] == true;
     for (auto it = j.begin(); it != j.end(); ++it)
-        if (it.key() != "server" && it.key() != "token" && it.key() != "id") return false;
+        if (it.key() != "server" && it.key() != "token" && it.key() != "id" && it.key() != "joined") return false;
+    if (j.contains("joined") && (!j["joined"].is_boolean() || j["joined"] != true)) return false;
     return validHash(j, "server") && validHash(j, "token") &&
         (!j.contains("id") || (j["id"].is_string() && proto::validId(jsafe::str(j, "id"))));
 }
@@ -144,7 +145,7 @@ string checkLogDirectory(const fs::path& folder, const fs::path& logDir, bool ma
     return {};
 }
 bool writeMark(const fs::path& folder, const Json& mark) {
-    if (!fileutil::writeAtomic(folder / "mark.json", mark.dump() + "\n")) return false;
+    if (!fileutil::writeAtomic(folder / "mark.json", dumpSafe(mark) + "\n")) return false;
     fileutil::syncPath(folder, true);
     fileutil::syncPath(folder.parent_path(), true);
     return true;
@@ -228,7 +229,7 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
             if (lockLogFolder(folder, lock) == FolderLock::Busy) continue;
             if (!step(Step::BeforeRead, folder)) { releaseLogFolder(lock); return {{}, "log folder open interrupted"}; }
             auto mark = readLogFolderMark(folder);
-            bool matches = !mark.is_null() && (local ? jsafe::boolean(mark, "local") :
+            bool matches = !mark.is_null() && !jsafe::boolean(mark, "joined") && (local ? jsafe::boolean(mark, "local") :
                 !mark.contains("local") && mark["server"] == wanted["server"] && mark["token"] == wanted["token"]);
             if (matches) {
                 if (belowLogDir) {
@@ -273,6 +274,37 @@ LogFolderResult openLogFolder(const fs::path& parent, const Json& wanted, PortLo
         releaseLogFolder(lock);
         return {{}, "cannot open log folder"};
     }
+}
+
+bool maySend(const Json& mark, const Json& now) {
+    if (!validMark(mark) || !validMark(now) || mark.contains("local") || now.contains("local") ||
+        !proto::validId(jsafe::str(now, "id"))) return false;
+    bool server = mark["server"] == now["server"], token = mark["token"] == now["token"];
+    return (server && token) || ((server || token) && jsafe::str(mark, "id") == jsafe::str(now, "id"));
+}
+
+optional<Json> openOlderLogFolder(const fs::path& folder, const fs::path& logDir, PortLock& lock) {
+    error_code ec;
+    string notice;
+    if (!logDir.empty()) {
+        if (!checkLogDirectory(folder.parent_path(), logDir, false, notice).empty() ||
+            !checkLogDirectory(folder, logDir, false, notice).empty()) return {};
+    }
+    if (!fs::is_directory(fs::symlink_status(folder, ec)) || ec) return {};
+    if (!fs::exists(folder / "mark.json", ec) || ec) return {};
+    if (lockLogFolder(folder, lock) == FolderLock::Busy) return {}; // Where locking does not work, go on as openLogFolder does.
+    if (!step(detail::LogFolderStep::BeforeRead, folder)) { releaseLogFolder(lock); return {}; }
+    auto mark = readLogFolderMark(folder);
+    if (mark.is_null() || mark.contains("local")) { releaseLogFolder(lock); return {}; }
+    return mark;
+}
+
+bool setLogFolderJoined(const fs::path& folder) {
+    auto mark = readLogFolderMark(folder);
+    if (mark.is_null() || mark.contains("local")) return false;
+    if (jsafe::boolean(mark, "joined")) return true;
+    mark["joined"] = true;
+    return writeMark(folder, mark);
 }
 
 bool setLogFolderId(const fs::path& folder, const string& id) {

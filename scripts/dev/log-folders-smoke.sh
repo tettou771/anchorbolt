@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Log folder ownership, resets, crashes, old-layout isolation, and two binaries
 # sharing one token, including equal-length log delivery across renewed reset
-# modes and exact webhook delivery (Linux/macOS).
+# modes and exact webhook delivery, token renewal and takeover across power
+# cuts, recovered --log-dir, and rejected older identities (Linux/macOS).
 # Usage: log-folders-smoke.sh VENUE [VENUE_0_16_0_OR_OLDER]
 # KEEP=1 retains fixtures and diagnostics. Tokens are never printed.
 set +x
@@ -113,6 +114,14 @@ start_app() {
     if [ -n "${EFFECTIVE_FOLDER:-}" ]; then FOLDER=$EFFECTIVE_FOLDER; fi
     local args=(start -p "$APP" --watchdog-timeout 3 --no-screenshots --port "$MCP")
     if [ "$SUFFIX" = local ]; then args+=(--no-server)
+    elif [ "${TOKEN_FILES:-0}" = 1 ]; then
+        if [ "${SAVED_IDENTITY:-0}" = 1 ]; then
+            py token-config "$RUN/venue.json" || exit 1
+        else
+            py token-config "$RUN/venue.json" "$CASE/$OWNER.token" || exit 1
+            args+=(--server "$URL")
+        fi
+        args+=(--config "$RUN/venue.json")
     else args+=(--server "$URL" --token "$(cat "$CASE/$OWNER.token")"); fi
     if [ -n "$LOG_DIR" ]; then args+=(--log-dir "$LOG_DIR"); fi
     LF_HELPER=$HELPER LF_RUN_DIR=$RUN LF_APP=$OWNER \
@@ -125,8 +134,16 @@ start_app() {
         exit 1
     fi
     if [ "$SUFFIX" != local ] && [ "$FOLDER" != memory ]; then
-        require "$3: heartbeat spooled" ab_wait_until 30 py spooled-heartbeat "$FOLDER" "$RUN"
         if [ "$venue" = "$BIN" ]; then py register "$CASE" "$FOLDER" "$OWNER" || exit 1; fi
+        # Save takeover identities before the first heartbeat can retire their segment.
+        if [ "${TOKEN_FILES:-0}" = 1 ]; then
+            require "$3: capture records and takeover numbers" py capture "$CASE"
+        fi
+        if [ "${SHORT_CRASH:-0}" != 1 ]; then
+            if [ "${TOKEN_FILES:-0}" = 1 ]; then
+                require "$3: heartbeat spooled" ab_wait_until 30 py capture-heartbeat "$CASE" "$FOLDER" "$RUN"
+            else require "$3: heartbeat spooled" ab_wait_until 30 py spooled-heartbeat "$FOLDER" "$RUN"; fi
+        fi
     fi
 }
 stop_app() {  # PID, run directory; snapshots include stop events and app restarts.
@@ -139,7 +156,9 @@ stop_app() {  # PID, run directory; snapshots include stop events and app restar
     fi
 }
 crash_app() {
-    require 'kill venue process group' py kill-group "$1"
+    if [ -n "${CUT_WINDOW_RUN:-}" ]; then
+        require 'kill venue group 1 to 2 seconds after first line' py kill-group "$1" "$CUT_WINDOW_RUN"
+    else require 'kill venue process group' py kill-group "$1"; fi
     ab_wait_or_fail "$1" 15; wait "$1" 2>/dev/null
     START_PID=
     require 'capture crash records' py capture "$CASE"
@@ -150,6 +169,8 @@ settle() {
         result PASS "$label: all own content exactly once, no foreign content"
     else
         py verify "$CASE" exact
+        # CI already masks and uploads *.out files; no workflow change is needed.
+        py evidence "$CASE" >> "$CASE/verify-evidence.out" 2>&1
         result FAIL "$label: delivery or ownership (see $CASE)"
     fi
 }
@@ -180,6 +201,8 @@ stop_hook() {
 }
 
 log "temp dir $T"
+# Case p compares a time from the app process with one from a later helper.
+require 'helper clock is the same in every process' py clock-check
 log 'a. sequential apps sharing one --log-dir, including unsent A content'
 new_case a
 D=$CASE/shared
@@ -604,5 +627,152 @@ stop_app "$PID_B" "$RUN_B"
 unset ANCHORBOLT_TEST_OTHER_START_SEC
 check 'n. both apps wrote lines of equal length' py equal-line-lengths "$RUN_A" "$RUN_B"
 check 'n. every line after both notices is stored exactly once' py verify-suffix "$CASE" a "$FIRST" "$RUN_A" "$RUN_B"
+stop_server
+
+# New cases keep tokens in files, including the venue's tokenFile config.
+TOKEN_FILES=1
+unset ANCHORBOLT_TOKEN
+log 'o. same app with a new token takes over its older folder'
+new_case o
+start_hook
+start_server
+start_app a "$A" old 30 '' "$MCP_A" 1; beat
+OLD_RUN=$RUN OLD_FOLDER=$FOLDER
+require 'o. online lines stored before outage' ab_wait_until 40 py run-stored "$CASE" a "$RUN"
+stop_server
+printf '60\n' > "$RUN/target.next"; mv "$RUN/target.next" "$RUN/target"
+require 'o. more lines while offline' ab_wait_until 20 py ready "$RUN" 60
+require 'o. capture before child kill' py capture "$CASE"
+CHILD=$(jq -r .pid "$RUN/current.json")
+ab_kill_pid KILL "$CHILD"
+require 'o. child restarted offline' ab_wait_until 40 py ready "$RUN" 60 "$CHILD"
+require 'o. replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbeat "$FOLDER" "$RUN"
+require 'o. restart and up events spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN"
+stop_app "$START_PID" "$RUN"
+mint a
+start_server
+start_app a "$A" renewed 30 '' "$MCP_A" 2; beat
+NEW_RUN=$RUN
+require 'o. older folder drained and joined' ab_wait_until 60 py joined "$OLD_FOLDER"
+stop_app "$START_PID" "$RUN"
+settle o
+check 'o. exactly logs and logs-2' py folders "$(dirname "$OLD_FOLDER")" logs logs-2
+check 'o. older app lines first; provenance stays local' py takeover "$CASE" a "$OLD_RUN" "$NEW_RUN"
+check 'o. takeover and sent notices once' py takeover-notices "$CASE" "$OLD_FOLDER"
+settle_hook o
+SAVED_IDENTITY=1 start_app a "$A" saved 20 '' "$MCP_A" 2; beat
+stop_app "$START_PID" "$RUN"
+settle 'o. saved identity does not resend earlier content'
+check 'o. saved identity does not repeat takeover notices' py takeover-notices "$CASE" "$OLD_FOLDER"
+settle_hook 'o. saved identity'
+check 'o. marks allow joined true' py marks "$CASE" "$URL"
+stop_server
+check 'o. webhooks after server drain' py verify-webhooks "$CASE"
+stop_hook
+
+log 'p. token renewal with power cuts in both starts'
+new_case p
+start_hook
+start_server
+start_app a "$A" old 30 '' "$MCP_A" 1; beat
+OLD_RUN=$RUN OLD_FOLDER=$FOLDER
+require 'p. online lines stored before outage' ab_wait_until 40 py run-stored "$CASE" a "$RUN"
+stop_server
+printf '60\n' > "$RUN/target.next"; mv "$RUN/target.next" "$RUN/target"
+require 'p. more offline lines' ab_wait_until 20 py ready "$RUN" 60
+require 'p. capture before child kill' py capture "$CASE"
+CHILD=$(jq -r .pid "$RUN/current.json")
+ab_kill_pid KILL "$CHILD"
+require 'p. child restarted offline' ab_wait_until 40 py ready "$RUN" 60 "$CHILD"
+require 'p. replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbeat "$FOLDER" "$RUN"
+require 'p. restart and up events spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN"
+py crashed "$RUN" || exit 1
+crash_app "$START_PID"
+mint a
+start_server
+AB_WAIT_STEP=0.05 SHORT_CRASH=1 start_app a "$A" cut 1 '' "$MCP_A" 2
+CUT_RUN=$RUN
+AB_WAIT_STEP=0.05 require 'p. first-line crash window reached' ab_wait_until 5 py cut-ready "$RUN"
+CUT_WINDOW_RUN=$RUN crash_app "$START_PID"
+log 'p. the 1 to 2 second start can end before its first health poll; every heartbeat it spooled is counted exactly once below'
+SAVED_IDENTITY=1 start_app a "$A" resumed 30 '' "$MCP_A" 2; beat
+require 'p. older folder drained and joined after restart' ab_wait_until 60 py joined "$OLD_FOLDER"
+stop_app "$START_PID" "$RUN"
+settle 'p. both power cuts'
+check 'p. older lines before short new start; provenance stays local' py takeover "$CASE" a "$OLD_RUN" "$CUT_RUN"
+settle_hook p
+check 'p. marks allow joined true' py marks "$CASE" "$URL"
+stop_server
+check 'p. webhooks after server drain' py verify-webhooks "$CASE"
+stop_hook
+
+log 'q. offline --log-dir fallback is sent when the requested folder recovers'
+for obstruction in file mode; do
+    if [ "$obstruction" = mode ] && [ "$(id -u)" = 0 ]; then
+        result SKIP 'q. mode 0500 fallback (root ignores directory write modes)'
+        continue
+    fi
+    new_case "q-$obstruction"
+    D=$CASE/shared
+    PUBLIC=$(ab_log_folder "$D" "$A") FALLBACK=$(ab_log_folder "$STATE" "$A")
+    mkdir -p "$D"
+    if [ "$obstruction" = file ]; then : > "$(dirname "$PUBLIC")"
+    else mkdir "$(dirname "$PUBLIC")"; chmod 500 "$(dirname "$PUBLIC")"; fi
+    EFFECTIVE_FOLDER=$FALLBACK start_app a "$A" fallback 30 "$D" "$MCP_A" 1
+    OLD_RUN=$RUN
+    stop_app "$START_PID" "$RUN"
+    if [ "$obstruction" = file ]; then rm "$(dirname "$PUBLIC")"
+    else chmod 755 "$(dirname "$PUBLIC")"; fi
+    start_server
+    start_app a "$A" recovered 30 "$D" "$MCP_A" 1; beat
+    NEW_RUN=$RUN
+    require 'q. state fallback drained and joined' ab_wait_until 60 py joined "$FALLBACK"
+    stop_app "$START_PID" "$RUN"
+    settle "q. $obstruction"
+    check 'q. requested log folder used' test -s "$PUBLIC/mark.json"
+    check 'q. older state app lines first; provenance stays local' py takeover "$CASE" a "$OLD_RUN" "$NEW_RUN"
+    check 'q. one fallback notice and path-free note' py fallback "$CASE" a "$OLD_RUN/console.log" "$FALLBACK" state
+    check 'q. marks allow joined true' py marks "$CASE" "$URL"
+    stop_server
+done
+
+log 'r. another app and an unconfirmed token keep their unsent folders'
+new_case r-other
+start_server
+start_app b "$A" b-old 30 '' "$MCP_A" 1; beat
+FOREIGN=$FOLDER
+stop_server
+printf '60\n' > "$RUN/target.next"; mv "$RUN/target.next" "$RUN/target"
+require 'r. b has offline lines' ab_wait_until 20 py ready "$RUN" 60
+stop_app "$START_PID" "$RUN"
+py inventory "$FOREIGN" "$CASE/no-exclusion" "$CASE/b-before.json" || exit 1
+start_server
+start_app a "$A" a 30 '' "$MCP_A" 2; beat
+stop_app "$START_PID" "$RUN"
+check 'r. other app named once' py stayed "$RUN/console.log" "$FOREIGN" b
+check 'r. b folder remains unchanged' py unchanged "$FOREIGN" "$CASE/no-exclusion" "$CASE/b-before.json"
+check 'r. nothing from b below a data' py isolation "$CASE" a b
+check 'r. all a content exactly once' py verify "$CASE" exact a
+start_app b "$A" b-return 30 '' "$MCP_A" 1; beat
+check 'r. b returns to its own folder' test "$FOLDER" = "$FOREIGN"
+stop_app "$START_PID" "$RUN"
+settle 'r. b returns'
+stop_server
+
+new_case r-unconfirmed
+cp "$CASE/a.token" "$CASE/refused.token"
+mint a
+start_server
+start_app refused "$A" refused 30 '' "$MCP_A" 1
+FOREIGN=$FOLDER
+stop_app "$START_PID" "$RUN"
+py inventory "$FOREIGN" "$CASE/no-exclusion" "$CASE/refused-before.json" || exit 1
+start_app a "$A" accepted 30 '' "$MCP_A" 2; beat
+stop_app "$START_PID" "$RUN"
+check 'r. unconfirmed token named once' py stayed "$RUN/console.log" "$FOREIGN" unconfirmed
+check 'r. unconfirmed folder remains unchanged' py unchanged "$FOREIGN" "$CASE/no-exclusion" "$CASE/refused-before.json"
+check 'r. nothing from refused token below a data' py isolation "$CASE" a refused
+check 'r. accepted run exactly once' py verify "$CASE" exact a
+check 'r. marks contain only allowed fields' py marks "$CASE" "$URL"
 stop_server
 [ "$FAILS" -eq 0 ]
