@@ -1181,8 +1181,10 @@ keeps the app down until someone presses **Restart**, or until the time limit yo
   builds even when nothing is new; only when the pull had changed nothing is everything as
   before the update. When all steps have succeeded, a Restart ends nothing any more: the
   answer says that the app starts when the update is over. An update that still waits for an
-  earlier first-run check goes on waiting, and the app is restarted. A venue with
-  `--deny-restart` has no Restart: set a time limit there.
+  earlier first-run check goes on waiting, and the app is restarted. There is no
+  Restart on a venue with `--deny-restart`, nor from a server whose `--allow-commands` has
+  `update` but not `restart` (the dashboard hides the button): set a time limit on the venue
+  in that case, or allow `restart`.
 - **Time limit:** `--update-timeout <sec>`, or `updateTimeout` in `anchorbolt.json`, for all
   steps together (the wait for an earlier first-run check is not counted); the default `0`
   means no limit. Past the limit the running step is ended, the previous binary is put back

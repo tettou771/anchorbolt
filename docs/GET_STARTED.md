@@ -219,7 +219,9 @@ passphrase at the terminal of `anchorbolt start`.
 After 0.17.0 a remote update stops the app before the build (before, it kept running until
 the build had succeeded): the screen is empty during the build. By default there is no
 time limit: a step that never ends keeps the app down until someone presses Restart, which ends
-the update. To end it by itself, set `updateTimeout` (in seconds) in `anchorbolt.json`.
+the update. To end it by itself, set `updateTimeout` (in seconds) in `anchorbolt.json`. Set it
+also when nobody can press Restart: on a venue with `--deny-restart`, or with a server whose
+`--allow-commands` has `update` but not `restart`; or allow `restart`.
 
 ### Sign in with Google (self-hosted)
 
