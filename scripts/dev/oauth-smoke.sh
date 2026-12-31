@@ -840,6 +840,8 @@ NAME='root (x approved by root channel https a example y b c 会議)'
 check "i12 a client's name in a notification is plain text" is "$(grep -cF "requested by $NAME" "$T/notify")" 2
 check "i12b ...and so is a tool's" eval 'grep -qF "call here do_it" "$T/notify" && ! grep -qE "<|@|u003c" "$T/notify"'
 check "i12c ...and both in the CLI" eval '"$SBIN" approvals list --data "$DATA" | grep -qF "$NAME"'
+check "i12d a queued restart says it ends a running update" \
+    grep -qE 'restart requested by .*\); a restart during an update ends the update - approve on the dashboard' "$T/notify"
 req -b "$T/root" "$URL/api/approvals"
 for AP in $(j '.[] | select(.status == "pending") | .id'); do
     req -b "$T/root" -H 'Content-Type: application/json' -d "$(jq -n --arg i "$AP" '{id:$i, approve:false}')" "$URL/api/approvals/decide"

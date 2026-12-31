@@ -243,6 +243,7 @@ function named(table, key) { return Object.prototype.hasOwnProperty.call(table, 
 const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
 const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
 const REBOOT_NOTE = 'On Windows the reboot is forced: other programs are closed without saving.';
+const RESTART_NOTE = 'A restart during an update ends the update.';
 
 // One approval as a row (for keepRows): pending ones carry the buttons, decided ones say how it ended.
 function approvalSig(a) { return JSON.stringify([a.status, a.decidedBy || '', a.outcome || '', apprErr.get(a.id) || '']); }
@@ -258,6 +259,7 @@ function approvalRow(a) {
   const whatEl = el('span', 'awhat');
   line.append(name, whatEl);
   if (a.action === 'reboot') line.append(el('span', 'awhat', REBOOT_NOTE));
+  if (a.action === 'restart') line.append(el('span', 'awhat', RESTART_NOTE));
   // The tool's arguments (operator+ only; a call's args over 16 KB come as their size).
   if (a.action === 'call' && a.args !== undefined) {
     const d = el('details', 'args');

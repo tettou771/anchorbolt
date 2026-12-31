@@ -429,14 +429,17 @@ with open(sys.argv[1], 'a') as lock:
     window.smokeAt = e => { const r = e.querySelector('.aact').getBoundingClientRect(); return Math.round(r.left) + ',' + Math.round(r.top); };
   })()`);
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 3, y: 3 });
-  check('approval: reboot note is unclipped, absent on restart, and kept after approval', await ev(`(async () => {
+  check('approval: each action has its unclipped note; reboot keeps it after approval', await ev(`(async () => {
     const note = 'On Windows the reboot is forced: other programs are closed without saving.';
+    const restartNote = 'A restart during an update ends the update.';
     smokeApprovals.push({ ...${appr('ap-reboot', 3)}, action: 'reboot' }, ${appr('ap-restart', 2)});
     try {
       await pollApprovals();
       const rows = document.querySelectorAll('#attnApprovals .arow');
       const text = [...rows[0].querySelectorAll('.awhat')].find(e => e.textContent === note);
-      const pending = !!text && text.clientWidth > 0 && text.scrollWidth <= text.clientWidth && !rows[1].textContent.includes(note);
+      const restartText = [...rows[1].querySelectorAll('.awhat')].find(e => e.textContent === restartNote);
+      const pending = [text, restartText].every(e => e && e.clientWidth > 0 && e.scrollWidth <= e.clientWidth) &&
+        !rows[1].textContent.includes(note) && !rows[0].textContent.includes(restartNote);
       smokeApprovals[0].status = 'approved';
       await pollApprovals();
       renderApprovals();
