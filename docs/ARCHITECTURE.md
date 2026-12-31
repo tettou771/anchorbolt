@@ -691,7 +691,7 @@ as is `--spool-max-mb 0`. What `start` still writes:
 | `<state dir>/<binary>-<hash>/refusals.json` (a few hundred bytes) | once per start |
 | `<temp dir>/anchorbolt-port-<port>.lock` (empty) | once per start, per MCP port tried |
 | `<state dir>/<binary>-<hash>/anchorbolt.token.json` (~300 bytes) | only when the paired identity changes; on an image that forgets everything at power-off, a start with `--token` / `tokenFile` writes it at each boot |
-| `<binary>.prev`, the build in the project dir (`git pull`, `trusscli build`); a rollback copies `<binary>.prev` back (Windows: renames it back, and the replaced binary stays as `<binary>.old`) | only when an operator runs a remote update or rollback (unchanged by this mode; `--deny-update` turns them off) |
+| `<binary>.prev`, the build in the project dir (`git pull`, `trusscli build`); a rollback copies `<binary>.prev` back (Windows: the binary it replaces stays as `<binary>.old`) | only when an operator runs a remote update or rollback (unchanged by this mode; `--deny-update` turns them off) |
 
 `start`'s own stdout and stderr go wherever its service manager puts them:
 the systemd journal keeps them on disk if `/var/log/journal` exists
@@ -1161,20 +1161,53 @@ is sent to the fleet server. On Windows a line that is not UTF-8 is read in the
 console code page of the PC (932 on a Japanese one); the output of a failed reboot
 command, too.
 
-The pipeline runs **while the old binary keeps running**, so a failed build
-never takes the installation down — the build output streams live into the
-dashboard log panel, and the app only restarts onto the new binary on success.
-The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
-it. Before the first step runs, `start` makes this backup of the current binary; when that is
-not possible, the update is not started, and the command's answer and an `alert` event say why
-(only the event when the backup took longer than the answer could wait, 10 s).
+`start` **stops the app before the build** and starts it again when the update is over, so
+the build has the memory and the CPU of the PC, and nothing has the binary open while it
+is replaced. The screen of the app is empty for as long as the build takes. With the
+default pipeline the app keeps running during `git pull`; a custom `update` has no step
+known to be the pull, so the app is stopped before its first step. A build that fails ends
+with the app running again, on the binary from before the update. The build output streams
+live into the dashboard log panel. While the app is down `start` keeps sending heartbeats
+(without a `pid`), so the venue does not show as offline.
 
-The older backup is replaced only when a build is about to run: for a custom `update`
-before its first step, for the default pipeline after `git pull` brought something new.
-If the backup fails at that point, the build does not run, an `alert` event says why,
-and the next Update builds that commit. On Windows the backup is a rename and happens
-only then, so in the default pipeline its failure always comes as the event. Roll back
-is a rename there too and uses the backup up: a second one in a row has nothing to restore.
+```mermaid
+flowchart TD
+    U([Update]) --> W{"first-run check of the<br/>last update still open?"}
+    W -- yes --> W2["wait for its result"] --> C
+    W -- no --> C["copy the binary to<br/>.prev.new"]
+    C -- not possible --> N["not started: answer or alert<br/>says why, app untouched"]
+    C --> K{"custom update?"}
+    K -- yes --> S
+    K -- no --> P["git pull<br/>(the app keeps running)"]
+    P -- "nothing new" --> E["already up to date:<br/>app and backup untouched"]
+    P -- failed --> PF["update failed:<br/>app untouched"]
+    P -- "something new, or the last<br/>update failed or was rolled back" --> S["stop the app"]
+    S --> B["rename .prev.new<br/>to .prev"]
+    B -- not possible --> O
+    B --> R["run the other steps<br/>(the app is down)"]
+    R -- "a step failed, or<br/>there is no binary" --> X["put .prev back when the binary<br/>is missing or was changed"]
+    X --> O["start the app again"]
+    R -- "all succeeded" --> F["start the new binary"]
+    F --> G{"first-run check"}
+    G -- passed --> V([update verified])
+    G -- failed --> Y["restore .prev"] --> O2["start the previous binary"]
+```
+
+An update that runs without a new backup (two cases, below) has no copy and no rename.
+
+The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
+it. Before the first step runs, `start` copies the current binary to `<binary>.prev.new`;
+when that is not possible, the update is not started, and the command's answer and an
+`alert` event say why (only the event when the copy took longer than the answer could
+wait, 10 s).
+
+The older backup is replaced only when a build is about to run and the app is down: the
+copy then becomes `<binary>.prev`. If that fails, the build does not run, an `alert` event
+says why, the app is started again, and the next Update builds that commit. Roll back
+copies `<binary>.prev` into place, so it can be used again. On Windows a program that runs
+cannot be replaced: Roll back renames it to `<binary>.old`, which is removed when a binary is
+put back the next time, if it is still there. A copy keeps the time of its original, so a build tool
+that compares times links again after a binary was put back.
 
 The new binary has to pass the first-run check: a healthy reply, or surviving the boot
 grace without one. If it exits before that, or cannot be started at all, the
@@ -1192,17 +1225,14 @@ makes a backup; the command's answer says so. Roll back and reboot work during t
 wait; a Roll back during the wait cancels the waiting update, with a `note` event. After a
 restore that failed it does not wait: the backup stays as it is, and the update runs.
 It also goes on that way, with a `note` event, when the check is still open after 3
-restarts, or after 10 minutes or twice the boot grace, whichever is longer. On Windows
-the binary of the last update is then renamed to `<binary>.old` for the build.
-
-On Windows the app cannot be started while a build has its binary renamed away: `start`
-tries again every 5 s until the build is over.
+restarts, or after 10 minutes or twice the boot grace, whichever is longer.
 
 Unless every step succeeds, the binary from before the update is put back when it is
 missing or was replaced, also by a file that a linker has only half written; the log says so.
-When the update left the backup as it was (the two cases above), Linux and macOS put back
-`<binary>.prev`, which is older: the binary from before the last update. Windows puts back
-the one it renamed to `<binary>.old`.
+When the update left the backup as it was (the two cases above), `<binary>.prev` is older:
+the binary from before the last update is put back. When there was no binary at all before
+the update, there is nothing to put back, and `start` ends as it does whenever the app
+cannot be started.
 
 When `start` ends during an update (a stop, Ctrl+C, the end of the session), it ends the
 running step and the programs that step started, the steps after it do not run, and the
@@ -1225,8 +1255,8 @@ running one do not run. The running step may go on to its end or be cut off: on 
 macOS its next output can end it, because nobody reads it any more, and a service manager
 such as systemd can end it together with `start`.
 
-`<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
-(Windows) are temporary names beside the binary; do not keep files of these names there.
+`<binary>.prev.new`, `<binary>.rollback` and (Windows) `<binary>.old` are temporary names
+beside the binary; do not keep files of these names there.
 
 Two conveniences: if `git pull` brings nothing new, the default pipeline stops
 there and doesn't touch the app, its binary or the backup (pressing Update
@@ -3125,9 +3155,8 @@ each have their own clocks and fire regardless of what the dashboard shows.
 - **Windows** — the supervisor uses CreateProcess in a job object with
   `KILL_ON_JOB_CLOSE`, so the whole app process tree dies with the supervisor
   (no orphaned fullscreen window if AnchorBolt is force-killed). Logs go to
-  `%LOCALAPPDATA%\anchorbolt\<id>\`. Remote update accounts for the fact that a
-  running exe is write-locked but renameable (the backup is a rename, freeing
-  the path for the linker). Compiles in CI; real-hardware verification in
+  `%LOCALAPPDATA%\anchorbolt\<id>\`. A remote update stops the app before the
+  build, because a running exe cannot be written; a Roll back renames it aside. Compiles in CI; real-hardware verification in
   progress.
 - All outbound JSON is dumped with invalid-UTF-8 replaced by U+FFFD rather than
   throwing — a localized toolchain streaming CP932 build output into a log must
