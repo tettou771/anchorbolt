@@ -5,12 +5,13 @@
 // build directory (server/local.cmake runs it whenever one of them changes).
 
 #include <cstddef>
+#include <string_view>
 
 namespace dashboard {
 
 struct File {
     const char* name;  // file name in server/dashboard/, e.g. "index.html"
-    // URL path of an asset (CSS, JS): /assets/<stem>.<16 hex of SHA-256>.<ext>,
+    // URL path of an asset (CSS, JS, icon): /assets/<stem>.<16 hex of SHA-256>.<ext>,
     // as the pages name it. Empty for a page (.html), which has its own route.
     const char* path;
     const unsigned char* data;
@@ -19,5 +20,12 @@ struct File {
 
 extern const File kFiles[];
 extern const size_t kFileCount;
+
+// An asset's URL path by its file name; empty when there is none.
+inline const char* assetPath(std::string_view name) {
+    for (size_t i = 0; i < kFileCount; i++)
+        if (*kFiles[i].path && name == kFiles[i].name) return kFiles[i].path;
+    return "";
+}
 
 } // namespace dashboard

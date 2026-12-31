@@ -226,7 +226,11 @@ with_query() {  # callback URL from a code and state (captured, never printed)
 print(sys.argv[1] + "?" + u.urlencode({"code":sys.argv[2], "state":sys.argv[3]}))' \
         "$URL/auth/oidc/callback" "$1" "$2"
 }
-csp_ok() { [[ "$(capture header Content-Security-Policy)" == *"frame-ancestors 'none'"* ]]; }
+csp_ok() {
+    local csp
+    csp=$(capture header Content-Security-Policy) || return 1
+    [[ "$csp" == *"frame-ancestors 'none'"* && "$csp" == *"img-src 'self';"* ]]
+}
 privacy_headers() {
     is "$(capture header Cache-Control)" no-store && is "$(capture header Referrer-Policy)" no-referrer
 }
@@ -586,7 +590,8 @@ prepare
 mark_log
 req "$CALLBACK"
 check "callback without state cookie" refusal_ok 400 '[oidc] login refused: no state cookie'
-check "callback refusal CSP prevents framing" csp_ok
+check "callback refusal CSP prevents framing and allows its icon" csp_ok
+check "callback refusal names its icon" grep -qE '<link rel="icon" type="image/svg\+xml" href="/assets/favicon\.[0-9a-f]{16}\.svg">' "$T/body"
 prepare
 CALLBACK=$(capture with_query "$AUTH_CODE" wrong-state)
 callback

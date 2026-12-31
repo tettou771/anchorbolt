@@ -11,7 +11,7 @@
 //   POST /api/v/<id>/live               live frames, framed
 // and the browser reads
 //   GET  /                     thumbnail-wall dashboard (polls /api/apps),
-//   GET  /assets/<file>        its CSS and JS (server/dashboard/, embedded)
+//   GET  /assets/<file>        its CSS, JS and icon (server/dashboard/, embedded)
 //   GET  /api/apps             all known apps + latest health + freshness
 //   GET  /api/thumb/<id>       latest JPEG
 // Storage is DB-free: JSONL per day for heartbeats, timestamp-named JPEGs.

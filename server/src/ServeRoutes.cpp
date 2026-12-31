@@ -218,8 +218,9 @@ void oidcPage(httplib::Response& res, int status, const string& text) {
         }
     }
     res.status = status;
-    res.set_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    res.set_header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'");
     res.set_content("<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>"
+                    "<link rel=\"icon\" type=\"image/svg+xml\" href=\"" + string(dashboard::assetPath("favicon.svg")) + "\">"
                     "<pre style=\"white-space:pre-wrap\">" + escaped + "</pre>", "text/html; charset=utf-8");
 }
 

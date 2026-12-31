@@ -7,4 +7,5 @@
 /scripts/dev/e2e/*.json                text eol=lf
 /server/dashboard/*.html               text eol=lf
 /server/dashboard/*.css                text eol=lf
+/server/dashboard/*.svg                text eol=lf
 /server/dashboard/dashboard.js         text eol=lf
