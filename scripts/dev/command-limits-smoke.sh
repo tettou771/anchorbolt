@@ -2408,7 +2408,8 @@ DEFAULTGIT
     default_skipped() { [ "$(first_log_count '[update] already up to date (')" = 1 ]; }
     old=$(app_pid)
     r=$(cmd '{"action":"update"}')
-    check "6h2. unchanged default update accepted" jq -e '.ok == true' <<<"$r"
+    check "6h2. unchanged default update accepted" jq -e \
+        '.ok == true and .result.message == "update started - progress streams into the log; the app is stopped only if there is something to build"' <<<"$r"
     check "6h2. unchanged default logs already up to date" ab_wait_until 8 default_skipped
     check "6h2. unchanged default drops stage" ab_wait_until 3 test ! -e "$VENUE_APP.prev.new"
     check "6h2. unchanged default keeps binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
@@ -2811,8 +2812,8 @@ CUTGIT
     CUT_BACK='an update was interrupted; the previous binary was put back. The next Update builds it again'
     CUT_KEPT='an update was interrupted; the previous binary is in place. The next Update builds it again'
     CUT_NONE='an update was interrupted and there is no previous binary; the app may not run until the next Update'
-    CUT_CHECK='the first-run check of the last update did not finish; the new binary runs. Roll back is available'
-    CUT_LAUNCH='the new binary could not be started and its first-run check had not finished; the previous binary was put back and is started. The next Update builds it again'
+    CUT_CHECK='the first-run check of the last update did not finish; the new binary is started. Roll back is available'
+    CUT_LAUNCH='the new binary could not be started and its first-run check had not finished; the previous binary was put back; starting it. The next Update builds the new one again'
 
     # In the pull, before and after the commit arrived.
     for when in pull pulled; do

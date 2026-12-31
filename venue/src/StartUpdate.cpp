@@ -725,7 +725,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
     if (!result->done)
         return {true, "update started: keeping the current binary first - progress streams into the log"};
     if (!result->reason.empty()) return {false, failureText(result->reason)};
-    return {true, "update started - progress streams into the log; the app is stopped while it builds"};
+    return {true, "update started - progress streams into the log; the app is stopped only if there is something to build"};
 }
 
 } // namespace startimpl

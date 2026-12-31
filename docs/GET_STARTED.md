@@ -462,9 +462,10 @@ with `mcp::setToolLevel(mcp::ToolLevel::Control)`; no venue-side flag is needed
 Monitoring alone needs only the HTTP route.
 
 > Remote update is allowed for operators by default — the detail view's
-> **Update** button runs `git pull` + rebuild on the venue machine. The app is stopped
-> while it builds and started again afterwards; when the build fails, that is the
-> previous binary. An app that must never be updated remotely opts out with `--deny-update`.
+> **Update** button runs `git pull` + rebuild on the venue machine. If there is
+> something to build, the app is stopped while it builds and started again afterwards; when
+> the build fails, that is the previous binary. An app that must never be updated remotely
+> opts out with `--deny-update`.
 >
 > **Reboot machine** restarts the whole venue machine (Linux: `systemctl reboot`;
 > Windows: `shutdown /r /f /t 0`; macOS: not supported). It is carried out when asked,
