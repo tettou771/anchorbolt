@@ -97,6 +97,8 @@ bool writeUpdateMarker(const fs::path& file, const UpdateMarker& m) {
 
 optional<pair<uint64_t, int64_t>> binaryStamp(const fs::path& binary) {
     error_code ec;
+    // Not left to file_size: for a directory it can give a size without an error.
+    if (!fs::is_regular_file(binary, ec)) return nullopt;
     auto size = fs::file_size(binary, ec);
     if (ec) return nullopt;
     auto time = fs::last_write_time(binary, ec);

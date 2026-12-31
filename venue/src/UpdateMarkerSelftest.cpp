@@ -298,10 +298,21 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
                 !fs::exists(binary.string() + ".prev.new") && g_updateFailed &&
                 eventIs(result.empty() ? noBackupText : restoredText));
         }
+        // No binary there, and one cannot be put back. Windows moves a directory at
+        // its path aside, so the name of the temporary copy is occupied there.
+#ifdef _WIN32
+        fs::path blocked = binary.string() + ".rollback";
+#else
+        fs::path blocked = binary;
+#endif
+        auto block = [&]() {
+            fs::remove(binary);
+            fs::create_directory(blocked);
+            write(blocked / "kept", "occupied");
+        };
         fresh();
         before = binaryStamp(binary);
-        fs::remove(binary);
-        fs::create_directory(binary);
+        block();
         write(binary.string() + ".prev.new", "original");
         m = {binary.string(), UpdatePhase::Pulling, true, before, "", ""};
         writeUpdateMarker(file, m);
@@ -316,13 +327,13 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
         expect("keep drops staged copy", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && read(binary) == "original" &&
             !fs::exists(binary.string() + ".prev.new") && eventIs(keepText));
         fresh();
-        fs::remove(binary);
-        fs::create_directory(binary);
+        block();
         write(prev, "previous");
         m.phase = UpdatePhase::Building;
         writeUpdateMarker(file, m);
         string markerBefore = read(file);
-        expect("failed recovery keeps building marker", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && fs::is_directory(binary) &&
+        expect("failed recovery keeps building marker", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal &&
+            read(blocked / "kept") == "occupied" && !fs::is_regular_file(binary) &&
             read(prev) == "previous" && read(file) == markerBefore && g_updateFailed &&
             eventIs("an update was interrupted and the previous binary could not be put back; the reason is in the log"));
 
