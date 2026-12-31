@@ -260,7 +260,7 @@ FirstLaunch recoverUpdate(const StartOptions& opt, const fs::path& stateFolder) 
             case MarkerAction::StartUnchecked: {
                 // The marker stays until this launch is judged.
                 error_code ec;
-                recovered("the first-run check of the last update did not finish; the new binary runs." +
+                recovered("the first-run check of the last update did not finish; the new binary is started." +
                           string(fs::is_regular_file(opt.runPath + ".prev", ec) ? " Roll back is available" : ""));
                 return from.empty() ? FirstLaunch::Unchecked : FirstLaunch::UncheckedBackup;
             }

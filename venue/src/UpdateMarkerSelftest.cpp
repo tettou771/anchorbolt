@@ -41,7 +41,7 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
     const string keepText = "an update was interrupted; the previous binary is in place. The next Update builds it again";
     const string restoredText = "an update was interrupted; the previous binary was put back. The next Update builds it again";
     const string noBackupText = "an update was interrupted and there is no previous binary; the app may not run until the next Update";
-    const string uncheckedText = "the first-run check of the last update did not finish; the new binary runs.";
+    const string uncheckedText = "the first-run check of the last update did not finish; the new binary is started.";
     const string unreadableText = "the record of the last update could not be read; the binary was left as it is";
     auto eventIs = [&](const string& text) {
         auto events = takeSuperviseEvents();

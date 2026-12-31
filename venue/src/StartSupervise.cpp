@@ -274,7 +274,7 @@ struct AppRun {
         }
         markUpdateFailed();
         string text = "the new binary could not be started and its first-run check had not finished; "
-                      "the previous binary was put back and is started. The next Update builds it again";
+                      "the previous binary was put back; starting it. The next Update builds the new one again";
         eventLog("[update] " + text);
         state.fireEvent("alert", text);
         restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
