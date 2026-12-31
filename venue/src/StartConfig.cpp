@@ -475,8 +475,9 @@ string configTemplate() {
         "  \"watchdogTimeout\": 10,\n"
         "\n"
         "  // End a remote update after this many seconds and put the previous binary back.\n"
-        "  // 0 = no limit.\n"
-        "  \"updateTimeout\": 1800\n"
+        "  // 0 = no limit: a step that never ends keeps the app down until someone presses\n"
+        "  // Restart on the dashboard, which ends the update.\n"
+        "  \"updateTimeout\": 0\n"
         "}\n";
 }
 

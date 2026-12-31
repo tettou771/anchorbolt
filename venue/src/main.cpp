@@ -107,7 +107,7 @@ static void printHelp(bool verbose) {
         "  --watchdog-timeout <sec>  unresponsive this long -> restart (default 10;\n"
         "                     0 = supervise process exit only, for apps without MCP)\n"
         "  --update-timeout <sec>  end a remote update that takes longer and put the previous\n"
-        "                     binary back (default 1800; 0 = no limit)\n"
+        "                     binary back (default 0 = no limit; a remote restart ends one, too)\n"
         "  --grace <sec>      boot grace for endpoint notice and update audition (default 120;\n"
         "                     hang watchdog arms on first health reply; exits restart now)\n"
         "  --log-dir <dir>    logs in <dir>/<binary>-<hash>/logs/; several apps can share <dir>\n"

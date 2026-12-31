@@ -107,7 +107,7 @@ struct StartOptions {
     int    port        = 47777;  // TRUSSC_MCP_PORT
     bool   portExplicit = false; // --port / config given -> exact, no scanning
     int    watchdogTimeoutSec = 10;  // unresponsive this long -> restart (0 = process-exit only)
-    int    updateTimeoutSec = 1800;  // whole remote update; 0 or less means no limit
+    int    updateTimeoutSec = 0;  // whole remote update; 0 or less means no limit
     int    graceSec    = 120;    // boot grace for endpoint notice and update audition;
                                  // a crash/exit still restarts immediately.
     string serverUrl;            // fleet server base URL (empty = no push; may be

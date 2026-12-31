@@ -742,7 +742,7 @@ int cmdConfigSelftest(const vector<string>&) {
             expect("parseArgs rejects " + row.second, !parseArgs(row.first, invalid));
         }
         StartOptions timeout;
-        expect("update timeout default", timeout.updateTimeoutSec == 1800);
+        expect("update timeout default", timeout.updateTimeoutSec == 0);
         for (int seconds : {45, 1800, 0, -1})
             expect("update timeout flag " + to_string(seconds),
                 parseArgs({"--update-timeout", to_string(seconds)}, timeout) && timeout.updateTimeoutSec == seconds);
