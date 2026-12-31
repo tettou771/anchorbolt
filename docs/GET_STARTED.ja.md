@@ -116,7 +116,7 @@ token があれば、初回に server に届かなくてもアプリはすぐに
 
 0.17.0 より後の Linux と macOS では、リモートアップデートのステップは自分のセッションで、空の入力で動きます。`update` に書いたコマンドが、`anchorbolt start` の端末でパスワードやパスフレーズを聞くことはできなくなります。
 
-0.17.0 より後のリモートアップデートは、ビルドの前にアプリを止めます（それまでは、ビルドが成功するまで動き続けていました）。ビルドの間、画面は空になります。アップデートは 30 分で打ち切られます。ビルドがそれより長くかかる時は、`anchorbolt.json` の `updateTimeout`（秒）を長くしてください。
+0.17.0 より後のリモートアップデートは、ビルドの前にアプリを止めます（それまでは、ビルドが成功するまで動き続けていました）。ビルドの間、画面は空になります。デフォルトでは時間の上限はありません：終わらないステップがあると、誰かが Restart を押すまでアプリは止まったままです（Restart がアップデートを終わらせます）。自動で終わらせるには、`anchorbolt.json` の `updateTimeout`（秒）を設定してください。
 
 ### Google でサインインする（セルフホスト）
 
@@ -341,7 +341,7 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
   "args": ["--fullscreen"],
   "tokenFile": "osaka.token",
   "watchdogTimeout": 10,
-  "updateTimeout": 1800,
+  "updateTimeout": 0,
   "notify": [ { "preset": "slack", "urlFile": "slack.url" } ]
 }
 ```

@@ -1094,7 +1094,8 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   the venue's own refusal, and that is its result).
 - **Remote restart interval.** A venue takes a remote `restart` at most once
   per 60 s; a second one inside the window is refused with how long ago the
-  last one was requested. The supervisor's own restarts (exit, hang) are not
+  last one was requested. During an update a restart ends the update (see
+  *Remote update*). The supervisor's own restarts (exit, hang) are not
   counted.
 
 Delivery takes up to one poll: at most 3 s for an idle venue (plus the round
@@ -1166,17 +1167,27 @@ the build has the memory and the CPU of the PC, and nothing has the binary open 
 is replaced. The screen of the app is empty for as long as the build takes. With the
 default pipeline the app keeps running during `git pull`; a custom `update` has no step
 known to be the pull, so the app is stopped before its first step. A build that fails ends
-with the app running again, on the binary from before the update; so does a step that never
-ends, when the time limit is reached. The build output streams live into the dashboard log
-panel. While the app is down `start` keeps sending heartbeats
-(without a `pid`), so the venue does not show as offline. A remote restart in that time
-starts nothing: the answer says that the app starts when the update is over.
+with the app running again, on the binary from before the update. The build output streams
+live into the dashboard log panel. While the app is down `start` keeps sending heartbeats
+(without a `pid`), so the venue does not show as offline.
 
-**Time limit.** An update may take 30 minutes, all steps together (the wait for an earlier
-first-run check is not counted): `--update-timeout <sec>`, or `updateTimeout` in
-`anchorbolt.json`. Past the limit the running step is ended, the previous binary is put back
-and the app is started again, with an `alert` event. With `0` there is no limit: a step that
-never ends then keeps the app down until `start` is stopped on the PC.
+**A step that never ends.** By default an update has no time limit: a step that never ends
+keeps the app down until someone presses **Restart**, or until the time limit you set.
+
+- **Restart ends the update.** The running step is ended, the steps after it do not run, the
+  previous binary is put back when the build touched it, and the app is started. During
+  `git pull` the app still runs: the pull is ended, then the app is restarted. The answer
+  and an `update` event say so. It counts as a remote restart (one per 60 s). The next Update
+  builds even when nothing is new; only when the pull had changed nothing is everything as
+  before the update. When all steps have succeeded, a Restart ends nothing any more: the
+  answer says that the app starts when the update is over. An update that still waits for an
+  earlier first-run check goes on waiting, and the app is restarted. A venue with
+  `--deny-restart` has no Restart: set a time limit there.
+- **Time limit:** `--update-timeout <sec>`, or `updateTimeout` in `anchorbolt.json`, for all
+  steps together (the wait for an earlier first-run check is not counted); the default `0`
+  means no limit. Past the limit the running step is ended, the previous binary is put back
+  and the app is started again, with an `alert` event. Choose more than your longest build
+  takes.
 
 ```mermaid
 flowchart TD
@@ -1193,8 +1204,8 @@ flowchart TD
     S --> B["rename .prev.new<br/>to .prev"]
     B -- not possible --> MF
     B --> MB[/"phase: building"/] --> R["run the other steps<br/>(the app is down)"]
-    R -- "a step failed, time limit,<br/>or there is no binary" --> X["put .prev back when the binary<br/>is missing or was changed"]
-    X --> MF[/"phase: failed<br/>and an alert"/] --> O["start the app again"]
+    R -- "a step failed, time limit,<br/>Restart, or there is no binary" --> X["put .prev back when the binary<br/>is missing or was changed"]
+    X --> MF[/"phase: failed<br/>and an event"/] --> O["start the app again"]
     R -- "all succeeded" --> MC[/"phase: checking"/] --> F["start the new binary"]
     F --> G{"first-run check"}
     G -- passed --> V(["update verified,<br/>phase removed"])
@@ -1202,7 +1213,7 @@ flowchart TD
 ```
 
 An update that runs without a new backup (two cases, below) has no copy and no rename.
-The time limit counts as a failed step. When it is reached during `git pull`, the app keeps
+The time limit and a Restart count as a failed step. When the limit is reached during `git pull`, the app keeps
 running.
 
 The previous binary is kept as `<binary>.prev`: a **Roll back** button restores
@@ -1273,7 +1284,7 @@ stateDiagram-v2
     pulling --> building: app is down,<br/>backup is made
     pulling --> failed: cut off, or ended after<br/>the pull brought something
     building --> checking: all steps succeeded
-    building --> failed: failed step, time limit,<br/>stop, or cut off
+    building --> failed: failed step, time limit,<br/>Restart, stop, or cut off
     checking --> [*]: update verified
     checking --> failed: previous binary restored
     [*] --> failed: Roll back
@@ -1290,7 +1301,7 @@ stateDiagram-v2
 | during the build, the binary is as before | `building` | starts it |
 | during the build, the binary is missing or changed (also when it is complete) | `building` | puts `.prev` back and starts it |
 | during the first-run check | `checking` | starts the new binary, without a check; Roll back is available. The phase stays until the app answers, runs for the boot grace or ends by itself |
-| after a failed update | `failed` | starts the app |
+| after an update that failed or was ended | `failed` | starts the app |
 
 - After `pulling`, `building`, `failed` and a file that cannot be read, the next Update builds
   even when the pull brings nothing new. `failed` stays until an update succeeds.
@@ -1349,7 +1360,7 @@ An update sends these events; the commands and their output are only in the log:
 
 | event | when |
 |---|---|
-| `update` | the app is stopped for the build; the first-run check passed, or the previous binary was restored after it |
+| `update` | the app is stopped for the build; a Restart ended the update; the first-run check passed, or the previous binary was restored after it |
 | `alert` | a step failed (its number and exit code), the time limit was reached, the backup could not be made or put back, or an update that was cut off was found at the start |
 | `note` | an update waited too long for an earlier check, or a Roll back cancelled it while it waited |
 
