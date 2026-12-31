@@ -149,7 +149,7 @@ struct SuperviseState {
 
     void pollInbox() {
         for (const auto& event : takeSuperviseEvents()) {
-            if (event.kind == "alert") fireEvent(event.kind, event.text);
+            if (event.kind != "note") fireEvent(event.kind, event.text);
             else if (in.push) in.push->alert(event.kind, event.text);
         }
         if (opt.noDisk) return; // Leave even an existing inbox entirely untouched.
@@ -227,6 +227,7 @@ struct AppRun {
     Proc proc;
     string appGit;
     bool audit = false;
+    bool unchecked = false;  // the first launch after an unfinished first-run check
     uint64_t generation = 0;
     FirstRunEnd firstRunEnd = FirstRunEnd::Exited;
     chrono::steady_clock::time_point bootAt;
@@ -253,6 +254,33 @@ struct AppRun {
 
     explicit AppRun(SuperviseState& supervisor)
         : state(supervisor), in(state.in), opt(in.opt), appGit(state.appGit) {}
+
+    // The first launch after an unfinished first-run check failed: put the
+    // previous binary back, once. False: give up as for any other binary.
+    bool restoreUnchecked() {
+        if (!unchecked) return false;
+        unchecked = false;
+        lock_guard<mutex> binaryLock(g_updateBinaryMutex);
+        error_code ec;
+        if (!fs::is_regular_file(opt.runPath + ".prev", ec)) return false;
+        string reason;
+        bool restored = false;
+        try { restored = restorePreviousBinary(opt.runPath, reason); }
+        catch (const exception& e) { reason = e.what(); }
+        catch (...) { reason = "unknown exception"; }
+        if (!restored) {
+            setUpdateMarker({opt.runPath, UpdatePhase::Checking, true, nullopt, "", ""});
+            eventLog("[update] the previous binary could not be put back: " + reason);
+            return false;
+        }
+        markUpdateFailed();
+        string text = "the new binary could not be started and its first-run check had not finished; "
+                      "the previous binary was put back and is started. The next Update builds it again";
+        eventLog("[update] " + text);
+        state.fireEvent("alert", text);
+        restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
+        return true;
+    }
 
     LaunchResult launch() {
 #ifdef _WIN32
@@ -311,6 +339,8 @@ struct AppRun {
         proc = spawnApp(opt, logFile, g_store, launchToken);
 #ifdef _WIN32
         binaryLock.unlock();
+        unchecked = in.firstLaunchUnchecked;
+        in.firstLaunchUnchecked = false;
 #endif
         if (!proc.valid()) {
 #ifdef _WIN32
@@ -326,6 +356,7 @@ struct AppRun {
                 firstRunEnd = FirstRunEnd::CannotStart;
                 return LaunchResult::CannotStart;
             }
+            if (restoreUnchecked()) return LaunchResult::CannotStart;
             // CreateProcess fails synchronously — almost always a bad path.
             logError("anchorbolt") << "app failed to launch (bad path?); giving up";
             eventLog("app failed to launch; giving up");
@@ -341,6 +372,10 @@ struct AppRun {
             return LaunchResult::Retry;
 #endif
         }
+#ifndef _WIN32
+        unchecked = in.firstLaunchUnchecked;
+        in.firstLaunchUnchecked = false;
+#endif
         state.appGit = appGit;
         logNotice("anchorbolt") << "app launched (pid " << proc.pid << ")";
         eventLog("app launched (pid " + to_string(proc.pid) + ")");
@@ -372,6 +407,7 @@ struct AppRun {
         firstRunEnd = exit.giveUp ? FirstRunEnd::CannotStart :
             exit.signaled ? FirstRunEnd::Signaled : FirstRunEnd::Exited;
         if (exit.giveUp && !audit) {
+            if (restoreUnchecked()) return RunEnd::Restart;
             logError("anchorbolt") << how << "; giving up";
             eventLog(how + "; giving up");
             state.fireEvent("down", how + "; giving up");
@@ -837,6 +873,7 @@ struct AppRun {
         eventLog("[update] " + text);
         state.fireEvent("update", text);
         closeCheck();
+        closeUpdateCheck();
     }
 
     void rollbackUpdate() {
@@ -886,6 +923,7 @@ struct AppRun {
                 } catch (...) {
                     text = "rollback FAILED: unknown exception";
                 }
+                if (restored) markUpdateFailed();
                 {
                     lock_guard<mutex> lock(g_updateMutex);
                     g_updateBackupMade = !restored;
@@ -903,8 +941,10 @@ struct AppRun {
                 }
             }
         }
-        if (decision == FirstRunDecision::NoBackup)
+        if (decision == FirstRunDecision::NoBackup) {
+            closeUpdateCheck();
             text = "the new binary did not pass its first run and there is no previous binary from this update; it is not rolled back";
+        }
         if (!text.empty()) {
             eventLog("[update] " + text);
             state.fireEvent(decision == FirstRunDecision::NoBackup ? "alert" : "update", text);

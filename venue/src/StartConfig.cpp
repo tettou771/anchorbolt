@@ -40,6 +40,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
         else if (a == "--port")     { auto v = next("--port");     if (!v) return false; opt.port = stoi(*v); opt.portExplicit = true; }
         else if (a == "--grace")    { auto v = next("--grace");    if (!v) return false; opt.graceSec = stoi(*v); }
         else if (a == "--watchdog-timeout") { auto v = next("--watchdog-timeout"); if (!v) return false; opt.watchdogTimeoutSec = stoi(*v); }
+        else if (a == "--update-timeout") { auto v = next("--update-timeout"); if (!v) return false; opt.updateTimeoutSec = stoi(*v); }
         else if (a == "--log-keep") { auto v = next("--log-keep"); if (!v) return false; opt.logKeepDays = stoi(*v); opt.logKeepSet = true; }
         else if (a == "--spool-keep") { auto v = next("--spool-keep"); if (!v) return false; opt.spoolKeepDays = stoi(*v); }
         else if (a == "--spool-max-mb") { auto v = next("--spool-max-mb"); if (!v) return false; opt.spoolMaxMB = stoi(*v); opt.spoolMaxSet = true; }
@@ -471,7 +472,11 @@ string configTemplate() {
         "\n"
         "  // Restart the app if it stops answering the health check for this long, in\n"
         "  // seconds (0 = only restart when the process actually exits).\n"
-        "  \"watchdogTimeout\": 10\n"
+        "  \"watchdogTimeout\": 10,\n"
+        "\n"
+        "  // End a remote update after this many seconds and put the previous binary back.\n"
+        "  // 0 = no limit.\n"
+        "  \"updateTimeout\": 1800\n"
         "}\n";
 }
 
