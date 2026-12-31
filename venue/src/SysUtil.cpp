@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -237,15 +239,22 @@ static bool sessionMembers(pid_t sid, bool shellExited, vector<pid_t>& members) 
     filesystem::directory_iterator it("/proc", ec), end;
     for (; !ec && it != end; it.increment(ec)) {
         pid_t pid = strtol(it->path().filename().c_str(), nullptr, 10);
-        if (pid <= 1 || pid == getpid() || pid == sid) continue;
+        if (pid <= 1 || pid == getpid() || (pid == sid && !shellExited)) continue;
         ifstream in(it->path() / "stat");
         string stat;
         if (!getline(in, stat, '\0')) continue;
         auto pos = stat.rfind(')');
         char state;
         int parent, group, session;
-        if (pos != string::npos && sscanf(stat.c_str() + pos + 1, " %c %d %d %d", &state, &parent, &group, &session) == 4 &&
-            session == sid && state != 'Z' && state != 'X') members.push_back(pid);
+        if (pos == string::npos) continue;
+        istringstream fields(stat.substr(pos + 1));
+        if (!(fields >> state >> parent >> group >> session) || session != sid || state == 'X') continue;
+        // A zombie main thread can still have live threads in its process.
+        string ignored;
+        for (int field = 7; field < 20; ++field) fields >> ignored;
+        int threads = 0;
+        fields >> threads;
+        if (state != 'Z' || threads > 1) members.push_back(pid);
     }
     if (ec) return false;
 #endif
@@ -332,24 +341,32 @@ StepResult runStep(const string& cmd, const function<bool()>& stop,
     };
     auto endSession = [&]() {
         vector<pid_t> members;
+        bool unlisted = false;
         for (int sig : {SIGTERM, SIGKILL}) {
             bool first = true;
             auto until = chrono::steady_clock::now() + chrono::seconds(1);
+            optional<chrono::steady_clock::time_point> shellGone;
             do {
                 observe();
                 bool listed = sessionMembers(pid, shellExited, members);
+                unlisted = unlisted || !listed;
+                if (listed && members.empty() && !unlisted) return false;
                 if (first || sig == SIGKILL) {
                     kill(-pid, sig);
                     for (pid_t member : members)
                         if (getpgid(member) != pid) kill(member, sig);
                 }
-                if (listed && members.empty()) return false;
+                if (sig == SIGKILL && unlisted && shellExited) {
+                    auto now = chrono::steady_clock::now();
+                    if (!shellGone) shellGone = now;
+                    if (now - *shellGone >= chrono::milliseconds(100)) return true;
+                }
                 first = false;
                 this_thread::sleep_for(chrono::milliseconds(20));
             } while (chrono::steady_clock::now() < until);
         }
         observe();
-        return !sessionMembers(pid, shellExited, members) || !members.empty();
+        return unlisted || !sessionMembers(pid, shellExited, members) || !members.empty();
     };
     struct Cleanup {
         int fd;
