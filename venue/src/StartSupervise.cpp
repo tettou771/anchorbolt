@@ -227,7 +227,6 @@ struct AppRun {
     Proc proc;
     string appGit;
     bool audit = false;
-    bool unchecked = false;  // the first launch after an unfinished first-run check
     uint64_t generation = 0;
     FirstRunEnd firstRunEnd = FirstRunEnd::Exited;
     chrono::steady_clock::time_point bootAt;
@@ -258,18 +257,18 @@ struct AppRun {
     // The first launch after an unfinished first-run check failed: put the
     // previous binary back, once. False: give up as for any other binary.
     bool restoreUnchecked() {
-        if (!unchecked) return false;
-        unchecked = false;
+        if (in.firstLaunch != FirstLaunch::UncheckedBackup) return false;
+        in.firstLaunch = FirstLaunch::Normal;
         lock_guard<mutex> binaryLock(g_updateBinaryMutex);
-        error_code ec;
-        if (!fs::is_regular_file(opt.runPath + ".prev", ec)) return false;
+        // A cut from here on is found as a build to undo.
+        setUpdatePhase(UpdatePhase::Building, true);
         string reason;
         bool restored = false;
         try { restored = restorePreviousBinary(opt.runPath, reason); }
         catch (const exception& e) { reason = e.what(); }
         catch (...) { reason = "unknown exception"; }
         if (!restored) {
-            setUpdateMarker({opt.runPath, UpdatePhase::Checking, true, nullopt, "", ""});
+            setUpdatePhase(UpdatePhase::Checking, true);
             eventLog("[update] the previous binary could not be put back: " + reason);
             return false;
         }
@@ -280,6 +279,13 @@ struct AppRun {
         state.fireEvent("alert", text);
         restartReason = makeRestartReason(RestartCause::ExitedByItself, "app failed to launch");
         return true;
+    }
+
+    // The unchecked binary could be launched: nothing is left to find at the next start.
+    void launchJudged() {
+        if (in.firstLaunch == FirstLaunch::Normal) return;
+        in.firstLaunch = FirstLaunch::Normal;
+        closeUpdateCheck();
     }
 
     LaunchResult launch() {
@@ -335,12 +341,12 @@ struct AppRun {
             g_restartRequested = false;
             generation = g_updateGeneration;
         }
+        // An update or a Roll back since then put another binary in place.
+        if (audit || g_updateFailed) in.firstLaunch = FirstLaunch::Normal;
         if (g_stop) return LaunchResult::StopAsked;
         proc = spawnApp(opt, logFile, g_store, launchToken);
 #ifdef _WIN32
         binaryLock.unlock();
-        unchecked = in.firstLaunchUnchecked;
-        in.firstLaunchUnchecked = false;
 #endif
         if (!proc.valid()) {
 #ifdef _WIN32
@@ -372,10 +378,6 @@ struct AppRun {
             return LaunchResult::Retry;
 #endif
         }
-#ifndef _WIN32
-        unchecked = in.firstLaunchUnchecked;
-        in.firstLaunchUnchecked = false;
-#endif
         state.appGit = appGit;
         logNotice("anchorbolt") << "app launched (pid " << proc.pid << ")";
         eventLog("app launched (pid " + to_string(proc.pid) + ")");
@@ -415,6 +417,7 @@ struct AppRun {
             closeProc(proc);
             return RunEnd::GaveUp;
         }
+        launchJudged();
         logWarning("anchorbolt") << how;
         eventLog(how + " (" + machineMemNote() + ")");
         restartReason = makeRestartReason(exit.signaled ? RestartCause::EndedBySignal
@@ -642,6 +645,7 @@ struct AppRun {
                                 to_string(state.restarts) + ")");
             }
             finishAudit("update verified: app healthy on the new binary");
+            launchJudged();
         }
         discoverTools(pollLink);
         // New TrussC reports its grant directly; older apps expose tools.
@@ -736,6 +740,7 @@ struct AppRun {
             logNotice("anchorbolt") << msg;
             eventLog(msg);
             finishAudit("update verified: app survived the boot grace without a health endpoint");
+            launchJudged();
         }
         return nullopt;
     }

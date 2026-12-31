@@ -154,20 +154,22 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
                     expect("recovery fixture " + name, writeUpdateMarker(file, m));
                     StartOptions opt;
                     opt.runPath = binary.string();
-                    bool unchecked = recoverUpdate(opt, file.parent_path());
+                    auto launch = recoverUpdate(opt, file.parent_path());
                     string text = action == MarkerAction::Keep ? keepText : action == MarkerAction::PutBack ? restoredText :
                         action == MarkerAction::NoBackup ? noBackupText : action == MarkerAction::StartUnchecked ?
                         uncheckedText + (backup ? " Roll back is available" : "") : "";
                     expect("recovery event " + name, eventIs(text));
-                    expect("recovery flags " + name, unchecked == (action == MarkerAction::StartUnchecked) &&
+                    expect("recovery flags " + name, launch == (action != MarkerAction::StartUnchecked ? FirstLaunch::Normal :
+                        backup ? FirstLaunch::UncheckedBackup : FirstLaunch::Unchecked) &&
                         g_updateFailed == (action != MarkerAction::StartUnchecked));
                     expect("recovery binary " + name, read(binary) == (action == MarkerAction::PutBack ? "previous" : original) &&
                         fs::is_regular_file(binary) == (found != FoundBinary::Missing || action == MarkerAction::PutBack));
                     expect("recovery backup " + name, fs::exists(prev) == backup && (!backup || read(prev) == "previous"));
                     auto result = readUpdateMarker(file, m.binary, out);
-                    expect("recovery marker " + name, action == MarkerAction::StartUnchecked ? result == MarkerRead::None :
-                        result == MarkerRead::Ok && out.phase == UpdatePhase::Failed &&
-                        (action == MarkerAction::None || (!out.backup && !out.before && out.from == "abc" && out.to == "def")));
+                    expect("recovery marker " + name, result == MarkerRead::Ok && (action == MarkerAction::StartUnchecked ?
+                        out.phase == UpdatePhase::Checking && out.backup == backup && out.before == before :
+                        out.phase == UpdatePhase::Failed &&
+                        (action == MarkerAction::None || (!out.backup && !out.before && out.from == "abc" && out.to == "def"))));
                 }
 
         for (int option = 0; option < 3; ++option) for (int leftovers = 0; leftovers < 8; ++leftovers) {
@@ -183,7 +185,7 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
             opt.runPath = binary.string();
             opt.denyUpdate = option == 1;
             opt.monitorOnly = option == 2;
-            expect("cut replacement recovery", !recoverUpdate(opt, file.parent_path()) && read(binary) == "previous" &&
+            expect("cut replacement recovery", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && read(binary) == "previous" &&
                 read(prev) == "previous" && !fs::exists(binary.string() + ".prev.new") && g_updateFailed &&
                 readUpdateMarker(file, m.binary, out) == MarkerRead::Ok && out.phase == UpdatePhase::Failed && eventIs(restoredText));
         }
@@ -195,16 +197,67 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
         writeUpdateMarker(file, m);
         StartOptions opt;
         opt.runPath = binary.string();
-        expect("no backup does not use cut files", !recoverUpdate(opt, file.parent_path()) && !fs::exists(binary) &&
+        expect("no backup does not use cut files", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && !fs::exists(binary) &&
             g_updateFailed && eventIs(noBackupText) && readUpdateMarker(file, m.binary, out) == MarkerRead::Ok &&
             out.phase == UpdatePhase::Failed && read(binary.string() + ".old") == "cut old" &&
             read(binary.string() + ".rollback") == "cut rollback");
+
+        // An older .prev beside an update that kept none of its own; a second cut
+        // before the launch is judged; a cut while .prev is put back.
+        for (bool backup : {false, true}) {
+            fresh();
+            write(prev, "previous");
+            m = {binary.string(), UpdatePhase::Checking, backup, nullopt, "abc", "def"};
+            writeUpdateMarker(file, m);
+            string kept = read(file);
+            for (int cut = 0; cut < 2; ++cut)
+                expect("unchecked launch, backup " + to_string(backup) + ", start " + to_string(cut + 1),
+                    recoverUpdate(opt, file.parent_path()) == (backup ? FirstLaunch::UncheckedBackup : FirstLaunch::Unchecked) &&
+                    read(file) == kept && read(binary) == "original" && !g_updateFailed && eventIs(uncheckedText + " Roll back is available"));
+            if (!backup) continue;
+            setUpdatePhase(UpdatePhase::Building, true);
+            expect("put back keeps commits", readUpdateMarker(file, m.binary, out) == MarkerRead::Ok &&
+                out.phase == UpdatePhase::Building && out.backup && !out.before && out.from == "abc" && out.to == "def");
+            fs::rename(binary, binary.string() + ".old");
+            expect("cut while the previous binary is put back", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal &&
+                read(binary) == "previous" && g_updateFailed && eventIs(restoredText) &&
+                readUpdateMarker(file, m.binary, out) == MarkerRead::Ok && out.phase == UpdatePhase::Failed);
+        }
+
+        // Missing in the pull: the copy is the binary that ran, .prev is older.
+        for (bool older : {false, true}) for (int copy = 0; copy < 4; ++copy) {
+            fresh();
+            before = binaryStamp(binary);
+            fs::remove(binary);
+            if (older) write(prev, "previous");
+            if (copy) write(binary.string() + ".prev.new", copy == 1 ? "original" : copy == 2 ? "cut" : "original");
+            m = {binary.string(), UpdatePhase::Pulling, true, copy == 3 ? nullopt : before, "abc", "def"};
+            writeUpdateMarker(file, m);
+            string result = copy == 1 ? "original" : older ? "previous" : "";
+            string name = to_string(older) + "/" + to_string(copy);
+            expect("pulling missing backup " + name, updateBackup(m, binary.string()) ==
+                (result.empty() ? fs::path{} : copy == 1 ? fs::path(binary.string() + ".prev.new") : prev));
+            expect("pulling missing " + name, recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal &&
+                read(binary) == result && fs::exists(prev) == older && (!older || read(prev) == "previous") &&
+                !fs::exists(binary.string() + ".prev.new") && g_updateFailed &&
+                eventIs(result.empty() ? noBackupText : restoredText));
+        }
+        fresh();
+        before = binaryStamp(binary);
+        fs::remove(binary);
+        fs::create_directory(binary);
+        write(binary.string() + ".prev.new", "original");
+        m = {binary.string(), UpdatePhase::Pulling, true, before, "", ""};
+        writeUpdateMarker(file, m);
+        expect("failed recovery keeps the copy", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal &&
+            read(binary.string() + ".prev.new") == "original" && g_updateFailed &&
+            readUpdateMarker(file, m.binary, out) == MarkerRead::Ok && out.phase == UpdatePhase::Pulling);
 
         fresh();
         write(binary.string() + ".prev.new", "cut copy");
         m.phase = UpdatePhase::Pulling;
         writeUpdateMarker(file, m);
-        expect("keep drops staged copy", !recoverUpdate(opt, file.parent_path()) && read(binary) == "original" &&
+        expect("keep drops staged copy", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && read(binary) == "original" &&
             !fs::exists(binary.string() + ".prev.new") && eventIs(keepText));
         fresh();
         fs::remove(binary);
@@ -213,27 +266,30 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
         m.phase = UpdatePhase::Building;
         writeUpdateMarker(file, m);
         string markerBefore = read(file);
-        expect("failed recovery keeps building marker", !recoverUpdate(opt, file.parent_path()) && fs::is_directory(binary) &&
+        expect("failed recovery keeps building marker", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && fs::is_directory(binary) &&
             read(prev) == "previous" && read(file) == markerBefore && g_updateFailed &&
             eventIs("an update was interrupted and the previous binary could not be put back; the reason is in the log"));
 
         fresh();
         write(binary.string() + ".prev.new", "cut copy");
-        expect("recovery no marker", !recoverUpdate(opt, file.parent_path()) && !g_updateFailed && eventIs(""));
+        expect("recovery no marker", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && !g_updateFailed && eventIs(""));
         expect("recovery without a marker drops staged copy", !fs::exists(binary.string() + ".prev.new") && read(binary) == "original");
         m.binary = "another binary";
         writeUpdateMarker(file, m);
         markerBefore = read(file);
-        expect("recovery another binary", !recoverUpdate(opt, file.parent_path()) && read(file) == markerBefore &&
+        expect("recovery another binary", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && read(file) == markerBefore &&
             read(binary) == "original" && !g_updateFailed && eventIs(""));
         fresh();
         vector<pair<fs::path, string>> unreadable;
         for (int i = 1; i <= 2; ++i) {
+            g_updateFailed = false;
             write(file, "broken" + to_string(i));
-            expect("unreadable recovery", !recoverUpdate(opt, file.parent_path()) && !fs::exists(file) &&
-                !g_updateFailed && read(binary) == "original" && eventIs(unreadableText));
+            expect("unreadable recovery", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal &&
+                readUpdateMarker(file, binary.string(), out) == MarkerRead::Ok && out.phase == UpdatePhase::Failed &&
+                g_updateFailed && read(binary) == "original" && eventIs(unreadableText));
             vector<fs::path> files;
-            for (const auto& entry : fs::directory_iterator(file.parent_path())) files.push_back(entry.path());
+            for (const auto& entry : fs::directory_iterator(file.parent_path()))
+                if (entry.path() != file) files.push_back(entry.path());
             expect("unreadable records not replaced", files.size() == (size_t)i);
             for (const auto& [path, data] : unreadable) expect("unreadable record preserved", read(path) == data);
             unreadable.clear();
@@ -280,7 +336,7 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
         expect("empty path leaves disk alone", read(file) == markerBefore);
         opt.noDisk = true;
         g_updateFailed = false;
-        expect("no disk recovery leaves disk alone", !recoverUpdate(opt, file.parent_path()) && read(file) == markerBefore &&
+        expect("no disk recovery leaves disk alone", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal && read(file) == markerBefore &&
             !g_updateFailed && eventIs(""));
         setUpdateMarker(m);
         clearUpdateMarker();

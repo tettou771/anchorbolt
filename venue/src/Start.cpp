@@ -371,9 +371,8 @@ static int runStart(const vector<string>& args) {
     if (runPath.empty() && !opt.noDisk) {
         for (const auto& path : tried) {
             UpdateMarker marker;
-            error_code ec;
             if (readUpdateMarker(pairTokenFile(path).parent_path() / "update.json", path, marker) == MarkerRead::Ok &&
-                marker.phase != UpdatePhase::Failed && marker.backup && fs::is_regular_file(path + ".prev", ec)) {
+                marker.phase != UpdatePhase::Failed && !updateBackup(marker, path).empty()) {
                 runPath = path;
                 break;
             }
@@ -771,7 +770,7 @@ static int runStart(const vector<string>& args) {
         logNotice("anchorbolt") << "cannot check autostart information; continuing start";
         eventLog("cannot check autostart information; continuing start");
     }
-    bool firstLaunchUnchecked = recoverUpdate(opt, stateFolder);
+    FirstLaunch firstLaunch = recoverUpdate(opt, stateFolder);
     if (push) channel.emplace(opt, runId);
     const bool canReboot = rebootSupported();
     // Remote desktop report: scanned only when there is a server to tell,
@@ -790,7 +789,7 @@ static int runStart(const vector<string>& args) {
     }
     SuperviseInputs superviseInputs{opt, inbox, inheritedMcpToken, mcpTokenFile,
         mcpTokenWritten, notifier.get(), push.get(), channel ? &*channel : nullptr,
-        rdScanner.get(), canReboot, pruneDay, firstLaunchUnchecked};
+        rdScanner.get(), canReboot, pruneDay, firstLaunch};
     SuperviseResult result = superviseApp(superviseInputs);
     if (result.gaveUp) return finish(1);
     if (channel) channel->stop();   // its last results go out while the records drain

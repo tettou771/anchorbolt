@@ -45,7 +45,7 @@
 #      start it again on success or failure; rollback permits the next link.
 #      An update cut off in the pull, the build or the first-run check is
 #      repaired by the next start; failed builds are remembered; a time limit
-#      ends an update. Adds about 6 minutes.
+#      ends an update. Adds about 8 minutes.
 #      Update/reboot children receive neither token; only the app gets its MCP
 #      token, including with --no-disk, and start's requests authenticate with it.
 #   7. A reboot command that hangs is ended; one that is not permitted says so.
@@ -1779,6 +1779,7 @@ if [ "$(tail -c 16 "$2/bin/app")" = AB_ROLLBACK_NEW ]; then
         delayed) export AB_HEALTH_DELAY=6 ;;
         exit-after-3) sleep 3; exit 1 ;;
         none) export AB_NO_HEALTH=1 ;;
+        gives-up) while [ ! -e "$2/cut-go" ]; do sleep 0.2; done; exit 127 ;;
         exit-after-restart)
             if [ -e "$2/new-ran" ]; then exit 1; fi
             touch "$2/new-ran"
@@ -2834,6 +2835,28 @@ CUTGIT
         stop_venue
     done
 
+    # In the pull, and the binary is gone: the copy beside it is the one that ran.
+    for older in yes no; do
+        cut_reset immediate
+        [ "$older" = yes ] || rm "$VENUE_APP.prev"
+        touch "$ROLL_PROJECT/pull-hold" "$ROLL_PROJECT/cut-hold"
+        cut_update "pull, missing, older backup $older"
+        check "6h4. pull, missing, older backup $older: the pull waits" ab_wait_until 10 cut_held
+        cut_kill tree
+        rm "$VENUE_APP"
+        cut_start
+        check "6h4. pull, missing, older backup $older: said" ab_wait_until 10 cut_alert "$CUT_BACK"
+        check "6h4. pull, missing, older backup $older: the binary that ran is back" cut_sum "$VENUE_APP" "$ROLL_OLD_SUM"
+        check "6h4. pull, missing, older backup $older: no copy is left" test ! -e "$VENUE_APP.prev.new"
+        if [ "$older" = yes ]; then
+            check "6h4. pull, missing, older backup $older: that one stays" \
+                cut_sum "$VENUE_APP.prev" "$(rollback_sum "$CUT_SOURCE/bad-app")"
+        fi
+        check "6h4. pull, missing, older backup $older: phase failed" cut_is failed
+        check "6h4. pull, missing, older backup $older: healthy" ab_wait_until 10 rollback_healthy
+        stop_venue
+    done
+
     # In the build: the step and start are cut, or only start and the step goes on to its end.
     for round in tree/untouched tree/missing tree/half tree/whole start/whole; do
         how=${round%/*} mode=${round#*/}
@@ -2975,10 +2998,53 @@ CUTGIT
         stop_venue
     done
 
+    # Cut again before the new binary answered: found again, said once per start.
+    CUT_GRACE=12 cut_reset delayed
+    old=$(app_pid)
+    cut_update "check, cut twice"
+    check "6h4. check, cut twice: the new binary starts" ab_wait_until 15 first_pid_changed "$old"
+    cut_kill tree
+    CUT_GRACE=12 cut_start
+    check "6h4. check, cut twice: said" ab_wait_until 5 cut_alert "$CUT_CHECK"
+    check "6h4. check, cut twice: still checking before the first answer" cut_is checking
+    cut_kill tree
+    CUT_GRACE=12 cut_start
+    check "6h4. check, cut twice: said again" ab_wait_until 5 rollback_event alert "$CUT_CHECK" 2
+    check "6h4. check, cut twice: healthy" ab_wait_until 15 rollback_healthy
+    check "6h4. check, cut twice: no marker is left" cut_is none
+    check "6h4. check, cut twice: one alert per start" [ "$(rollback_events | jq '[.alerts[] | select(.event == "alert")] | length')" = 2 ]
+    stop_venue
+
+    # The new binary gives up while a later update pulls, and that pull fails.
+    CUT_GRACE=12 cut_reset delayed
+    old=$(app_pid)
+    cut_update "put back in a pull"
+    check "6h4. put back in a pull: the new binary starts" ab_wait_until 15 first_pid_changed "$old"
+    cut_kill tree
+    echo gives-up > "$ROLL_PROJECT/health-mode"
+    CUT_GRACE=60 cut_start
+    touch "$ROLL_PROJECT/pull-hold" "$ROLL_PROJECT/cut-hold"
+    rm -f "$ROLL_PROJECT/step.pid"
+    cut_update "put back in a pull, second"
+    check "6h4. put back in a pull: the pull waits" ab_wait_until 10 cut_held
+    touch "$ROLL_PROJECT/cut-go"
+    check "6h4. put back in a pull: put back" ab_wait_until 15 cut_alert "$CUT_LAUNCH"
+    mv "$DEFAULT_REMOTE" "$DEFAULT_REMOTE.away"
+    rm "$ROLL_PROJECT/cut-hold"
+    check "6h4. put back in a pull: the pull fails" ab_wait_until 10 cut_alert "$CUT_PULL"
+    mv "$DEFAULT_REMOTE.away" "$DEFAULT_REMOTE"
+    check "6h4. put back in a pull: phase failed" cut_is failed
+    check "6h4. put back in a pull: healthy" ab_wait_until 10 rollback_healthy
+    cut_builds_again "put back in a pull"
+    stop_venue
+
     # The first launch after an unfinished check. A file that cannot be launched at
     # all is replaced once; one that ends by itself is not.
-    for broken in empty empty-both empty-alone crash; do
+    # empty-older: the update found no binary to keep, .prev is from an earlier one.
+    # empty-blocked: the backup cannot be put back at first.
+    for broken in empty empty-both empty-alone empty-older empty-blocked crash; do
         CUT_GRACE=12 cut_reset delayed
+        [ "$broken" != empty-older ] || rm "$VENUE_APP"
         old=$(app_pid)
         cut_update "launch $broken"
         check "6h4. launch $broken: the new binary starts" ab_wait_until 15 first_pid_changed "$old"
@@ -2990,6 +3056,7 @@ CUTGIT
         esac
         [ "$broken" != empty-both ] || : > "$VENUE_APP.prev"
         [ "$broken" != empty-alone ] || rm "$VENUE_APP.prev"
+        [ "$broken" != empty-blocked ] || mkdir -p "$VENUE_APP.rollback/in-the-way"
         if [ "$broken" = empty ]; then
             cut_start
             check "6h4. launch $broken: said" ab_wait_until 10 cut_alert "$CUT_LAUNCH"
@@ -3022,6 +3089,22 @@ CUTGIT
         times=0; [ "$broken" != empty-both ] || times=1
         check "6h4. launch $broken: the backup is put back $times times" jq -e --arg text "$CUT_LAUNCH" --argjson n "$times" \
             '[.alerts[] | select(.text == $text)] | length == $n' <<<"$(rollback_events)"
+        case $broken in empty-older|empty-blocked) ;; *) continue ;; esac
+        kept=true; [ "$broken" != empty-older ] || kept=false
+        check "6h4. launch $broken: the record stays, with its backup $kept" \
+            jq -e --argjson kept "$kept" '.phase == "checking" and .backup == $kept' "$CUT_MARKER"
+        check "6h4. launch $broken: the new binary stays" test ! -s "$VENUE_APP"
+        if [ "$broken" = empty-older ]; then
+            check "6h4. launch $broken: the older backup stays" \
+                cut_sum "$VENUE_APP.prev" "$(rollback_sum "$CUT_SOURCE/bad-app")"
+            continue
+        fi
+        rm -rf "$VENUE_APP.rollback"
+        cut_start
+        check "6h4. launch $broken: put back at the next start" ab_wait_until 10 cut_alert "$CUT_LAUNCH"
+        check "6h4. launch $broken: the previous binary is back" cut_sum "$VENUE_APP" "$ROLL_OLD_SUM"
+        check "6h4. launch $broken: phase failed" cut_is failed
+        stop_venue
     done
 
     # An update that ran without a new backup: .prev is from before the update before it.
@@ -3113,6 +3196,8 @@ CUTGIT
     for kind in broken future other; do
         cut_reset immediate
         stop_venue
+        # Nothing new for the next Update.
+        default_git -C "$ROLL_PROJECT" pull --ff-only >> "$T/default-git.log" 2>&1
         case $kind in
             broken) echo '{' > "$CUT_MARKER" ;;
             future) jq -n --arg b "$VENUE_APP" '{format:1,binary:$b,phase:"resting",backup:true}' > "$CUT_MARKER" ;;
@@ -3127,6 +3212,8 @@ CUTGIT
             check "6h4. $kind record: said" ab_wait_until 10 cut_alert 'the record of the last update could not be read; the binary was left as it is'
             check "6h4. $kind record: kept aside" sh -c 'ls "$1"/update.unreadable-*.json >/dev/null' sh "$(dirname "$CUT_MARKER")"
             rm -f "$(dirname "$CUT_MARKER")"/update.unreadable-*.json
+            check "6h4. $kind record: phase failed" cut_is failed
+            cut_builds_again "$kind record"
         fi
         stop_venue
     done

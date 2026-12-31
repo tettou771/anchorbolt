@@ -363,7 +363,8 @@ enum class FirstRunEnd { Exited, Signaled, CannotStart, Restarted, RebootFailed 
 enum class FirstRunDecision { Nothing, Pending, Rollback, NoBackup };
 FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, bool backupMade);
 // Manual rollback while the app may still be running. Empty reason on success.
-bool restorePreviousBinary(const fs::path& binary, string& reason);
+// Without `from` the backup at <binary>.prev is used.
+bool restorePreviousBinary(const fs::path& binary, string& reason, const fs::path& from = {});
 // Windows rename sequence, also exercised on POSIX with injected failures.
 using RollbackRename = function<void(const fs::path&, const fs::path&, error_code&)>;
 bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& reason,

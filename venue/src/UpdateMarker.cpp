@@ -116,6 +116,15 @@ MarkerAction markerAction(UpdatePhase phase, FoundBinary binary, bool backup) {
         return MarkerAction::Keep;
     return backup ? MarkerAction::PutBack : MarkerAction::NoBackup;
 }
+fs::path updateBackup(const UpdateMarker& marker, const string& binary) {
+    error_code ec;
+    // Until the backup is committed, the copy beside it is the binary that ran.
+    fs::path copy = binary + ".prev.new", prev = binary + ".prev";
+    if (marker.phase == UpdatePhase::Pulling && marker.before && fs::is_regular_file(copy, ec) &&
+        fs::file_size(copy, ec) == marker.before->first && !ec) return copy;
+    if (marker.backup && fs::is_regular_file(prev, ec)) return prev;
+    return {};
+}
 
 void useUpdateMarker(const fs::path& file, const string& binary) {
     lock_guard<mutex> lock(markerMutex);
@@ -148,32 +157,41 @@ void closeUpdateCheck() {
         currentMarker.reset();
     }
 }
-void markUpdateFailed() {
-    g_updateFailed = true;
+void setUpdatePhase(UpdatePhase phase, bool backup) {
     bool ok;
     fs::path file;
     {
         lock_guard<mutex> lock(markerMutex);
         UpdateMarker m;
+        m.phase = phase;
+        m.backup = backup;
         if (currentMarker) { m.from = currentMarker->from; m.to = currentMarker->to; }
         ok = saveMarker(std::move(m));
         if (!ok) file = markerFile;
     }
     if (!ok) writeWarning(file);
 }
+void markUpdateFailed() {
+    g_updateFailed = true;
+    setUpdatePhase(UpdatePhase::Failed, false);
+}
 
-bool recoverUpdate(const StartOptions& opt, const fs::path& stateFolder) {
+FirstLaunch recoverUpdate(const StartOptions& opt, const fs::path& stateFolder) {
     try {
         fs::path file = opt.noDisk ? fs::path{} : stateFolder / "update.json";
         useUpdateMarker(file, opt.runPath);
-        if (opt.noDisk) return false;
-        dropCurrentBinary(opt.runPath);   // the copy of an update that was cut off
+        if (opt.noDisk) return FirstLaunch::Normal;
         UpdateMarker m;
         auto read = readUpdateMarker(file, opt.runPath, m);
-        if (read == MarkerRead::None) return false;
+        fs::path from = read == MarkerRead::Ok ? updateBackup(m, opt.runPath) : fs::path{};
+        auto action = MarkerAction::None;
+        if (read == MarkerRead::Ok) action = markerAction(m.phase, foundBinary(opt.runPath, m.before), !from.empty());
+        // The copy of an update that was cut off, unless it is what is put back.
+        if (action != MarkerAction::PutBack || from.extension() != ".new") dropCurrentBinary(opt.runPath);
+        if (read == MarkerRead::None) return FirstLaunch::Normal;
         if (read == MarkerRead::Other) {
             eventLog("[update] the record of the last update belongs to another binary; ignored");
-            return false;
+            return FirstLaunch::Normal;
         }
         if (read == MarkerRead::Unreadable) {
             string name = "update.unreadable-" + localStamp("%Y%m%d-%H%M%S");
@@ -188,12 +206,13 @@ bool recoverUpdate(const StartOptions& opt, const fs::path& stateFolder) {
             if (!ec) fs::rename(file, aside, ec);
             if (ec) eventLog("[update] cannot move the unreadable record: " + ec.message());
             else fileutil::syncPath(stateFolder, true);
+            // Nobody knows which commit the binary is from: the next Update builds.
+            if (ec) g_updateFailed = true;
+            else markUpdateFailed();
             recovered("the record of the last update could not be read; the binary was left as it is");
-            return false;
+            return FirstLaunch::Normal;
         }
-        error_code ec;
-        bool backup = m.backup && fs::is_regular_file(opt.runPath + ".prev", ec);
-        switch (markerAction(m.phase, foundBinary(opt.runPath, m.before), backup)) {
+        switch (action) {
             case MarkerAction::None:
                 g_updateFailed = true;
                 break;
@@ -204,8 +223,9 @@ bool recoverUpdate(const StartOptions& opt, const fs::path& stateFolder) {
             case MarkerAction::PutBack: {
                 lock_guard<mutex> lock(g_updateBinaryMutex);
                 string reason;
-                if (restorePreviousBinary(opt.runPath, reason)) {
+                if (restorePreviousBinary(opt.runPath, reason, from)) {
                     markUpdateFailed();
+                    dropCurrentBinary(opt.runPath);
                     recovered("an update was interrupted; the previous binary was put back. The next Update builds it again");
                 } else {
                     g_updateFailed = true;
@@ -218,15 +238,17 @@ bool recoverUpdate(const StartOptions& opt, const fs::path& stateFolder) {
                 markUpdateFailed();
                 recovered("an update was interrupted and there is no previous binary; the app may not run until the next Update");
                 break;
-            case MarkerAction::StartUnchecked:
-                clearUpdateMarker();
+            case MarkerAction::StartUnchecked: {
+                // The marker stays until this launch is judged.
+                error_code ec;
                 recovered("the first-run check of the last update did not finish; the new binary runs." +
                           string(fs::is_regular_file(opt.runPath + ".prev", ec) ? " Roll back is available" : ""));
-                return true;
+                return from.empty() ? FirstLaunch::Unchecked : FirstLaunch::UncheckedBackup;
+            }
         }
     } catch (const exception& e) { eventLog(string("[update] cannot recover the last update: ") + e.what()); }
     catch (...) { eventLog("[update] cannot recover the last update: unknown exception"); }
-    return false;
+    return FirstLaunch::Normal;
 }
 
 } // namespace startimpl

@@ -148,7 +148,7 @@ bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& r
     return true;
 }
 
-bool restorePreviousBinary(const fs::path& binary, string& reason) {
+bool restorePreviousBinary(const fs::path& binary, string& reason, const fs::path& from) {
     reason.clear();
     error_code ec;
 #ifdef _WIN32
@@ -185,7 +185,8 @@ bool restorePreviousBinary(const fs::path& binary, string& reason) {
         target = next.is_absolute() ? next : directory / next;
     }
 #endif
-    fs::path prev = binary.string() + ".prev", tmp = target.string() + ".rollback";
+    fs::path prev = from.empty() ? fs::path(binary.string() + ".prev") : from;
+    fs::path tmp = target.string() + ".rollback";
     if (!copyBinary(prev, tmp, reason, true)) return false;
 #ifdef _WIN32
     bool replaced = replaceRunningBinary(tmp, target, reason, renameBinary);
@@ -307,7 +308,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         bool keepPrevious = false, committed = false;
         optional<pair<uint64_t, int64_t>> before;
         bool markerWritten = false, appStopped = false;
-        bool wasFailed = false, stepLeft = false;
+        bool stepLeft = false;
         string gitBefore, gitAfter;
         optional<chrono::steady_clock::time_point> began;
         enum class EndUpdate { No, StartEnds, Limit };
@@ -390,14 +391,15 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 checking = g_updateCheckOpen;
                 kept = g_updateBackupMade;
             }
-            if (wasFailed)
-                setUpdateMarker({opt.runPath, UpdatePhase::Failed, false, nullopt, gitBefore, gitAfter});
-            else if (checking) {
+            if (checking && !g_updateFailed) {
                 setUpdateMarker({opt.runPath, UpdatePhase::Checking, kept, nullopt, gitBefore, gitAfter});
                 bool open;   // the check can have ended meanwhile
                 { lock_guard<mutex> lock(g_updateMutex); open = g_updateCheckOpen; }
                 if (!open) closeUpdateCheck();
-            } else clearUpdateMarker();
+            } else if (!g_updateFailed) clearUpdateMarker();
+            // Looked at last: a binary can also be put back during the pull.
+            if (g_updateFailed)
+                setUpdateMarker({opt.runPath, UpdatePhase::Failed, false, nullopt, gitBefore, gitAfter});
         };
         auto failed = [&]() {
             if (!markerWritten) return appStopped ? PutBack::Unchanged : PutBack::Running;
@@ -505,12 +507,11 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             eventLog("[update] started (" + to_string(opt.updateCmds.size()) +
                      " steps in " + opt.projectDir + ")");
             gitBefore = gitHash(opt.projectDir);
-            wasFailed = g_updateFailed;
             if (endUpdate() != EndUpdate::No) { stopped(); return; }
             if (!opt.updateCustom) {
                 error_code ec;
                 bool kept = backup.status == BackupStatus::Kept || fs::is_regular_file(opt.runPath + ".prev", ec);
-                setUpdateMarker({opt.runPath, UpdatePhase::Pulling, kept, nullopt, gitBefore, ""});
+                setUpdateMarker({opt.runPath, UpdatePhase::Pulling, kept, binaryStamp(opt.runPath), gitBefore, ""});
                 markerWritten = true;
             }
             auto beginBuild = [&]() {

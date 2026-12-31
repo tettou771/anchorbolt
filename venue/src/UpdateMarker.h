@@ -28,14 +28,20 @@ enum class FoundBinary { Missing, Same, Changed };
 FoundBinary foundBinary(const fs::path& binary, const optional<pair<uint64_t, int64_t>>& before);
 enum class MarkerAction { None, Keep, PutBack, NoBackup, StartUnchecked };
 MarkerAction markerAction(UpdatePhase phase, FoundBinary binary, bool backup);
+// The file the update left to put back; empty when there is none.
+fs::path updateBackup(const UpdateMarker& marker, const string& binary);
+// The first launch of a start that found an unfinished first-run check, and
+// whether that update left a backup.
+enum class FirstLaunch { Normal, Unchecked, UncheckedBackup };
 
 // The marker lock is a leaf. Callers release g_updateMutex before file work.
 void useUpdateMarker(const fs::path& file, const string& binary);
 bool setUpdateMarker(UpdateMarker marker);
 void clearUpdateMarker();
 void closeUpdateCheck();
+void setUpdatePhase(UpdatePhase phase, bool backup);   // keeps the commits
 void markUpdateFailed();
-bool recoverUpdate(const StartOptions& opt, const fs::path& stateFolder);
+FirstLaunch recoverUpdate(const StartOptions& opt, const fs::path& stateFolder);
 int updateMarkerSelftest(const fs::path& root, const function<void(const string&, bool)>& expect);
 
 } // namespace startimpl
