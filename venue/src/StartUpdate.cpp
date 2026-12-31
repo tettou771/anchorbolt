@@ -270,6 +270,15 @@ string deriveProjectDir(const fs::path& runPath, const string& cwd) {
     return cwd;
 }
 
+// Under g_updateMutex. A restart that was asked for meanwhile happens now.
+static void updateOver() {
+    if (g_updateRestart.exchange(false)) g_restartRequested = true;
+    g_updateCanEnd = false;
+    g_updateWaiting = false;
+    g_updateHold = false;
+    g_updateRunning = false;
+}
+
 // Runs detached: pipeline output streams into the supervisor event log line
 // by line (prefixed "[update]"), which the log push forwards live — the
 // dashboard's log panel doubles as the build console.
@@ -311,9 +320,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         bool stepLeft = false;
         string gitBefore, gitAfter;
         optional<chrono::steady_clock::time_point> began;
-        enum class EndUpdate { No, StartEnds, Limit };
+        enum class EndUpdate { No, StartEnds, Restart, Limit };
         auto endUpdate = [&]() {
             if (stopping()) return EndUpdate::StartEnds;
+            if (g_updateRestart) return EndUpdate::Restart;
             if (began && opt.updateTimeoutSec > 0 &&
                 chrono::steady_clock::now() - *began >= chrono::seconds(opt.updateTimeoutSec))
                 return EndUpdate::Limit;
@@ -427,13 +437,20 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         };
         auto stopped = [&](const string& cmd = "", bool left = false) {
             stepLeft = left;
-            bool limit = endUpdate() == EndUpdate::Limit;
-            eventLog(limit ? "[update] stopped after " + limitText() + " (--update-timeout)" +
-                (cmd.empty() ? string() : (left ? "; a program of the step may still be running: " : "; the step was ended: ") + cmd) :
-                "[update] stopped: start is ending" +
-                (cmd.empty() ? string() : (left ? "; a program of the step may still be running: " : "; the step was ended: ") + cmd));
+            auto end = endUpdate();
+            string why = end == EndUpdate::Limit ? "stopped after " + limitText() + " (--update-timeout)" :
+                end == EndUpdate::Restart ? "stopped: a restart was requested" : "stopped: start is ending";
+            if (!cmd.empty())
+                why += (left ? "; a program of the step may still be running: " : "; the step was ended: ") + cmd;
+            eventLog("[update] " + why);
             auto state = failed();
-            if (limit) alert("update stopped after " + limitText(), state);
+            if (end == EndUpdate::Limit) alert("update stopped after " + limitText(), state);
+            if (end == EndUpdate::Restart) {
+                const string text = "update ended by a restart request";
+                if (state == PutBack::NoBackup || state == PutBack::Failed) alert(text, state);
+                else if (!stopping()) queueSuperviseEvent("update", text + "; " +
+                    (state == PutBack::Running ? "the app is restarted" : stateText(state)));
+            }
         };
         {
             unique_lock<mutex> binaryLock(g_updateBinaryMutex, defer_lock);
@@ -456,6 +473,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     if (!waiting || (!g_rebootPending &&
                         (!g_updateCheckOpen || g_updateRestoreFailed || restarts || expired))) {
                         g_updateWaiting = false;
+                        g_updateCanEnd = true;
                         keepPrevious = g_updateRestoreFailed || (waiting && g_updateCheckOpen);
                         if (keepPrevious && !g_updateRestoreFailed)
                             waitLimit = restarts ? to_string(kUpdateWaitRestarts) + " restarts" :
@@ -489,7 +507,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 queueSuperviseEvent("alert", text);
                 result->released = true;
                 lock_guard<mutex> stateLock(g_updateMutex);
-                g_updateRunning = false;
+                updateOver();
             }
             result->reason = reason;
             result->done = true;
@@ -497,7 +515,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         result->cv.notify_one();
         if (backup.status == BackupStatus::Failed) return;
         try {
-            if (stopping()) { stopped(); return; }
+            if (endUpdate() != EndUpdate::No) { stopped(); return; }
 #ifdef _WIN32
             _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
 #else
@@ -621,11 +639,14 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 alert("update failed: there is no binary after the last step", failed());
                 return;
             }
-            bool kept;
+            bool kept, ended;
             {
                 lock_guard<mutex> lock(g_updateMutex);
+                ended = g_updateRestart;
+                g_updateCanEnd = false;   // from here on the new binary is started
                 kept = keepPrevious ? g_updateBackupMade : backup.status == BackupStatus::Kept;
             }
+            if (ended) { stopped(); return; }
             setUpdateMarker({opt.runPath, UpdatePhase::Checking, kept, nullopt, gitBefore, gitAfter});
             g_updateFailed = false;
             eventLog("[update] pipeline succeeded; starting the new binary");
@@ -651,6 +672,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         if (g_rebootPending) return {false, "a reboot is in progress; try again after it"};
         if (g_updateRunning.exchange(true)) return {false, "an update is already running"};
         waiting = g_updateWaiting = g_updateCheckOpen && !g_updateRestoreFailed;
+        g_updateCanEnd = !waiting;
         g_updateWaitRestarts = 0;
         g_updateWaitCancelled = false;
         waitBegan = chrono::steady_clock::now();
@@ -662,9 +684,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 ~Finish() {
                     if (!result.released) {
                         lock_guard<mutex> lock(g_updateMutex);
-                        g_updateWaiting = false;
-                        g_updateHold = false;
-                        g_updateRunning = false;
+                        updateOver();
                     }
                 }
             } finish{*result};
@@ -678,8 +698,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     result->released = true;
                     {
                         lock_guard<mutex> stateLock(g_updateMutex);
-                        g_updateWaiting = false;
-                        g_updateRunning = false;
+                        updateOver();
                     }
                     result->done = true;
                     result->cv.notify_one();
@@ -694,8 +713,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         }).detach();
     } catch (...) {
         lock_guard<mutex> lock(g_updateMutex);
-        g_updateWaiting = false;
-        g_updateRunning = false;
+        updateOver();
         throw;
     }
     if (waiting)

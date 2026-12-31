@@ -128,6 +128,8 @@ uint64_t g_updateGeneration = 0;
 bool g_updateBackupMade = false;
 bool g_updateCheckOpen = false;
 bool g_updateWaiting = false;
+bool g_updateCanEnd = false;             // a remote restart ends the running update
+atomic<bool> g_updateRestart{false};     // one asked for that
 bool g_updateWaitCancelled = false;
 bool g_updateRestoreFailed = false;
 unsigned g_updateWaitRestarts = 0;

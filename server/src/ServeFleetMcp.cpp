@@ -131,7 +131,7 @@ Json fleetToolsList() {
         Json::array({"app"})));
     tools.push_back(tool("restart_app",
         "Restart the app via its supervisor (operator role). The venue takes at most one remote restart "
-        "per 60 s. An app started with --deny-restart or --monitor-only refuses it. "
+        "per 60 s. A restart during an update ends the update. An app started with --deny-restart or --monitor-only refuses it. "
         "Mutating: queues for human approval - "
         "the call waits ~20s for a decision, then returns a pending ticket to poll with get_approval.",
         Json{{"app", appArg["app"]}}, Json::array({"app"})));

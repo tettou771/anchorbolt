@@ -220,6 +220,8 @@ extern atomic<bool> g_updateVerify;
 extern uint64_t g_updateGeneration;
 extern bool g_updateBackupMade;
 extern bool g_updateCheckOpen, g_updateWaiting, g_updateRestoreFailed;
+extern bool g_updateCanEnd;
+extern atomic<bool> g_updateRestart;
 extern unsigned g_updateWaitRestarts;
 extern bool g_updateWaitCancelled;
 extern bool g_updateRolledBack;

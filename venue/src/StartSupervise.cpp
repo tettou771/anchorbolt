@@ -987,7 +987,9 @@ SuperviseResult superviseApp(SuperviseInputs& in) {
         if (end == RunEnd::Update) {
             run.holdForUpdate();
             if (g_stop) break;
-            run.restartReason = makeRestartReason(RestartCause::UpdateOver);
+            // Set when a remote restart ended the update.
+            run.restartReason = makeRestartReason(g_restartRequested ? RestartCause::RequestedByCommand
+                                                                     : RestartCause::UpdateOver);
         }
         if (state.afterFailedReboot && end != RunEnd::Reboot) {
             if (chrono::steady_clock::now() - run.bootAt >= chrono::seconds(kAfterRebootShortSec))

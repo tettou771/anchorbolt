@@ -45,7 +45,7 @@
 #      start it again on success or failure; rollback permits the next link.
 #      An update cut off in the pull, the build or the first-run check is
 #      repaired by the next start; failed builds are remembered; a time limit
-#      ends an update. Adds about 8 minutes.
+#      ends an update, and so does a remote restart. Adds about 8 minutes.
 #      Update/reboot children receive neither token; only the app gets its MCP
 #      token, including with --no-disk, and start's requests authenticate with it.
 #   7. A reboot command that hangs is ended; one that is not permitted says so.
@@ -1779,6 +1779,7 @@ if [ "$(tail -c 16 "$2/bin/app")" = AB_ROLLBACK_NEW ]; then
         delayed) export AB_HEALTH_DELAY=6 ;;
         exit-after-3) sleep 3; exit 1 ;;
         none) export AB_NO_HEALTH=1 ;;
+        stubborn) trap '' TERM; while :; do sleep 0.2; done ;;
         gives-up) while [ ! -e "$2/cut-go" ]; do sleep 0.2; done; exit 127 ;;
         exit-after-restart)
             if [ -e "$2/new-ran" ]; then exit 1; fi
@@ -2649,10 +2650,7 @@ INSTALLHELD
                 r=$(cmd "{\"action\":\"$action\"}")
                 check "6h3. $action refused" jq -e '.ok == false and .error == "an update is running; wait for it to finish"' <<<"$r"
             done
-            r=$(cmd '{"action":"restart"}')
-            check "6h3. restart during build answered" jq -e \
-                '.ok == true and .result.message == "the app is stopped for an update; it starts when the update is over"' <<<"$r"
-            check "6h3. restart starts nothing while step waits" hold_quiet
+            check "6h3. the refusals start nothing while step waits" hold_quiet
         fi
         if [ "$outcome" = term ]; then
             kill -TERM "$START_PID"
@@ -3190,7 +3188,75 @@ CUTGIT
         fi
         stop_venue
     done
-    cp "$T/cut-default-config" "$ROLL_PROJECT/anchorbolt.json"
+
+    # A remote restart ends the update: in a step of the build, in a custom step,
+    # in the pull before and after the commit arrived, and while the app is stopped.
+    CUT_ASKED='remote restart requested - restarting (#'
+    CUT_DOWN='restart initiated: the running update is ended and the app is started on the previous binary'
+    CUT_UP='restart initiated: the running update is ended, then the app is restarted'
+    CUT_ENDED='update ended by a restart request; '
+    for when in build custom pull pulled stopping; do
+        name="6h4. restart in $when"
+        if [ "$when" = custom ]; then
+            jq '.update = ["echo 1 >> cut-steps", ". \"$CUT_TOOLS/hold\"", "echo 3 >> cut-steps"]' \
+                "$T/cut-default-config" > "$ROLL_PROJECT/anchorbolt.json"
+        else cp "$T/cut-default-config" "$ROLL_PROJECT/anchorbolt.json"; fi
+        cut_reset immediate
+        echo half > "$ROLL_PROJECT/cut-mode"
+        answer=$CUT_DOWN phase=failed sum=$ROLL_OLD_SUM
+        ended='the previous binary was put back and the app is started again. The output'
+        case $when in
+            custom) ended='the app is started again on the previous binary' ;;
+            pull|pulled)
+                touch "$ROLL_PROJECT/$when-hold"
+                answer=$CUT_UP ended='the app is restarted'
+                [ "$when" = pulled ] || phase=none ;;
+            stopping)   # an app that does not end when asked
+                stop_venue
+                cp "$CUT_SOURCE/good-app" "$VENUE_APP"
+                echo stubborn > "$ROLL_PROJECT/health-mode"
+                sum=$ROLL_NEW_SUM ended='the app is started again on the previous binary'
+                CUT_GRACE=60 cut_start ;;
+        esac
+        ended=${ended%. The output}
+        touch "$ROLL_PROJECT/cut-hold"
+        old=$(app_pid)
+        cut_update "restart in $when"
+        if [ "$when" = stopping ]; then
+            cut_stopping() { [ "$(first_log_count 'stopping the app for an update')" -ge 1 ]; }
+            check "$name: the app is being stopped" ab_wait_until 10 cut_stopping
+            check "$name: and still runs" kill -0 "$old"
+            echo immediate > "$ROLL_PROJECT/health-mode"
+        else
+            check "$name: the step waits" ab_wait_until 15 cut_held
+            step=$(cat "$ROLL_PROJECT/step.pid")
+        fi
+        r=$(cmd '{"action":"restart"}')
+        check "$name: the answer says it" jq -e --arg text "$answer" '.ok == true and .result.message == $text' <<<"$r"
+        r=$(cmd '{"action":"restart"}')
+        check "$name: a second one is refused" jq -e '.ok == false and (.error | startswith("restart refused: "))' <<<"$r"
+        check "$name: the event says it" ab_wait_until 15 rollback_event update "$CUT_ENDED$ended" 1
+        [ "$when" = stopping ] || check "$name: the step is gone" ab_wait_pid "$step" 5
+        check "$name: the app is started" ab_wait_until 15 first_pid_changed "$old"
+        check "$name: as a restart that was asked for" ab_wait_until 5 rollback_event restart "$CUT_ASKED" 1
+        check "$name: healthy" ab_wait_until 15 rollback_healthy
+        check "$name: the same binary" cut_sum "$VENUE_APP" "$sum"
+        check "$name: phase $phase" cut_is "$phase"
+        check "$name: no copy is left" test ! -e "$VENUE_APP.prev.new"
+        check "$name: one restart, no alert" jq -e '([.alerts[] | select(.event == "restart")] | length) == 1 and
+            ([.alerts[] | select(.event == "alert" or .event == "down")] | length) == 0' <<<"$(rollback_events)"
+        case $when in
+            custom) check "$name: no step after it" [ "$(tr -d '\n' < "$ROLL_PROJECT/cut-steps")" = 1 ] ;;
+            stopping) check "$name: no build ran" test ! -e "$ROLL_PROJECT/trusscli-ran" ;;
+        esac
+        rm -f "$ROLL_PROJECT/cut-hold"
+        stop_venue
+        cp "$T/cut-default-config" "$ROLL_PROJECT/anchorbolt.json"
+        cut_start
+        check "$name: nothing to say at the next start" cut_no_alert
+        cut_builds_again "restart in $when"
+        stop_venue
+    done
 
     # A record that cannot be read is set aside, one of another binary is ignored.
     for kind in broken future other; do
