@@ -725,7 +725,7 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect an AI client - AnchorBolt</title>
-<link rel="icon" type="image/svg+xml" href="{{asset:favicon.svg}}">
+@ICON@
 <style nonce="@NONCE@">
   /* The dashboard's look (server/dashboard/dashboard.css): one monospace face,
      square corners, a dusk ground; a thing to press is a filled key. */
@@ -862,8 +862,9 @@ document.getElementById('other').addEventListener('click', async () => {
 void replyPage(httplib::Response& res, int status, const string& body) {
     string nonce = secret::mint().substr(0, 32);
     string html = kPageHead;
-    const string iconMark = "{{asset:favicon.svg}}";
-    html.replace(html.find(iconMark), iconMark.size(), dashboard::assetPath("favicon.svg"));
+    const string iconMark = "@ICON@\n";
+    const string icon = dashboard::iconLink();
+    html.replace(html.find(iconMark), iconMark.size(), icon.empty() ? "" : icon + "\n");
     html += body + kPageTail;
     // Request values are escaped, and '@' cannot appear in this marker's place
     // by accident: only the page's own two tags carry it.

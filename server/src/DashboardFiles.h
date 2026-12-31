@@ -5,6 +5,7 @@
 // build directory (server/local.cmake runs it whenever one of them changes).
 
 #include <cstddef>
+#include <string>
 #include <string_view>
 
 namespace dashboard {
@@ -26,6 +27,14 @@ inline const char* assetPath(std::string_view name) {
     for (size_t i = 0; i < kFileCount; i++)
         if (*kFiles[i].path && name == kFiles[i].name) return kFiles[i].path;
     return "";
+}
+
+// The icon's <link> tag for a page built in C++; empty when there is no icon,
+// so no page sends href="".
+inline std::string iconLink() {
+    const char* path = assetPath("favicon.svg");
+    if (!*path) return "";
+    return std::string("<link rel=\"icon\" type=\"image/svg+xml\" href=\"") + path + "\">";
 }
 
 } // namespace dashboard

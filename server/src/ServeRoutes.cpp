@@ -219,8 +219,7 @@ void oidcPage(httplib::Response& res, int status, const string& text) {
     }
     res.status = status;
     res.set_header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'");
-    res.set_content("<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>"
-                    "<link rel=\"icon\" type=\"image/svg+xml\" href=\"" + string(dashboard::assetPath("favicon.svg")) + "\">"
+    res.set_content("<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>" + dashboard::iconLink() +
                     "<pre style=\"white-space:pre-wrap\">" + escaped + "</pre>", "text/html; charset=utf-8");
 }
 
@@ -631,10 +630,11 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // An image gets a little more: opened in a tab of its own, the
         // browser shows it in a page of its own making that loads the image
         // and styles itself inline. A JPEG cannot carry script or style of
-        // its own, so this lets only that viewer work. Only image/jpeg, the
-        // one image type served: another type gets the policy that allows
-        // nothing until it is named here (SVG must never be: it is a
-        // document with styles of its own).
+        // its own, so this lets only that viewer work. Only image/jpeg:
+        // another type gets the policy that allows nothing until it is
+        // named here (SVG must never be: it is a document with styles of
+        // its own). The dashboard's SVG icon is served, and on purpose
+        // gets the policy that allows nothing.
         if (!res.has_header("X-Content-Type-Options")) res.set_header("X-Content-Type-Options", "nosniff");
         // API and MCP replies carry call arguments and results, logs,
         // screenshots and tokens: no browser or proxy keeps a copy. A route
