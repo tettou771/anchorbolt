@@ -2,6 +2,7 @@
 #include "common/JsonSafe.h"
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #ifndef _WIN32
@@ -27,6 +28,9 @@ struct LogFolderResult {
 };
 LogFolderResult openLogFolder(const std::filesystem::path& parent, const tc::Json& wanted,
                              PortLock& lock, bool belowLogDir = false) noexcept;
+bool maySend(const tc::Json& mark, const tc::Json& now);
+std::optional<tc::Json> openOlderLogFolder(const std::filesystem::path& folder, const std::filesystem::path& logDir, PortLock& lock);
+bool setLogFolderJoined(const std::filesystem::path& folder);
 bool setLogFolderId(const std::filesystem::path& folder, const std::string& id);
 namespace detail {
 // Returning false simulates a stop; BeforeMark simulates a failed mark write.

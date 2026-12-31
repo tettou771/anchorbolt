@@ -544,7 +544,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers()
     def do_POST(self):
-        monotonic = time.monotonic()
+        # Compared across stub restarts below. time.monotonic() starts near 0 in
+        # every process on macOS with Python 3.9; this clock does not.
+        monotonic = time.clock_gettime(time.CLOCK_MONOTONIC)
         raw = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         if self.headers.get('Content-Type') == 'application/vnd.anchorbolt.frames':
             size = struct.unpack('>I', raw[:4])[0]

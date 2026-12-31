@@ -50,6 +50,23 @@ def require(value, message):
         raise AssertionError(message)
 
 
+def shared_clock():
+    # For a time that another process compares with its own. Not time.monotonic():
+    # on macOS with Python 3.9 it starts near 0 in every process. This clock is
+    # one for the whole system on Linux and macOS.
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def check_shared_clock():
+    # Age this process first: a clock that starts at 0 in every process then
+    # reads less in the new child than it did here before.
+    shared_clock()
+    time.sleep(0.5)
+    before = shared_clock()
+    child = float(subprocess.check_output([sys.executable, '-I', __file__, 'clock'], text=True))
+    require(before <= child <= shared_clock(), 'the clock differs between two processes')
+
+
 def app():
     directory = Path(os.environ['LF_RUN_DIR'])
     pid = os.getpid()
@@ -65,6 +82,7 @@ def app():
     def logger():
         n = 0
         expected = []
+        first_at = None
         while True:
             target = int((directory / 'target').read_text())
             while n < target:
@@ -75,8 +93,10 @@ def app():
                         f.write(line + '\n')
                 else:
                     print(line, flush=True)
+                if first_at is None:
+                    first_at = shared_clock()
                 expected.append(line)
-            write(directory / ('emitted-%d.json' % pid), dict(owner=owner, pid=pid, run=run, lines=expected))
+            write(directory / ('emitted-%d.json' % pid), dict(owner=owner, pid=pid, run=run, lines=expected, firstAt=first_at))
             time.sleep(0.05)
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -137,7 +157,7 @@ def verify_webhooks(case, max_copies=1):
         if r['kind'] == 'event' and r['data']['event'] in events)
     runs = list((case / 'runs').iterdir())
     restarts = sum(len(list(p.glob('emitted-*.json'))) - 1 for p in runs)
-    for event, count in (('restart', restarts), ('up', restarts), ('stop', len(runs))):
+    for event, count in (('restart', restarts), ('up', restarts), ('stop', sum(not (run / 'crashed.json').exists() for run in runs))):
         require(sum(n for (_, kind, _), n in expected.items() if kind == event) == count,
                 event + ': spooled event count does not match runs')
     # The default Sink body calls the spool's text field "msg".
@@ -164,10 +184,64 @@ def register(case, folder, owner):
     write(path, folders)
 
 
+def record_key(spool, seq):
+    return spool + ':' + str(seq)
+
+
+def canonical(key, aliases):
+    seen = set()
+    while key in aliases:
+        require(key not in seen, 'cyclic takeover provenance')
+        seen.add(key)
+        key = aliases[key]
+    return key
+
+
+def record_content(row):
+    return json.dumps(('heartbeat', row['health']) if 'health' in row else
+                      ('event', row.get('event'), row.get('text'), row.get('origin')), sort_keys=True)
+
+
+def registered_spools(case):
+    result = {}
+    for directory, owner in read(case / 'folders.json').items():
+        folder = Path(directory)
+        meta = read(folder / 'spool/spool.json')
+        mark = read(folder / 'mark.json') if (folder / 'mark.json').exists() else {}
+        result[tag(meta['id'])] = dict(owner=owner, taken=meta.get('taken') is True or mark.get('joined') is True)
+    return result
+
+
+def resolved_records(actual_rows, expected, aliases, spools, owner):
+    key_of = lambda row: canonical(record_key(row.get('sp', ''), row.get('seq')), aliases)
+    known = collections.Counter(key_of(r) for r in actual_rows if 'sp' in r and key_of(r) in expected)
+    candidates = collections.defaultdict(list)
+    for key, value in sorted(expected.items(), key=lambda item: (int(item[0].rsplit(':', 1)[1]), item[0])):
+        spool = spools.get(key.rsplit(':', 1)[0], {})
+        if value['owner'] == owner and spool.get('owner') == owner and spool.get('taken'):
+            data = {'health': value['data']} if value['kind'] == 'heartbeat' else value['data']
+            candidates[record_content(data)].append(key)
+    resolved = {}
+    for row in actual_rows:
+        key = key_of(row)
+        if key in expected or 'sp' not in row or spools.get(row['sp'], {}).get('owner') != owner:
+            continue
+        if key not in resolved:
+            matches = [k for k in candidates[record_content(row)] if k.rsplit(':', 1)[0] != row['sp']]
+            if not matches:
+                continue
+            # Reserve known copies first; keep repeats of one server key together.
+            resolved[key] = next((k for k in matches if not known[k]), matches[0])
+        known[resolved[key]] += 1
+    return lambda row: resolved.get(key_of(row), key_of(row))
+
+
 def expected_records(case):
     # Capture before each restart/stop too: an acknowledged segment may be pruned.
     path = case / 'records.json'
     saved = read(path) if path.exists() else {}
+    alias_file = case / 'record-aliases.json'
+    aliases = read(alias_file) if alias_file.exists() else {}
     for directory, owner in read(case / 'folders.json').items():
         spool = Path(directory) / 'spool'
         meta = read(spool / 'spool.json')
@@ -175,23 +249,39 @@ def expected_records(case):
         for row in rows(spool.glob('rec-*.jsonl')):
             if row['kind'] not in ('event', 'heartbeat'):
                 continue
-            key = sp + ':' + str(row['seq'])
+            key = record_key(sp, row['seq'])
+            if 'takenFrom' in row:
+                source, seq = row['takenFrom']
+                original = record_key(tag(source), seq)
+                require(key not in aliases or aliases[key] == original, 'takeover identity reused')
+                aliases[key] = original
             value = dict(owner=owner, kind=row['kind'], data=row['data'])
             require(key not in saved or saved[key] == value, 'record identity reused')
             saved[key] = value
-    write(path, saved)
-    return saved
+    merged = {}
+    for key, value in saved.items():
+        key = canonical(key, aliases)
+        require(key not in merged or merged[key] == value, 'taken record changed')
+        merged[key] = value
+    write(alias_file, aliases)
+    write(path, merged)
+    return merged
 
 
-def verify(case, exact, max_copies=1):
+def verify(case, exact, max_copies=1, only_owner=None):
     folders = read(case / 'folders.json')
     expected = expected_records(case)
-    manifests = [read(p) for p in case.glob('runs/*/emitted-*.json')]
+    aliases = read(case / 'record-aliases.json')
+    spools = registered_spools(case)
+    manifests = [dict(read(p), directory=p.parent) for p in case.glob('runs/*/emitted-*.json')]
     baseline = read(case / 'baseline.json') if (case / 'baseline.json').exists() else {}
     owners = set(folders.values()) | {m['owner'] for m in manifests}
     require(owners and manifests and expected, 'missing fixture logs or records')
     for owner in owners:
+        if only_owner and owner != only_owner:
+            continue
         actual = server_rows(case, owner)
+        key_of = resolved_records(actual['records'], expected, aliases, spools, owner)
         old = baseline.get(owner, dict(log=[], records=[]))
         app_expected = collections.Counter(l for m in manifests if m['owner'] == owner for l in m['lines'])
         app_expected.update(r['text'] for r in old['log'] if r['src'] == 'app')
@@ -213,9 +303,10 @@ def verify(case, exact, max_copies=1):
                 cursor = read(Path(directory) / 'push-cursor.json')['sup']
                 tail = (content[-1] + '\n').encode()
                 last = sorted(paths)[-1]
-                require(cursor['file'] == last.name and cursor['offset'] == last.stat().st_size - len(tail),
+                require(cursor['file'] == last.name and cursor['offset'] in (last.stat().st_size, last.stat().st_size - len(tail)),
                         owner + ': terminal supervisor tail is not exactly the unsent stop-path line')
-                content.pop()
+                if cursor['offset'] < last.stat().st_size:
+                    content.pop()
             sup_expected.update(content)
         sup_actual = collections.Counter(r['text'] for r in actual['log'] if r['src'] == 'sup')
         require(sup_expected and not (sup_expected - sup_actual), owner + ': supervisor lines missing')
@@ -232,11 +323,11 @@ def verify(case, exact, max_copies=1):
             require(any('app launched (pid %d)' % pid in text for text in extra), 'memory launch line missing')
             require(any('anchorbolt stopped' in text for text in extra), 'memory stop line missing')
         own_records = {k: v for k, v in expected.items() if v['owner'] == owner}
-        counts = collections.Counter(r['sp'] + ':' + str(r['seq']) for r in actual['records'] if 'sp' in r)
+        counts = collections.Counter(key_of(r) for r in actual['records'] if 'sp' in r)
         require(counts and all(n <= max_copies for n in counts.values()), owner + ': excessive record copies')
         for key, value in own_records.items():
             require(counts[key] >= 1, owner + ': missing record ' + key)
-            stored = next(r for r in actual['records'] if r.get('sp', '') + ':' + str(r.get('seq')) == key)
+            stored = next(r for r in actual['records'] if key_of(r) == key)
             if value['kind'] == 'event':
                 require(all(stored.get(k) == value['data'].get(k) for k in ('event', 'text')), owner + ': event changed')
             else:
@@ -244,16 +335,68 @@ def verify(case, exact, max_copies=1):
         foreign = {k for k, v in expected.items() if v['owner'] != owner}
         require(not foreign.intersection(counts), owner + ': foreign records')
         if exact and not (case / 'memory').exists():
-            old_keys = {r['sp'] + ':' + str(r['seq']) for r in old['records'] if 'sp' in r}
-            require(set(counts) == set(own_records) | old_keys, owner + ': unexpected records')
+            old_keys = {key_of(r) for r in old['records'] if 'sp' in r}
+            unknown = set(counts) - set(own_records) - old_keys
+            if aliases or any(s['owner'] == owner and s['taken'] for s in spools.values()):
+                # Taking over closes the current segment: a heartbeat the server took just
+                # before can leave the disk between two captures. It names its app and run.
+                runs = {m['run'] for m in manifests if m['owner'] == owner}
+                beats = [r['health'] for r in actual['records'] if 'sp' in r and 'health' in r]
+                require(all(beats.count(b) == 1 for b in beats), owner + ': heartbeat stored twice')
+                apps = {key_of(r): r['health'].get('app', {}) for r in actual['records'] if 'health' in r}
+                unknown = {k for k in unknown if apps.get(k, {}).get('folderApp') != owner or
+                           apps[k].get('folderRun') not in runs}
+            require(not unknown and set(counts) >= set(own_records) | old_keys, owner + ': unexpected records')
         for manifest in manifests:
             if manifest['owner'] == owner:
+                # The short power-cut run may end before its first health poll.
+                # Every heartbeat actually spooled still participates in exact counts.
+                run = manifest['directory']
+                cut = read(run / 'crashed.json') if (run / 'crashed.json').exists() else {}
+                if cut.get('beforeHealth'):
+                    continue
                 require(any(r.get('health', {}).get('app', {}).get('pid') == manifest['pid']
                             for r in actual['records']), owner + ': heartbeat missing for app pid')
             else:
                 require(not any(r.get('health', {}).get('app', {}).get('pid') == manifest['pid']
                                 for r in actual['records']), owner + ': another app pid in heartbeat')
     print('app lines, supervisor lines, events and heartbeat identities match')
+
+
+def evidence(case):
+    def emit(path):
+        item = dict(file=os.path.relpath(path, case))
+        try:
+            content = ([json.loads(line) for line in path.read_text().splitlines()]
+                       if path.suffix == '.jsonl' else read(path))
+            if path.name == 'mark.json':
+                content = {k: v for k, v in content.items() if k not in ('token', 'server')}
+            item['content'] = content
+        except (OSError, ValueError, AttributeError) as error:
+            item['error'] = str(error)
+        print(json.dumps(item, sort_keys=True))
+        return item.get('content')
+
+    def matching(root, pattern):
+        try:
+            paths = sorted(root.glob(pattern))
+        except OSError as error:
+            print(json.dumps(dict(file=os.path.relpath(root / pattern, case), error=str(error))))
+            return
+        for path in paths or [root / pattern]:
+            emit(path)
+
+    folders = emit(case / 'folders.json')
+    emit(case / 'records.json')
+    emit(case / 'record-aliases.json')
+    for directory in folders if isinstance(folders, dict) else {}:
+        folder = Path(directory)
+        for name in ('mark.json', 'spool/spool.json', 'push-cursor.json'):
+            emit(folder / name)
+        for pattern in ('rec-*.jsonl', 'take-*.json'):
+            matching(folder / 'spool', pattern)
+    for pattern in ('apps/*/heartbeat-*.jsonl', 'apps/*/alert-*.jsonl'):
+        matching(case / 'data', pattern)
 
 
 def concurrent_notices(case):
@@ -321,6 +464,10 @@ def main(args):
     mode, *args = args
     if mode == 'app':
         app()
+    elif mode == 'clock':
+        print(repr(shared_clock()))
+    elif mode == 'clock-check':
+        check_shared_clock()
     elif mode == 'exec':
         os.setsid()
         os.umask(0o022)
@@ -328,6 +475,12 @@ def main(args):
     elif mode == 'kill-group':
         pid = int(args[0])
         require(os.getpgid(pid) == pid, 'venue is not the process group leader')
+        if len(args) > 1:
+            run = Path(args[1])
+            child = read(run / 'current.json')['pid']
+            elapsed = shared_clock() - read(run / ('emitted-%d.json' % child))['firstAt']
+            require(1 <= elapsed <= 2, 'power cut missed the 1 to 2 second window')
+            write(run / 'crashed.json', dict(beforeHealth=True, elapsed=elapsed))
         os.killpg(pid, signal.SIGKILL)
     elif mode == 'ready':
         root, count = Path(args[0]), int(args[1])
@@ -339,8 +492,11 @@ def main(args):
         register(Path(args[0]), Path(args[1]), args[2])
     elif mode == 'capture':
         expected_records(Path(args[0]))
+    elif mode == 'evidence':
+        evidence(Path(args[0]))
     elif mode == 'verify':
-        verify(Path(args[0]), args[1] in ('exact', 'concurrent'), 3 if args[1] == 'concurrent' else 1)
+        verify(Path(args[0]), args[1] in ('exact', 'concurrent'), 3 if args[1] == 'concurrent' else 1,
+               args[2] if len(args) > 2 else None)
     elif mode == 'webhook':
         webhook(int(args[0]), Path(args[1]))
     elif mode == 'verify-webhooks':
@@ -370,7 +526,10 @@ def main(args):
         pid = read(run / 'current.json')['pid']
         require(any(r.get('health', {}).get('app', {}).get('pid') == pid
                     for r in server_rows(case, owner)['records']), 'heartbeat not stored')
-    elif mode == 'spooled-heartbeat':
+    elif mode in ('spooled-heartbeat', 'capture-heartbeat'):
+        if mode == 'capture-heartbeat':
+            expected_records(Path(args[0]))
+            args = args[1:]
         folder, run = Path(args[0]), Path(args[1])
         pid = read(run / 'current.json')['pid']
         require(any(r['kind'] == 'heartbeat' and r['data'].get('app', {}).get('pid') == pid
@@ -485,8 +644,68 @@ def main(args):
             if value.get('local'):
                 require(value == {'local': True}, 'invalid local mark')
             else:
-                require({'server', 'token'} <= set(value) <= {'server', 'token', 'id'}, 'unexpected mark fields')
+                require({'server', 'token'} <= set(value) <= {'server', 'token', 'id', 'joined'}, 'unexpected mark fields')
+                require('joined' not in value or value['joined'] is True, 'invalid joined mark')
                 require(all(re.fullmatch('[0-9a-f]{64}', value[k]) for k in ('server', 'token')), 'invalid hashes')
+    elif mode == 'token-config':
+        write(Path(args[0]), dict(tokenFile=str(Path(args[1]).resolve())) if len(args) > 1 else {})
+    elif mode == 'cut-ready':
+        run = Path(args[0])
+        pid = read(run / 'current.json')['pid']
+        elapsed = shared_clock() - read(run / ('emitted-%d.json' % pid))['firstAt']
+        require(elapsed >= 1.2, 'waiting for power-cut window')
+    elif mode == 'crashed':
+        write(Path(args[0]) / 'crashed.json', dict(beforeHealth=False))
+    elif mode == 'joined':
+        folder = Path(args[0])
+        require(read(folder / 'mark.json').get('joined') is True, 'older folder not joined')
+        require(not list((folder / 'spool').glob('rec-*.jsonl')), 'older spool still has segments')
+    elif mode == 'takeover':
+        case, owner, old_run, new_run = Path(args[0]), args[1], Path(args[2]), Path(args[3])
+        actual = [r['text'] for r in server_rows(case, owner)['log'] if r['src'] == 'app']
+        emitted = lambda run: [line for p in run.glob('emitted-*.json') for line in read(p)['lines']]
+        old, new = emitted(old_run), emitted(new_run)
+        require(old and new and all(actual.count(line) == 1 for line in old + new), 'takeover app lines missing or repeated')
+        require(max(actual.index(line) for line in old) < min(actual.index(line) for line in new), 'new app lines precede older ones')
+        require(not any(b'takenFrom' in p.read_bytes() for p in (case / 'data').rglob('*') if p.is_file()),
+                'takeover provenance below server data')
+    elif mode == 'takeover-notices':
+        case, folder = Path(args[0]), args[1]
+        consoles = [(p, p.read_text()) for p in case.glob('runs/*/console.log')]
+        require(sum(text.count('[records] took over ') for _, text in consoles) == 1, 'takeover notice missing or repeated')
+        phrase = '[log] the older log lines in ' + folder + ' are sent'
+        require(sum(text.count(phrase) for _, text in consoles) == 1, 'older logs sent notice missing or repeated')
+    elif mode == 'isolation':
+        case, owner, foreign = Path(args[0]), args[1], args[2]
+        actual = server_rows(case, owner)
+        expected = expected_records(case)
+        aliases = read(case / 'record-aliases.json')
+        key_of = resolved_records(actual['records'], expected, aliases, registered_spools(case), owner)
+        keys = {key_of(r) for r in actual['records'] if 'sp' in r}
+        require(not keys.intersection(k for k, v in expected.items() if v['owner'] == foreign), 'foreign record below app data')
+        foreign_beats = {record_content({'health': v['data']}) for v in expected.values()
+                         if v['owner'] == foreign and v['kind'] == 'heartbeat'}
+        require(not any(record_content(r) in foreign_beats for r in actual['records'] if 'health' in r),
+                'foreign heartbeat below app data')
+        manifests = [read(p) for p in case.glob('runs/*/emitted-*.json') if read(p)['owner'] == foreign]
+        require(manifests, 'no foreign fixture')
+        content = b'\n'.join(p.read_bytes() for p in (case / 'data/apps' / owner).rglob('*') if p.is_file())
+        require(all(line.encode() not in content for m in manifests for line in m['lines']), 'foreign app line below app data')
+        for directory, app_id in read(case / 'folders.json').items():
+            if app_id == foreign:
+                require(not set(lines(Path(directory).glob('anchorbolt-*.log'))).intersection(r['text'] for r in actual['log']),
+                        'foreign supervisor line below app data')
+        for m in manifests:
+            require(not any(r.get('health', {}).get('app', {}).get('pid') == m['pid'] for r in actual['records']),
+                    'foreign heartbeat below app data')
+    elif mode == 'stayed':
+        console, folder, owner = Path(args[0]), Path(args[1]), args[2]
+        phrase = ('for another app or server (' + owner + ') stay in ' if owner != 'unconfirmed' else
+                  'for which the server never confirmed an app id, stay in ') + str(folder)
+        require(console.read_text().count(phrase) == 1, 'stay notice missing or repeated')
+        require(read(folder / 'mark.json').get('joined') is not True, 'rejected folder joined')
+        if owner == 'unconfirmed':
+            require('id' not in read(folder / 'mark.json'), 'refused token gained an app id')
     elif mode == 'where':
         output, folder, owner = Path(args[0]), args[1], args[2]
         require(sum(line.strip() == folder + ' (app id: ' + owner + ')' for line in output.read_text().splitlines()) == 1,

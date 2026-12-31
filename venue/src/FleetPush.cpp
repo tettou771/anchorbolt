@@ -179,6 +179,7 @@ public:
     }
 
     static constexpr long kTimeoutSec = 10;
+    function<void(const string&)> onAccepted;
 
     // Per-request timeout for the following requests (the exit drain shortens it).
     void setTimeout(long sec) { cli_.setTimeout(sec); }
@@ -198,6 +199,7 @@ public:
                             "records");
         rr.usedId = id;
         if (rr.status == 401 || rr.status == 403) identity_->refused(id);
+        if ((rr.kind == RecReply::Stored || rr.kind == RecReply::Partial) && onAccepted) onAccepted(id);
         rr.sent = body.size();
         return rr;
     }
@@ -238,6 +240,7 @@ public:
         else if (r.status == 400 || r.status == 415 || r.status == 200)
                                                          r.kind = LogReply::Rejected;
         else                                             r.kind = LogReply::Retry;
+        if (r.kind == LogReply::Accepted && onAccepted) onAccepted(id);
         if (r.kind == LogReply::Mismatch) r.text = why;
         if (r.kind == LogReply::Rejected || r.kind == LogReply::TooLarge) r.text = replyError(j, res.body);
         return r;
@@ -338,17 +341,36 @@ public:
     // big backlog drains at, as before the sender thread).
     void nudge() { budget_ = kMaxBatchesPerCycle; }
     void retryNow() { retryAt_ = {}; nudge(); }
-    bool pending() const { return budget_ > 0; }
+    bool pending() const { return budget_ > 0 && !unreadable_; }
+    bool drained() const { return drained_; }
+    bool unreadable() const { return unreadable_; }
+    void pause() { budget_ = 0; }
+    void wantReset() {
+        drained_ = false;
+        if (acked_) { resetNext_ = saveNow_ = dirty_ = true; }
+    }
 
     // Ship ONE pending batch (the sender checks for a heartbeat between
     // batches). Transport failure or a refusal ends this cycle's budget and
     // keeps the batch for the next one.
     void shipOne(ServerPush& push, VenueStore& store) {
-        if (budget_ <= 0) return;
+        if (!pending()) return;
         if (chrono::steady_clock::now() < retryAt_) { budget_ = 0; return; }  // refused: slow pace
         const string active = store.activeLog(prefix_);
+        const auto before = make_pair(file_, offset_);
         if (!inflight_) inflight_ = nextBatch(store, active);
-        if (!inflight_) { budget_ = 0; return; }   // drained
+        if (!inflight_) {
+            budget_ = 0;
+            drained_ = true;
+            if (store.olderLogs()) for (const auto& name : store.logNames(prefix_)) {
+                auto span = store.logSpan(name);
+                if (!span || (span->end > 0 && (name > file_ || (name == file_ && span->end > offset_)))) drained_ = false;
+            }
+            if (store.olderLogs() && !drained_ && before == make_pair(file_, offset_))
+                unreadable_ = drained_ = true;
+            return;
+        }
+        drained_ = false;
         --budget_;
         LogReply r = push.logs(src_, *inflight_, acked_, resetNext_ || resetMode());
         bool smallTaken = false;
@@ -563,6 +585,13 @@ private:
                      to_string(pos.second) + " (cursor was " + was + "); resuming from there");
             return;
         }
+        if (store.olderLogs()) {
+            // A position outside this folder belongs to another start. Keep our
+            // confirmed offset even when its file name sorts before that reply.
+            if (acked_) { file_ = acked_->first; offset_ = acked_->second; }
+            resetNext_ = saveNow_ = true;
+            return;
+        }
         string best;
         if (mine) {
             for (const string& n : store.logNames(prefix_)) {
@@ -667,6 +696,7 @@ private:
     string src_, prefix_;
     string file_;          // cursor: log file name...
     int64_t offset_ = 0;   // ...and confirmed-delivered bytes within it
+    bool drained_ = false, unreadable_ = false;
     bool dirty_ = false;   // cursor changed since the last save
     optional<LogBatch> inflight_;  // frozen until confirmed (exact resend)
     optional<LogPos> acked_;       // the server's position as last confirmed (prev)
@@ -1072,10 +1102,11 @@ bool logPositionSelftest(const fs::path& root) {
 }
 
 struct PushSender::Core {
-    Core(const StartOptions& opt, VenueStore& st, function<void(const string&)> callback = {})
+    Core(const StartOptions& opt, VenueStore& st, function<void(const string&)> callback = {}, OlderFoldersOptions old = {})
         : store(st), options(opt), onIdentity(std::move(callback)), noScreenshots(opt.noScreenshots), spool(st.records()),
           push(opt.serverUrl, opt.identity, opt.token),
-          appShip("app", "app-"), supShip("sup", "anchorbolt-") {
+          appShip("app", "app-"), supShip("sup", "anchorbolt-"), older(std::move(old)) {
+        push.onAccepted = [this](const string& id) { confirmIdentity(id); };
         // Restore each folder's own position before writing this run's logs.
         Json saved = store.loadCursor();
         store.preparePush(saved);
@@ -1135,6 +1166,109 @@ struct PushSender::Core {
         return j;
     }
 
+    struct OlderShips {
+        OlderFolder* folder;
+        LogShipper app{"app", "app-"}, sup{"sup", "anchorbolt-"};
+        bool nextApp = true, announced = false, said = false;
+        chrono::steady_clock::time_point savedAt = chrono::steady_clock::now();
+        explicit OlderShips(OlderFolder* f, bool follows, RecordStore& current) : folder(f) {
+            auto saved = f->logs->loadCursor();
+            app.init(jsafe::object(saved, "app"), *f->logs);
+            sup.init(jsafe::object(saved, "sup"), *f->logs);
+            if (!follows) { app.wantReset(); sup.wantReset(); }
+            errno = 0;
+            if (!save(true)) f->cannotWrite(current);
+            app.nudge(); sup.nudge();
+        }
+        bool save(bool force = false) {
+            bool transition = app.takeSaveNow();
+            transition |= sup.takeSaveNow();
+            auto now = chrono::steady_clock::now();
+            if (!force && !transition && now - savedAt < chrono::minutes(1)) return true;
+            if (folder->logs->saveCursor({{"app", app.cursorJson()}, {"sup", sup.cursorJson()}})) {
+                app.clearDirty(); sup.clearDirty(); savedAt = now;
+                return true;
+            }
+            return false;
+        }
+        ~OlderShips() { if (!folder->writeFailed) save(true); }
+    };
+
+    void abandonOlder() {
+        oldShips.clear();
+        older.clear();
+    }
+    void confirmIdentity(const string& id) {
+        if (confirmedId.empty()) {
+            confirmedId = id;
+        }
+        else if (confirmedId != id) {
+            olderDisabled = true;
+            // A log reply may still be executing inside an OlderShips object.
+            // Release its lock and cursor at the next sender boundary.
+        }
+        identityConfirmed = !olderDisabled && confirmedId == id;
+    }
+    void openOlder() {
+        if (olderDisabled) { abandonOlder(); return; }
+        if (older.options.current.empty() || !spool.supportsTakeover()) return;
+        const string id = options.identity->id();
+        if (id.empty()) return;
+        if (!confirmedId.empty() && id != confirmedId) {
+            olderDisabled = true; abandonOlder(); return;
+        }
+        if (options.identity->inDoubt()) return;
+        // The looking scan releases each lock; only a confirmed identity opens folders.
+        bool& scanned = identityConfirmed ? scannedConfirmedOlder : scannedOlder;
+        if (!scanned) {
+            older.scan(id, spool, identityConfirmed); scanned = true;
+            if (!askedOlder && !currentAccepted) questionSpool = older.recordsSpool;
+        }
+        if (!identityConfirmed || olderReady) return;
+        auto followed = older.followed("logs", spool.id());
+        bool first = true;
+        for (auto& f : older.folders) {
+            if (!f->prepareRecords(spool)) continue;
+            if (!f->unsentLogs) continue;
+            if (f->mark.contains("id") && !f->readableLogCursor()) { f->unsentLogs = false; continue; }
+            auto ships = make_unique<OlderShips>(f.get(), first && followed == f.get(), spool);
+            if (f->writeFailed) continue;
+            oldShips.push_back(std::move(ships));
+            first = false;
+        }
+        olderReady = true;
+        olderTurn = true;
+        logUntil = chrono::steady_clock::now() + firstTurn;
+        nudgeLogs();
+    }
+    void logTurn() {
+        auto now = chrono::steady_clock::now();
+        if (olderTurn && logUntil != chrono::steady_clock::time_point{} && now >= logUntil) {
+            if (!oldShips.empty()) {
+                oldShips.front()->save(true);
+                if (!exchange(turnSaid, true)) {
+                    string line = "[log] older log lines have been going first for 10 minutes; the current ones go now, the older ones in between";
+                    logNotice("anchorbolt") << line; eventLog(line, false);
+                }
+            }
+            olderTurn = false; nudgeLogs();
+        } else if (!olderTurn && !oldShips.empty() && appShip.drained() && supShip.drained()) {
+            auto& s = *oldShips.front();
+            s.app.wantReset(); s.sup.wantReset(); s.save(true);
+            s.announced = false;
+            olderTurn = true; logUntil = now + laterTurn; nudgeLogs();
+        }
+    }
+    bool logsPending() const {
+        if (olderTurn && !olderReady && older.waitingLogs) return false;
+        if (olderTurn && !oldShips.empty()) return oldShips.front()->app.pending() || oldShips.front()->sup.pending();
+        return appShip.pending() || supShip.pending();
+    }
+    void nudgeLogs() {
+        if (olderTurn && !oldShips.empty()) { oldShips.front()->app.nudge(); oldShips.front()->sup.nudge(); }
+        else { appShip.nudge(); supShip.nudge(); }
+    }
+
     // Runs only on the sender thread. Network waits never hold the producer mutex.
     bool askIdentity() {
         const string old = options.identity->id();
@@ -1149,6 +1283,7 @@ struct PushSender::Core {
         venueRefusal(res.statusCode, reply);
         auto now = chrono::steady_clock::now();
         if (answer.kind == WhoamiKind::Id) {
+            confirmIdentity(answer.id);
             noteProtocol(reply);
             nextWhoami = now + whoamiWait(WhoamiKind::Id, 0);
             if (answer.id == old) { options.identity->trust(); return false; }
@@ -1182,7 +1317,10 @@ struct PushSender::Core {
             auto step = whoamiWaiting.next(answer.kind, now);
             if (step.say) {
                 string line = "no app id from the fleet server yet: " + answer.text +
-                    "; the app runs, records and logs are kept here, asking again";
+                    (answer.kind == WhoamiKind::Refused ? "; the app runs; records and logs " +
+                     string(older.options.current.empty() ? "are kept in memory" : "are kept in this token's log folder") +
+                     " and go out when the server accepts this token" :
+                     "; the app runs, records and logs are kept here, asking again");
                 logWarning("anchorbolt") << line;
                 eventLog(line, false);
             }
@@ -1196,6 +1334,7 @@ struct PushSender::Core {
         auto idleRetry = chrono::steady_clock::now() + chrono::seconds(kIdleRetrySec);
         for (;;) {
             if (stopping) break;
+            if (senderPass) senderPass();
             auto now = chrono::steady_clock::now();
             if (now - lastCapCheck >= chrono::seconds(60)) {
                 lastCapCheck = now;
@@ -1206,9 +1345,15 @@ struct PushSender::Core {
                 continue;
             }
             if (pruneDays > 0) { step(lock); continue; }
+            lock.unlock();
+            openOlder();
+            logTurn();
+            lock.lock();
+            if (stopping) break;
             bool unknown = options.identity->id().empty();
             bool doubt = options.identity->inDoubt();
-            if ((unknown || doubt) && now >= nextWhoami) {
+            bool needIdentity = unknown || doubt;
+            if (needIdentity && now >= nextWhoami) {
                 lock.unlock();
                 bool changed = askIdentity();
                 lock.lock();
@@ -1216,7 +1361,6 @@ struct PushSender::Core {
                 continue;
             }
             if (unknown) {
-                // New records stay due without shortening the whoami backoff.
                 cv.wait_until(lock, min(nextWhoami, lastCapCheck + chrono::seconds(60)),
                               [&] { return stopping || pruneDays > 0; });
             } else if (hasWork()) {
@@ -1226,6 +1370,7 @@ struct PushSender::Core {
                 auto wake = now + chrono::seconds(1); // Notice control/live refusals too.
                 if (doubt) wake = min(wake, nextWhoami);
                 wake = min(wake, idleRetry);
+                if (olderTurn && logUntil != chrono::steady_clock::time_point{}) wake = min(wake, logUntil);
                 if (!cv.wait_until(lock, wake, [&] { return stopping || hasWork(); }) &&
                     chrono::steady_clock::now() >= idleRetry) {
                     lock.unlock();
@@ -1239,6 +1384,10 @@ struct PushSender::Core {
             }
         }
         drain(lock);
+        lock.unlock();
+        oldShips.clear();
+        older.clear();
+        lock.lock();
         cursorSnap = cursorJson();
         lock.unlock();
         saveCursor(false);
@@ -1252,7 +1401,7 @@ struct PushSender::Core {
 
     bool hasWork() const {
         return recordsDue || recActive || pruneDays > 0 ||
-               logsDue || appShip.pending() || supShip.pending();
+               logsDue || logsPending();
     }
 
     // One unit of work, highest priority first. Called and returns with
@@ -1274,13 +1423,24 @@ struct PushSender::Core {
         }
         if (logsDue) {
             logsDue = false;
-            appShip.nudge();
-            supShip.nudge();
+            nudgeLogs();
         }
         lock.unlock();
+        for (auto& f : older.folders) if (f->spool == questionSpool && (askedOlder || currentAccepted)) {
+            for (auto [a, b] : olderHeld.r) f->held.add(a, b);
+            if (!askedOlder && !exchange(questionSaid, true)) {
+                string line = "[records] the fleet server did not say how far it is with the records in " + f->path.string() + "; a few of them can be stored twice";
+                logNotice("anchorbolt") << line; eventLog(line, false);
+            }
+        }
+        if (olderReady && (askedOlder || currentAccepted || questionSpool.empty()) && !options.identity->inDoubt() && identityConfirmed && older.takeOne(spool, options.spoolKeepDays)) {
+            recActive = true;
+            backlogBudget = max(backlogBudget, 1);
+        }
+        older.releaseFinished();
         if (!recordStep(false)) {
             recActive = false;
-            if (appShip.pending() || supShip.pending()) shipLogStep();
+            if (logsPending()) shipLogStep();
         }
         maybeSave();
         lock.lock();
@@ -1382,7 +1542,7 @@ struct PushSender::Core {
             if (liveOnly || backlogBudget <= 0) return false;
             batch = pick(false);
             auto seq = oversize.probe(steadyMs());
-            auto turn = order.next(liveOnly, backlogBudget, appShip.pending() || supShip.pending(),
+            auto turn = order.next(liveOnly, backlogBudget, logsPending(),
                                    !batch.empty() || !suspects.empty(), seq.has_value());
             if (turn == RecordOrder::None) return false;
             if (turn == RecordOrder::Logs) { shipLogStep(); return true; }
@@ -1433,6 +1593,15 @@ struct PushSender::Core {
     }
 
     bool sendBatch(const vector<SpoolRec>& batch, size_t& batchCap, bool live = false, bool lastTry = false) {
+        if (!askedOlder && !currentAccepted && !questionSpool.empty() && !olderDisabled && !options.identity->inDoubt()) {
+            auto r = push.records(questionSpool, 1, {}, {});
+            if (r.status > 0 && logUntil == chrono::steady_clock::time_point{}) logUntil = chrono::steady_clock::now() + firstTurn;
+            if ((r.kind == RecReply::Stored || r.kind == RecReply::Partial) && r.spool == questionSpool) {
+                askedOlder = true;
+                if (r.seq) olderHeld.add(1, r.seq);
+                for (auto [a, b] : r.ahead.r) olderHeld.add(a, b);
+            }
+        }
         string id = spool.id();
         uint64_t from = spool.from();
         vector<OutRec> out;
@@ -1442,6 +1611,7 @@ struct PushSender::Core {
         for (auto& rec : batch) top = max(top, rec.seq);
         auto gone = spool.skipped(top);
         RecReply r = push.records(id, from, out, gone);
+        if (r.status > 0 && logUntil == chrono::steady_clock::time_point{}) logUntil = chrono::steady_clock::now() + firstTurn;
         if (r.kind == RecReply::Rejected && r.status == 400 && !gone.r.empty()) {
             string text = r.text;
             gone.clear();
@@ -1467,6 +1637,7 @@ struct PushSender::Core {
         switch (r.kind) {
         case RecReply::Stored:
         case RecReply::Partial: {
+            currentAccepted = true;
             noteServerTakesUs();
             store.acceptedId(r.usedId, PushKind::Records);
             batchCap = min(records::kMaxBatchRecords, batchCap * 2);   // back up after a 413
@@ -1698,6 +1869,41 @@ struct PushSender::Core {
     // One log batch, alternating the two sources while both have work,
     // then the lazy cursor save.
     void shipLogStep() {
+        logTurn();
+        if (olderTurn && !oldShips.empty()) {
+            auto& s = *oldShips.front();
+            if (options.identity->inDoubt() || olderDisabled) { s.app.pause(); s.sup.pause(); return; }
+            if (!s.announced) {
+                appShip.wantReset(); supShip.wantReset();
+                { lock_guard<mutex> lock(mu); cursorSnap = cursorJson(); }
+                if (!saveCursor(false)) { s.app.pause(); s.sup.pause(); return; }
+                if (!exchange(s.said, true)) {
+                    string line = "[log] sending the older log lines in " + s.folder->path.string() + " first";
+                    logNotice("anchorbolt") << line; eventLog(line, false);
+                }
+                s.announced = true;
+            }
+            bool appFirst = s.nextApp || !s.sup.pending();
+            if (appFirst && s.app.pending()) s.app.shipOne(push, *s.folder->logs);
+            else if (s.sup.pending()) s.sup.shipOne(push, *s.folder->logs);
+            s.nextApp = !appFirst;
+            // The older view just wrote this token's log entry. A current record
+            // acceptance must merge it rather than reuse the previous snapshot.
+            store.forgetLastSent();
+            s.save();
+            if (s.app.drained() && s.sup.drained()) {
+                string line = s.app.unreadable() || s.sup.unreadable() ?
+                    "[log] some older log lines in " + s.folder->path.string() + " cannot be read; they stay there" :
+                    "[log] the older log lines in " + s.folder->path.string() + " are sent";
+                logNotice("anchorbolt") << line; eventLog(line, false);
+                s.folder->unsentLogs = false;
+                oldShips.pop_front();
+                older.releaseFinished();
+                if (oldShips.empty()) store.forgetLastSent();
+                nudgeLogs();
+            }
+            return;
+        }
         bool appFirst = nextApp || !supShip.pending();
         if (appFirst && appShip.pending()) appShip.shipOne(push, store);
         else if (supShip.pending())        supShip.shipOne(push, store);
@@ -1721,6 +1927,7 @@ struct PushSender::Core {
 
     // The lazy save of the log cursor and the spool's confirmed position.
     void maybeSave() {
+        for (auto& s : oldShips) s->save();
         auto now = chrono::steady_clock::now();
         {
             lock_guard<mutex> lock(mu);
@@ -1746,8 +1953,7 @@ struct PushSender::Core {
         logsDue = true;
         recordsDue = false;
         recActive = true;
-        appShip.nudge();
-        supShip.nudge();
+        nudgeLogs();
         logsDue = false;
         auto left = [&]() -> long {
             auto ms = chrono::duration_cast<chrono::milliseconds>(
@@ -1759,7 +1965,7 @@ struct PushSender::Core {
             push.setTimeout(sec);
             if (recordStep(true)) continue;
             recActive = false;
-            if (!(appShip.pending() || supShip.pending())) break;
+            if (!logsPending()) break;
             shipLogStep();
         }
         lock.lock();
@@ -1768,9 +1974,9 @@ struct PushSender::Core {
     // Write the latest cursor snapshot and the spool's confirmed position.
     // `final` (the exiting loop thread, after an overrun drain) closes the
     // files to this thread for good.
-    void saveCursor(bool final) {
+    bool saveCursor(bool final) {
         lock_guard<mutex> slock(saveMu);
-        if (cursorClosed) return;
+        if (cursorClosed) return false;
         if (final) cursorClosed = true;
         Json snap;
         {
@@ -1789,7 +1995,7 @@ struct PushSender::Core {
                 logWarning("anchorbolt") << "could not save the push cursor to "
                                          << store.cursorLocation() << "; retrying later";
             }
-            return;
+            return false;
         }
         if (cursorSaveFailing) {
             cursorSaveFailing = false;
@@ -1799,6 +2005,7 @@ struct PushSender::Core {
             appShip.clearDirty();
             supShip.clearDirty();
         }
+        return true;
     }
 
     static constexpr int kMaxBacklogPerCycle = 50;
@@ -1840,6 +2047,17 @@ struct PushSender::Core {
     WhoamiWaiting whoamiWaiting;
     ServerPush push;
     LogShipper appShip, supShip;
+    function<void()> senderPass = detail::senderPassForTest;
+    OlderFolders older;
+    deque<unique_ptr<OlderShips>> oldShips;
+    bool scannedOlder = false, scannedConfirmedOlder = false, identityConfirmed = false;
+    bool olderDisabled = false, askedOlder = false, olderReady = false;
+    string confirmedId, questionSpool;
+    records::RangeSet olderHeld;
+    bool currentAccepted = false, questionSaid = false, olderTurn = true, turnSaid = false;
+    chrono::milliseconds firstTurn = detail::olderTurnForTest.count() ? detail::olderTurnForTest : chrono::minutes(10);
+    chrono::milliseconds laterTurn = detail::olderTurnForTest.count() ? detail::olderTurnForTest : chrono::minutes(1);
+    chrono::steady_clock::time_point logUntil{};
     bool nextApp = true;
     chrono::steady_clock::time_point lastCursorSave, lastCapCheck;
     bool recActive = false;        // records may have work this cycle
@@ -2070,8 +2288,8 @@ bool recordPositionSelftest(const fs::path& root) {
     return ok;
 }
 
-PushSender::PushSender(const StartOptions& opt, VenueStore& store, function<void(const string&)> onIdentity)
-    : core_(make_shared<Core>(opt, store, std::move(onIdentity))) {
+PushSender::PushSender(const StartOptions& opt, VenueStore& store, function<void(const string&)> onIdentity, OlderFoldersOptions older)
+    : core_(make_shared<Core>(opt, store, std::move(onIdentity), std::move(older))) {
     thread_ = thread([c = core_]() { c->run(); });
 }
 

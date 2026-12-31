@@ -194,6 +194,7 @@ jobs:
           "$venue" config-selftest
           "$venue" app-id-selftest
           "$venue" log-folder-selftest
+          "$venue" older-folders-selftest
           "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
@@ -715,6 +716,7 @@ jobs:
           "$venue" config-selftest
           "$venue" app-id-selftest
           "$venue" log-folder-selftest
+          "$venue" older-folders-selftest
           "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
