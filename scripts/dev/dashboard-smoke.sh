@@ -6,12 +6,14 @@
 #   a. headers: the dashboard (/) and the webhook guide (/help/notify) with
 #      their Content-Security-Policy, X-Content-Type-Options,
 #      Referrer-Policy, X-Frame-Options, Cross-Origin-Opener-Policy and
-#      Cache-Control: no-cache; the CSS and JS they name, by content hash,
-#      with their types and immutable caching; a wrong hash and an unknown
-#      name are 404; a JSON route, a download, an error and a venue
-#      endpoint with nosniff and the CSP that allows nothing, an image with
-#      the one that lets the browser's own viewer show it; an OAuth page
-#      keeps its own (nonce) policy
+#      Cache-Control: no-cache; the CSS, JS and shared SVG icon they name,
+#      by content hash, with their types and immutable caching; a wrong hash,
+#      an unknown name and /favicon.ico are 404; a JSON route, a download,
+#      an error and a venue endpoint with nosniff and the CSP that allows
+#      nothing, an image with the one that lets the browser's own viewer
+#      show it; an OAuth page names the same icon and keeps its own (nonce)
+#      policy with img-src 'self'; the icon needs no cookie and gets the CSP
+#      that allows nothing
 #   b. headless Chrome (dashboard/run.mjs): the page loads and logs in with
 #      an operator token, then the wall, the app's detail view (thumbnail,
 #      time slider, status image, graph, CPU in the stats line and its
@@ -172,9 +174,12 @@ asset() {  # $1 = path, $2 = content type
     check "$1: hash in the path is the content's" is "$sum" "$want"
 }
 page_headers /help/notify
+check "/help/notify names its icon" grep -qE '<link rel="icon" type="image/svg\+xml" href="/assets/favicon\.[0-9a-f]{16}\.svg">' "$T/body"
+ICON=$(grep -oE '/assets/favicon\.[0-9a-f]{16}\.svg' "$T/body" | head -1)
 check "/help/notify names its stylesheet" grep -qE 'href="/assets/notify-help\.[0-9a-f]{16}\.css"' "$T/body"
 NOTIFY_CSS=$(grep -oE '/assets/notify-help\.[0-9a-f]{16}\.css' "$T/body" | head -1)
 page_headers /
+check "/ names the same icon" grep -qF "<link rel=\"icon\" type=\"image/svg+xml\" href=\"$ICON\">" "$T/body"
 CSS=$(grep -oE '/assets/dashboard\.[0-9a-f]{16}\.css' "$T/body" | head -1)
 JS=$(grep -oE '/assets/dashboard\.[0-9a-f]{16}\.js' "$T/body" | head -1)
 check "/ names its CSS and JS" test -n "$CSS" -a -n "$JS"
@@ -182,6 +187,9 @@ check "/ has no {{asset:...}} left" bash -c "! grep -q '{{asset:' '$T/body'"
 asset "$CSS" "text/css; charset=utf-8"
 asset "$JS" "text/javascript; charset=utf-8"
 asset "$NOTIFY_CSS" "text/css; charset=utf-8"
+asset "$ICON" "image/svg+xml"
+req "$URL/favicon.ico"
+check "/favicon.ico: 404" is "$CODE" 404
 req "$URL/assets/dashboard.0000000000000000.js"
 check "a wrong hash: 404" is "$CODE" 404
 req "$URL/assets/e2e.js"
@@ -239,6 +247,7 @@ not_page "image (/api/thumb)" 200 image/jpeg -b "$T/jar" "$URL/api/thumb/$APP"
 not_page "download (/api/logdownload)" 200 application/zip -b "$T/jar" "$URL/api/logdownload/$APP?range=today"
 not_page "not signed in (/api/apps)" 401 text/plain "$URL/api/apps"
 not_page "an asset" 200 "text/css; charset=utf-8" "$URL$CSS"
+not_page "the icon without a cookie" 200 "image/svg+xml" "$URL$ICON"
 req "$URL/nope"
 check "an unknown path: 404 with the CSP that allows nothing and nosniff" \
     is "$CODE|$(hval content-security-policy)|$(hval x-content-type-options)" "404|$NONE_CSP|nosniff"
@@ -250,6 +259,8 @@ not_page "a venue endpoint (/api/v/<app>/control)" 200 application/json \
 req -H "Host: localhost:$PORT" "$URL/oauth/authorize"
 check "an OAuth page: its own nonce CSP, once, and nosniff once" \
     is "$(hval content-security-policy | grep -c "script-src 'nonce-")|$(hcount content-security-policy)|$(hcount x-content-type-options)" "1|1|1"
+check "an OAuth page: names the same icon" grep -qF "<link rel=\"icon\" type=\"image/svg+xml\" href=\"$ICON\">" "$T/body"
+check "an OAuth page: CSP allows its icon" is "$(hval content-security-policy | grep -c "img-src 'self';")" 1
 
 echo "== b. browser"
 CHROME=${CHROME:-}

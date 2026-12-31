@@ -1,4 +1,5 @@
 #include "OAuth.h"
+#include "DashboardFiles.h"
 #include "LogThrottle.h"
 #include "HttpAuth.h"
 #include "FileStamp.h"
@@ -724,6 +725,7 @@ const char* kPageHead = R"HTML(<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect an AI client - AnchorBolt</title>
+@ICON@
 <style nonce="@NONCE@">
   /* The dashboard's look (server/dashboard/dashboard.css): one monospace face,
      square corners, a dusk ground; a thing to press is a filled key. */
@@ -859,7 +861,11 @@ document.getElementById('other').addEventListener('click', async () => {
 
 void replyPage(httplib::Response& res, int status, const string& body) {
     string nonce = secret::mint().substr(0, 32);
-    string html = kPageHead + body + kPageTail;
+    string html = kPageHead;
+    const string iconMark = "@ICON@\n";
+    const string icon = dashboard::iconLink();
+    html.replace(html.find(iconMark), iconMark.size(), icon.empty() ? "" : icon + "\n");
+    html += body + kPageTail;
     // Request values are escaped, and '@' cannot appear in this marker's place
     // by accident: only the page's own two tags carry it.
     const string mark = "nonce=\"@NONCE@\"";
@@ -868,7 +874,7 @@ void replyPage(httplib::Response& res, int status, const string& body) {
     res.status = status;
     res.set_header("X-Frame-Options", "DENY");
     res.set_header("Content-Security-Policy",
-                   "default-src 'none'; connect-src 'self'; style-src 'nonce-" + nonce +
+                   "default-src 'none'; img-src 'self'; connect-src 'self'; style-src 'nonce-" + nonce +
                    "'; script-src 'nonce-" + nonce +
                    "'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     res.set_header("Referrer-Policy", "no-referrer");

@@ -734,17 +734,18 @@ httplib) on one port. It answers:
 - **Command bridge**: `POST /api/command/<id>` queues a command for the app
   and blocks on its result; `POST /api/input/<id>` queues live-view input and
   returns at once.
-- **The dashboard** at `/` — one HTML page, its CSS and its script, all from
+- **The dashboard** at `/` — one HTML page, its CSS, script and icon, all from
   this server and nothing from anywhere else. The files are in
-  `server/dashboard/` (`index.html`, `dashboard.css`, `dashboard.js`, and
-  `notify-help.html` / `notify-help.css` for the webhook guide at
+  `server/dashboard/` (`index.html`, `dashboard.css`, `dashboard.js`,
+  `favicon.svg`, and `notify-help.html` / `notify-help.css` for the webhook guide at
   `/help/notify`); the build embeds them in the binary
   (`server/embed-dashboard.cmake`), so `anchorbolt-server` still needs no files
-  beside it. The CSS and JS are served at `/assets/<name>.<hash>.<ext>`, the
+  beside it. The CSS, JS and icon are served at `/assets/<name>.<hash>.<ext>`, the
   hash being the first 16 hex digits of the file's SHA-256: a browser may keep
   them for a year (`Cache-Control: immutable`), and a new build names new
-  ones. The pages themselves are `no-cache`. A wrong or unknown asset name is
-  404. None of these need a login: the page shows its own login when the API
+  ones. The icon is shared by every HTML page, including OAuth and OIDC.
+  The dashboard and guide themselves are `no-cache`. A wrong or unknown asset
+  name is 404. None of these need a login: the page shows its own login when the API
   answers 401. After an upgrade, a page loaded just before the restart may ask
   for assets the new binary no longer has (404); a reload fixes it.
 
@@ -768,8 +769,8 @@ a tool call returns in the tool console (the Screenshot button downloads a
 frames come over `fetch()` from this server (`connect-src 'self'`). With the
 policy come `Cross-Origin-Opener-Policy: same-origin`, `Referrer-Policy:
 no-referrer` and `X-Frame-Options: DENY`. Every other reply (JSON, the live
-stream, downloads, the CSS and JS, errors) gets `default-src 'none';
-frame-ancestors 'none'`; an image (`image/jpeg`, the one type served) gets
+stream, downloads, the CSS, JS and SVG icon, errors) gets `default-src 'none';
+frame-ancestors 'none'`; a JPEG image (`image/jpeg`) gets
 `default-src 'none'; img-src 'self';
 style-src 'unsafe-inline'; frame-ancestors 'none'`, so that the browser's own
 viewer, which styles itself inline, works when one is opened in a tab of its
@@ -1798,7 +1799,7 @@ state cookies are refused. Both routes refuse a `Sec-Fetch-Dest` other than
 for prefetch refusals. Both routes refuse requests whose `Sec-Purpose` or
 `Purpose` contains `prefetch` with 403, leaving the state cookie intact.
 Login sets the state cookie only on the 302 after successful discovery.
-OIDC pages use CSP `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'`.
+OIDC pages use CSP `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'`.
 Only standard OAuth/OIDC error codes from the callback or token endpoint are logged.
 
 Discovery must report the exact configured issuer and HTTPS authorization and
