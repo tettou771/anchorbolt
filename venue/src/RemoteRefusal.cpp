@@ -784,7 +784,7 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
         cout << "SKIP 6 consoleToUtf8 (CP932 table is unavailable)" << endl;
         skipped += 6;
     }
-    if (IsValidCodePage(932) && GetOEMCP() == 932) {
+    if (IsValidCodePage(932) && sysutil::consoleCodePage() == 932) {
         string long932 = "x", longUtf8 = "x";
         for (int i = 0; i < 2501; ++i) { long932 += "\x83\x65"; longUtf8 += "\xe3\x83\x86"; }
         write(output, sjis + "\r\n" + utf8 + "\r\n" + long932 + "\r\n");
@@ -798,8 +798,8 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
         skipped += 2;
     }
 #else
-    cout << "SKIP 9 consoleToUtf8 and runStep Windows line cases (Windows only)" << endl;
-    skipped += 9;
+    cout << "SKIP 10 consoleToUtf8 and runStep Windows line cases (Windows only)" << endl;
+    skipped += 10;
 #endif
     fs::path marker = dir / "marker", ready = dir / "ready";
     lines.clear();
@@ -808,8 +808,8 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
            !fs::exists(marker) && lines.empty());
 #ifdef _WIN32
     if (!sysutil::haveTool("powershell.exe")) {
-        cout << "SKIP 9 runStep children (PowerShell is not installed), SIGTERM, own groups, stdin, NUL and closed pipe (POSIX only)" << endl;
-        return skipped + 9;
+        cout << "SKIP 10 runStep children (PowerShell is not installed), SIGTERM, own groups, stdin, NUL and closed pipe (POSIX only)" << endl;
+        return skipped + 10;
     }
     fs::path child = dir / fs::u8path("step child \xc3\xa9.cmd");
     write(child, "@echo off\r\nset \"step_dir=%~dp0\"\r\n"
@@ -818,7 +818,7 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
                  "[IO.File]::WriteAllText($env:step_dir + 'marker', 'marker')\"\r\n");
     string launch = "start \"\" /b cmd.exe /d /s /c \"" + quoted(child) + "\"";
     string silent = launch + " & exit /b 0";
-    string leftover = launch + " <nul >nul 2>&1 & exit /b 0";
+    string leftover = "echo before&" + launch + " <nul >nul 2>&1 & exit /b 0";
 #else
     fs::path child = dir / "child.sh";
     string body = "echo ready > " + quoted(ready) + "; sleep 1; echo marker > " + quoted(marker) + "\n";
@@ -847,6 +847,9 @@ static int stepSelftest(const fs::path& root, const function<void(const string&,
     while (!fs::exists(marker) && !timeout()) this_thread::sleep_for(chrono::milliseconds(20));
     expect("runStep finished shell leaves redirected child alive", result.end == StepResult::Exited &&
            result.code == 0 && returnedBeforeChild && fs::exists(marker));
+#ifdef _WIN32
+    expect("runStep finished shell output before redirected child is complete", lines == vector<string>{"before"});
+#endif
 #ifndef _WIN32
     fs::remove(ready);
     fs::remove(marker);

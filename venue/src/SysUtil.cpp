@@ -40,10 +40,16 @@ bool toUtf8(const wstring& in, string& out) {
     return WideCharToMultiByte(CP_UTF8, 0, in.data(), (int)in.size(), out.data(), n, nullptr, nullptr) == n;
 }
 
+unsigned consoleCodePage() {
+    DWORD value = 0;
+    return GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTCODEPAGE | LOCALE_RETURN_NUMBER,
+                           reinterpret_cast<LPWSTR>(&value), sizeof(value) / sizeof(wchar_t)) ? value : GetOEMCP();
+}
+
 string consoleToUtf8(const string& text, unsigned codePage) {
     if (msgtext::validUtf8(text)) return text;
-    // GetOEMCP: start sets its console to UTF-8; GetConsoleOutputCP returns 0 without a console.
-    if (!codePage) codePage = GetOEMCP();
+    // Use the system locale's OEM code page; the manifest makes GetOEMCP return UTF-8.
+    if (!codePage) codePage = consoleCodePage();
     int n = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, text.data(), (int)text.size(), nullptr, 0);
     if (n <= 0) return text;
     wstring wide(n, L'\0');
@@ -460,14 +466,18 @@ StepResult runStep(const string& cmd, const function<bool()>& stop,
         emit();
         return {StepResult::Exited, haveCode ? (int)code : -1};
     };
-    bool eof = false;
+    bool eof = false, shellEnded = false;
+    chrono::steady_clock::time_point quietSince;
     for (;;) {
         char buf[4096];
         DWORD bytes = 0, n = 0;
         if (!eof && !PeekNamedPipe(rd, nullptr, 0, nullptr, &bytes, nullptr)) eof = true;
         if (bytes && !ReadFile(rd, buf, min<DWORD>(bytes, sizeof(buf)), &n, nullptr)) eof = true;
-        bool shellEnded = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
-        if (shellEnded && eof) return finish();
+        auto now = chrono::steady_clock::now();
+        if (!shellEnded || n) quietSince = now;
+        shellEnded = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+        // A redirected child can inherit the pipe; finish after 500 ms without output once the shell ends.
+        if (shellEnded && (eof || now - quietSince >= chrono::milliseconds(500))) return finish();
         if (stop()) { bool left = end(); ended = true; return {StepResult::Stopped, -1, left}; }
         if (n) output(buf, n);
         else Sleep(20);
