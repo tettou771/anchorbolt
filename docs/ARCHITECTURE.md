@@ -1293,7 +1293,7 @@ stateDiagram-v2
     [*] --> failed: Roll back
     failed --> pulling: next Update
     failed --> building: next Update,<br/>custom update
-    checking --> [*]: cut off, then<br/>the new binary runs
+    checking --> [*]: cut off, then<br/>the new binary is started
 ```
 
 | cut off | phase in the file | what the next `start` does |

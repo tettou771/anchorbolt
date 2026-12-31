@@ -212,11 +212,11 @@ protected API, `/mcp` and share creation answer 401 until an operator is created
 with the command in the server log. No restart is needed; paste the resulting
 token into the page.
 
-After 0.17.0, on Linux and macOS, the steps of a remote update run in a session of their
+From 0.18.0, on Linux and macOS, the steps of a remote update run in a session of their
 own with an empty input: a custom `update` step can no longer ask for a password or a
 passphrase at the terminal of `anchorbolt start`.
 
-After 0.17.0 a remote update stops the app before the build (before, it kept running until
+From 0.18.0 a remote update stops the app before the build (up to 0.17.0 it kept running until
 the build had succeeded): the screen is empty during the build. By default there is no
 time limit: a step that never ends keeps the app down until someone presses Restart, which ends
 the update. To end it by itself, set `updateTimeout` (in seconds) in `anchorbolt.json`. Set it
