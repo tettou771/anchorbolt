@@ -899,8 +899,8 @@ document.getElementById('dRestart').addEventListener('click', async () => {
 
 document.getElementById('dUpdate').addEventListener('click', async () => {
   if (!detailId || !confirm('Update "' + detailId + '"?\n\nRuns the update pipeline on the venue machine ' +
-      '(default: git pull → trusscli update → trusscli build --release --yes) while the app keeps running, ' +
-      'then restarts only if the build succeeds. Progress streams into the log below.')) return;
+      '(default: git pull → trusscli update → trusscli build --release --yes). ' +
+      'The app is stopped while it builds and starts again afterwards, also when the build fails. Progress streams into the log below.')) return;
   const btn = document.getElementById('dUpdate');
   btn.disabled = true;
   showResult(await sendCommand(detailId, { action: 'update' }));

@@ -41,7 +41,8 @@
 #      restores commands after the first heartbeat. Adds about 1–2 minutes.
 #   6. Refusal records, lost settings, other live apps, edited entries,
 #      updates that change config, and accepted reboots that do not stop start.
-#      An update and a rollback while the app is a running executable.
+#      Updates stop the app for builds, keep heartbeats and logs flowing, and
+#      start it again on success or failure; rollback permits the next link.
 #      Update/reboot children receive neither token; only the app gets its MCP
 #      token, including with --no-disk, and start's requests authenticate with it.
 #   7. A reboot command that hangs is ended; one that is not permitted says so.
@@ -1440,7 +1441,7 @@ cat > "$T/app/silent-step" <<'STEP'
 #!/bin/sh
 printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
 case "${1:-}" in
-    removed|gaveup) rm -f mcpapp || exit 1 ;;
+    removed) rm -f mcpapp || exit 1 ;;
     replaced|together|owngroup) rm -f mcpapp && printf 'cut off\n' > mcpapp || exit 1 ;;
 esac
 sleep 25 &
@@ -1462,7 +1463,7 @@ silent_cut_received() {
     curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$SILENT_LOG_AFTER" |
         jq -e '.lines | any(.text | contains("[update] stopped: start is ending; the step was ended"))' >/dev/null
 }
-for scenario in up frozen removed replaced together gaveup owngroup; do
+for scenario in up frozen removed replaced together owngroup; do
     step="exec ./silent-step $scenario"
     if [ "$scenario" = owngroup ]; then
         if command -v timeout >/dev/null 2>&1; then step="timeout 60 ./silent-step owngroup"
@@ -1490,16 +1491,13 @@ for scenario in up frozen removed replaced together gaveup owngroup; do
     if [ "$scenario" = frozen ]; then kill -STOP "$SERVE_PID"; sleep 4; fi
     if [ "$scenario" = together ]; then
         kill -TERM "$STEP_PID" "$STEP_CHILD_PID" "$START_PID"
-    elif [ "$scenario" = gaveup ]; then
-        kill -TERM "$(app_pid)"   # start cannot run the removed binary and ends by itself
     else
         kill -TERM "$START_PID"
     fi
     # A frozen server holds the stop up for its bound of 4 s.
     check "6f2. $scenario: start ends within 8 seconds" ab_wait_pid "$START_PID" 8
     ab_wait_or_fail "$START_PID" 40; wait "$START_PID"; status=$?; START_PID=
-    want=0; [ "$scenario" != gaveup ] || want=1
-    check "6f2. $scenario: with status $want" [ "$status" = "$want" ]
+    check "6f2. $scenario: with status 0" [ "$status" = 0 ]
     check "6f2. $scenario: the step is gone" ab_wait_pid "$STEP_PID" 3
     check "6f2. $scenario: its child is gone" ab_wait_pid "$STEP_CHILD_PID" 3
     [ "$scenario" != frozen ] || kill -CONT "$SERVE_PID"
@@ -1540,8 +1538,7 @@ for scenario in removed replaced untouched; do
         check "6f3. $scenario: the log says that the binary was put back" ab_wait_until 10 silent_log '[update] the previous binary was put back'
     fi
     check "6f3. $scenario: the binary is the old one" cmp -s "$T/before-silent-step" "$VENUE_APP"
-    kill -TERM "$old"
-    check "6f3. $scenario: the app starts again after it ended" wait_app "$old"
+    check "6f3. $scenario: the app starts again after the failed step" wait_app "$old"
     [ "$scenario" != untouched ] ||
         check "6f3. untouched: nothing was put back" [ "$(silent_log 'was put back' && echo yes)" = "" ]
     stop_venue
@@ -1736,7 +1733,7 @@ PYCLEAN
         check "6h. rollback $round log reaches server" ab_wait_until 20 rollback_log \
             '[update] manual rollback: previous binary restored; restarting' "$round"
         check "6h. rollback $round restart reaches server event list" ab_wait_until 20 rollback_event restart \
-            'remote restart requested' "$((round + 1))"
+            'remote restart requested' "$round"
     done
     # Same binary format and launch arguments, but the trailer makes the new
     # bash exit before starting its child or answering health.
@@ -1833,7 +1830,7 @@ INSTALLFIRST
              ([.alerts[] | select(.event == "down")] | length) == $down' >/dev/null
     }
     first_action() {  # old pid, seconds from the next pid appearing, action
-        ab_wait_until 12 first_pid_changed "$1" || return 1
+        ab_wait_until 17 first_pid_changed "$1" || return 1
         app_pid > "$ROLL_PROJECT/new-pid"
         sleep "$2"
         cmd "{\"action\":\"$3\"}" > "$ROLL_PROJECT/action-reply"
@@ -1855,8 +1852,8 @@ INSTALLFIRST
         check "6h2. missing/$next old process still runs" kill -0 "$old"
         r=$(cmd '{"action":"update"}')
         check "6h2. missing/$next update accepted" jq -e '.ok == true' <<<"$r"
-        check "6h2. missing/$next update runs its step" ab_wait_until 3 test -e "$ROLL_PROJECT/step-ran"
-        check "6h2. missing/$next binary comes back" ab_wait_until 3 test -x "$VENUE_APP"
+        check "6h2. missing/$next update runs its step" ab_wait_until 10 test -e "$ROLL_PROJECT/step-ran"
+        check "6h2. missing/$next binary comes back" ab_wait_until 10 test -x "$VENUE_APP"
         if [ "$next" = good ]; then
             check "6h2. missing/good verified" ab_wait_until 12 rollback_event update 'update verified:' 1
             check "6h2. missing/good new binary healthy" ab_wait_until 8 rollback_healthy
@@ -1887,7 +1884,7 @@ INSTALLFIRST
         old=$(app_pid)
         r=$(cmd '{"action":"update"}')
         check "6h2. $broken update accepted" jq -e '.ok == true' <<<"$r"
-        check "6h2. $broken rolls back" ab_wait_until 12 rollback_event update 'rolling back:' 1
+        check "6h2. $broken rolls back" ab_wait_until 17 rollback_event update 'rolling back:' 1
         check "6h2. $broken start stays up" kill -0 "$START_PID"
         check "6h2. $broken old binary has a new pid" ab_wait_until 8 first_pid_changed "$old"
         check "6h2. $broken old binary answers health" ab_wait_until 8 rollback_healthy
@@ -2023,7 +2020,7 @@ WEBHOOK
         check "6h2. backup failure logged once" [ "$(first_log_count "$failure")" = 1 ]
         r=$(cmd '{"action":"update"}')
         check "6h2. writable directory accepts later update" jq -e '.ok == true' <<<"$r"
-        check "6h2. later update runs its step" ab_wait_until 3 test -e "$ROLL_PROJECT/step-ran"
+        check "6h2. later update runs its step" ab_wait_until 10 test -e "$ROLL_PROJECT/step-ran"
         check "6h2. later update verified" ab_wait_until 12 rollback_event update 'update verified:' 1
         stop_venue
         check "6h2. exactly one backup failure alert, no note" jq -e --arg text "$failure" \
@@ -2095,6 +2092,7 @@ chmod u+w bin
 rm -f bin/app
 cp second-app bin/app
 chmod +x bin/app
+[ ! -e fail-second ] || exit 1
 INSTALLSECOND
     chmod +x "$ROLL_PROJECT/install-first"
     WAIT_BEGIN='[update] waiting for the first-run check of the last update'
@@ -2118,7 +2116,7 @@ INSTALLSECOND
         old=$(app_pid)
         r=$(cmd '{"action":"update"}')
         check "6h2. first update accepted" jq -e '.ok == true' <<<"$r"
-        check "6h2. first new binary starts" ab_wait_until 8 first_pid_changed "$old"
+        check "6h2. first new binary starts" ab_wait_until 12 first_pid_changed "$old"
         second_ask
     }
     second_order() {  # result text precedes wait end, then the second pipeline and its step
@@ -2136,7 +2134,7 @@ except (StopIteration, AssertionError):
 ' "$1" "$WAIT_BEGIN" "$WAIT_END"
     }
     second_finished() {  # expected previous checksum, verified event count
-        check "6h2. second update verified" ab_wait_until 15 rollback_event update 'update verified:' "$2"
+        check "6h2. second update verified" ab_wait_until 20 rollback_event update 'update verified:' "$2"
         check "6h2. second binary runs healthy" ab_wait_until 8 rollback_healthy
         check "6h2. second binary checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_SECOND_SUM" ]
         check "6h2. previous binary checksum" [ "$(rollback_sum "$VENUE_APP.prev")" = "$1" ]
@@ -2201,7 +2199,7 @@ except (StopIteration, AssertionError):
     check "6h2. failed reboot preserves check before second steps" second_order 'update verified:'
     stop_venue
 
-    for bound in restarts time time-exit; do
+    for bound in restarts time time-exit time-fail; do
         if [ "$bound" = restarts ]; then
             second_reset none "$T/reboot-fail" 20
             wait_text='the update went on without a new backup: the first-run check of the last update was still open after 3 restarts'
@@ -2210,6 +2208,7 @@ except (StopIteration, AssertionError):
             wait_text='the update went on without a new backup: the first-run check of the last update was still open after 3 seconds'
         fi
         if [ "$bound" = time-exit ]; then cp "$ROLL_PROJECT/bad-app" "$ROLL_PROJECT/second-app"; fi
+        if [ "$bound" = time-fail ]; then touch "$ROLL_PROJECT/fail-second"; fi
         second_during_check
         if [ "$bound" = restarts ]; then
             for handoff in 1 2 3; do
@@ -2217,7 +2216,7 @@ except (StopIteration, AssertionError):
                 r=$(cmd '{"action":"reboot"}')
                 check "6h2. bounded wait reboot $handoff fails" jq -e \
                     '.ok == false and (.error | startswith("reboot failed:"))' <<<"$r"
-                check "6h2. bounded wait reboot $handoff starts app again" ab_wait_until 8 first_pid_changed "$old"
+                check "6h2. bounded wait reboot $handoff starts app again" ab_wait_until 12 first_pid_changed "$old"
                 if [ "$handoff" != 3 ]; then
                     check "6h2. bounded wait after $handoff restarts runs no step" test ! -e "$ROLL_PROJECT/second-step"
                 fi
@@ -2230,6 +2229,12 @@ except (StopIteration, AssertionError):
             check "6h2. bounded update keeps first old backup" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
             check "6h2. bounded update restored binary healthy" ab_wait_until 8 rollback_healthy
             first_exe "6h2. bounded update process runs restored binary"
+        elif [ "$bound" = time-fail ]; then
+            put_back() { [ "$(first_log_count '[update] the previous binary was put back')" = 1 ]; }
+            check "6h2. bounded update that fails puts the backup back" ab_wait_until 12 put_back
+            rm -f "$ROLL_PROJECT/fail-second"
+            check "6h2. bounded failed update restores first old binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+            check "6h2. bounded failed update old binary healthy" ab_wait_until 12 rollback_healthy
         else
             second_finished "$ROLL_OLD_SUM" 1
         fi
@@ -2243,6 +2248,8 @@ except (StopIteration, AssertionError):
              length == 1 and .[0].event == "note" and .[0].text == $text' <<<"$(rollback_events)"
         if [ "$bound" = time-exit ]; then
             check "6h2. bounded failed update never verified" first_events_exact 'update verified:' 0 1 0
+        elif [ "$bound" = time-fail ]; then
+            check "6h2. the put back binary has no first-run check" first_events_exact 'update verified:' 0 0 0
         fi
     done
 
@@ -2251,7 +2258,7 @@ except (StopIteration, AssertionError):
     cp "$ROLL_PROJECT/old-app" "$VENUE_APP.prev"
     rm "$VENUE_APP"
     second_during_check
-    check "6h2. bounded wait without a backup: no rollback" ab_wait_until 15 rollback_event alert "$no_backup" 1
+    check "6h2. bounded wait without a backup: no rollback" ab_wait_until 20 rollback_event alert "$no_backup" 1
     check "6h2. bounded wait without a backup keeps the new binary" \
         [ "$(rollback_sum "$VENUE_APP")" = "$(rollback_sum "$ROLL_PROJECT/bad-app")" ]
     check "6h2. bounded wait without a backup leaves the older prev" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
@@ -2286,7 +2293,7 @@ except (StopIteration, AssertionError):
         echo readonly > "$ROLL_PROJECT/install-mode"
         r=$(cmd '{"action":"update"}')
         check "6h2. read-only update accepted" jq -e '.ok == true' <<<"$r"
-        check "6h2. restore fails before next update" ab_wait_until 12 rollback_event update 'rollback FAILED:' 1
+        check "6h2. restore fails before next update" ab_wait_until 17 rollback_event update 'rollback FAILED:' 1
         r=$(cmd '{"action":"update"}')
         check "6h2. update after failed restore accepted without waiting" jq -e \
             '.ok == true and (.result.message | contains("it waits") | not)' <<<"$r"
@@ -2339,19 +2346,48 @@ else
 #!/bin/sh
 set -eu
 printf '%s\n' "$*" >> trusscli-ran
+if [ "$1" = update ]; then
+    if kill -0 "$(cat "$APP_PIDFILE")" 2>/dev/null; then echo alive; else echo gone; fi > update-app-state
+fi
 if [ "$1" = build ] && [ -e "$FAIL_BUILD" ]; then touch "$HIDE_COMMIT"; exit 1; fi
 if [ "$1" = build ]; then
-    rm -f bin/app
-    cp next-app bin/app
-    chmod +x bin/app
+    if [ -e "$INCREMENTAL_BUILD" ]; then
+        if [ ! -e object ] || [ revision -nt object ]; then cp next-app object; fi
+        if [ ! -e bin/app ] || [ object -nt bin/app ]; then
+            rm -f bin/app
+            cp object bin/app
+            chmod +x bin/app
+            echo linked >> linked
+        fi
+    else
+        rm -f bin/app
+        cp next-app bin/app
+        chmod +x bin/app
+    fi
     touch build-ran
 fi
 DEFAULTCLI
-    # The real git, but the commit cannot be looked up while the file is there.
-    printf '#!/bin/sh\ncase " $* " in *" rev-parse "*) [ ! -e "$HIDE_COMMIT" ] || exit 1 ;; esac\nexec "%s" "$@"\n' \
-        "$(command -v git)" > "$T/default-tools/git"
+    # Hold only pull; hide rev-parse while the failed-build marker is there.
+    cat > "$T/default-tools/git" <<'DEFAULTGIT'
+#!/bin/sh
+case " $* " in
+    *" rev-parse "*) [ ! -e "$HIDE_COMMIT" ] || exit 1 ;;
+    *" pull "*)
+        if [ -e "$WAIT_PULL" ]; then
+            touch pull-waiting
+            left=60
+            while [ -e "$WAIT_PULL" ]; do
+                [ "$left" -gt 0 ] || exit 1
+                sleep 1
+                left=$((left - 1))
+            done
+        fi ;;
+esac
+DEFAULTGIT
+    printf 'exec "%s" "$@"\n' "$(command -v git)" >> "$T/default-tools/git"
     chmod +x "$T/default-tools/trusscli" "$T/default-tools/git"
     export FAIL_BUILD=$T/fail-build HIDE_COMMIT=$T/hide-commit
+    export WAIT_PULL=$T/wait-pull INCREMENTAL_BUILD=$T/incremental-build
     jq -n --arg wrapper "$ROLL_PROJECT/run-child" --arg fake "$T/app/mcpapp" \
         --arg project "$ROLL_PROJECT" \
         '{args:["--noprofile","--norc",$wrapper,$fake,$project]}' > "$ROLL_PROJECT/anchorbolt.json"
@@ -2380,9 +2416,18 @@ DEFAULTCLI
     check "6h2. rollback after unchanged default healthy" ab_wait_until 8 rollback_healthy
 
     check "6h2. default remote advances" default_advance newer
+    old=$(app_pid)
+    touch "$WAIT_PULL"
     r=$(cmd '{"action":"update"}')
     check "6h2. changed default update accepted" jq -e '.ok == true' <<<"$r"
-    check "6h2. changed default runs build" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. default pull waits" ab_wait_until 10 test -e "$ROLL_PROJECT/pull-waiting"
+    check "6h2. default pull keeps pid" [ "$(app_pid)" = "$old" ]
+    check "6h2. default pull keeps app healthy" rollback_healthy
+    check "6h2. default pull runs no trusscli yet" test ! -e "$ROLL_PROJECT/trusscli-ran"
+    rm -f "$WAIT_PULL"
+    check "6h2. changed default runs build" ab_wait_until 12 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. default first trusscli step is update" [ "$(head -n 1 "$ROLL_PROJECT/trusscli-ran")" = update ]
+    check "6h2. default trusscli update finds old pid gone" [ "$(cat "$ROLL_PROJECT/update-app-state")" = gone ]
     check "6h2. changed default verified" ab_wait_until 15 rollback_event update 'update verified:' 1
     check "6h2. changed default installs binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
     check "6h2. changed default keeps preceding binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_OLD_SUM" ]
@@ -2397,7 +2442,7 @@ DEFAULTCLI
     old=$(app_pid)
     r=$(cmd '{"action":"update"}')
     check "6h2. default commit failure follows accepted answer" jq -e '.ok == true' <<<"$r"
-    check "6h2. default commit failure alert delivered" ab_wait_until 8 rollback_event alert 'update stopped:' 1
+    check "6h2. default commit failure alert delivered" ab_wait_until 12 rollback_event alert 'update stopped:' 1
     failure=$(rollback_events | jq -r '.alerts[] | select(.event == "alert" and (.text | startswith("update stopped:"))) | .text')
     check "6h2. default commit failure text and exactly one alert, no note" jq -e \
         '([.alerts[] | select(.text | startswith("update stopped:"))]) as $events |
@@ -2410,13 +2455,14 @@ DEFAULTCLI
     check "6h2. default commit failure runs no trusscli step" test ! -e "$ROLL_PROJECT/trusscli-ran"
     check "6h2. default commit failure keeps binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
     check "6h2. default commit failure keeps older prev" [ "$(rollback_sum "$VENUE_APP.prev/older")" = "$ROLL_OLD_SUM" ]
-    check "6h2. default commit failure keeps pid" [ "$(app_pid)" = "$old" ]
+    check "6h2. default commit failure restarts app" ab_wait_until 12 first_pid_changed "$old"
+    check "6h2. default commit failure healthy again" ab_wait_until 8 rollback_healthy
     check "6h2. default commit failure drops stage" ab_wait_until 3 test ! -e "$VENUE_APP.prev.new"
     rm "$VENUE_APP.prev/older"
     rmdir "$VENUE_APP.prev"
     r=$(cmd '{"action":"update"}')
     check "6h2. default retry on same commit accepted" jq -e '.ok == true' <<<"$r"
-    check "6h2. default retry on same commit builds" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. default retry on same commit builds" ab_wait_until 12 test -e "$ROLL_PROJECT/build-ran"
     check "6h2. default retry on same commit verified" ab_wait_until 15 rollback_event update 'update verified:' 2
     check "6h2. default retry installs binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
     check "6h2. default retry keeps preceding binary" [ "$(rollback_sum "$VENUE_APP.prev")" = "$ROLL_NEW_SUM" ]
@@ -2432,7 +2478,7 @@ DEFAULTCLI
     check "6h2. default rollback restarts" ab_wait_until 8 first_pid_changed "$old"
     check "6h2. default rollback restores binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
     r=$(cmd '{"action":"update"}')
-    check "6h2. update after a rollback builds with nothing new" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. update after a rollback builds with nothing new" ab_wait_until 12 test -e "$ROLL_PROJECT/build-ran"
     check "6h2. update after a rollback verified" ab_wait_until 15 rollback_event update 'update verified:' 3
     check "6h2. update after a rollback runs the project's binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
     check "6h2. update after a rollback says why" [ "$(first_log_count "$AGAIN")" = 1 ]
@@ -2441,7 +2487,7 @@ DEFAULTCLI
     for round in 1 2; do
         rm -f "$ROLL_PROJECT/build-ran"
         r=$(cmd '{"action":"update"}')
-        check "6h2. bad default update $round builds" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+        check "6h2. bad default update $round builds" ab_wait_until 12 test -e "$ROLL_PROJECT/build-ran"
         check "6h2. bad default update $round rolls back" ab_wait_until 12 rollback_event update "$EXITED_EARLY" "$round"
         check "6h2. bad default update $round restores binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
         check "6h2. bad default update $round old binary healthy" ab_wait_until 8 rollback_healthy
@@ -2463,18 +2509,181 @@ DEFAULTCLI
     : > "$FAIL_BUILD"
     r=$(cmd '{"action":"update"}')
     default_failed() { [ "$(first_log_count '[update] update FAILED (exit 1): trusscli build')" = 1 ]; }
-    check "6h2. failing default build fails" ab_wait_until 10 default_failed
+    check "6h2. failing default build fails" ab_wait_until 12 default_failed
     check "6h2. the commit was hidden when it failed" test -e "$HIDE_COMMIT"
     sleep 1
     rm -f "$FAIL_BUILD" "$HIDE_COMMIT"
     FAILED_AGAIN='but the last update failed: building again'
     again_before=$(first_log_count "$FAILED_AGAIN")
     r=$(cmd '{"action":"update"}')
-    check "6h2. update after a failed one builds with nothing new" ab_wait_until 8 test -e "$ROLL_PROJECT/build-ran"
+    check "6h2. update after a failed one builds with nothing new" ab_wait_until 12 test -e "$ROLL_PROJECT/build-ran"
     check "6h2. it says why" [ "$(first_log_count "$FAILED_AGAIN")" = "$((again_before + 1))" ]
     check "6h2. update after a failed one verified" ab_wait_until 15 rollback_event update 'update verified:' 5
+
+    log "6h2. put back, then Update builds and links again"
+    touch "$INCREMENTAL_BUILD"
+    cp "$ROLL_PROJECT/next-app" "$ROLL_PROJECT/object"
+    touch -t 202001010000 "$ROLL_PROJECT/revision"
+    touch -t 202001010001 "$ROLL_PROJECT/object"
+    touch -t 202001010002 "$VENUE_APP"
+    : > "$ROLL_PROJECT/linked"
+    check "6h2. incremental build is up to date" \
+        sh -c 'cd "$1" && "$2" build' sh "$ROLL_PROJECT" "$T/default-tools/trusscli"
+    check "6h2. up-to-date build does not link" [ "$(wc -l < "$ROLL_PROJECT/linked")" -eq 0 ]
+    cp "$DEFAULT_SOURCE/bad-app" "$ROLL_PROJECT/next-app"
+    check "6h2. incremental remote advances to a bad binary" default_advance incremental-bad
+    for round in 1 2; do
+        rm -f "$ROLL_PROJECT/build-ran"
+        r=$(cmd '{"action":"update"}')
+        check "6h2. incremental bad update $round accepted" jq -e '.ok == true' <<<"$r"
+        check "6h2. incremental bad update $round builds" ab_wait_until 12 test -e "$ROLL_PROJECT/build-ran"
+        check "6h2. incremental bad update $round links again" [ "$(wc -l < "$ROLL_PROJECT/linked")" -eq "$round" ]
+        check "6h2. incremental bad update $round rolls back" ab_wait_until 12 rollback_event update "$EXITED_EARLY" "$((round + 2))"
+        check "6h2. incremental bad update $round restores binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+        check "6h2. incremental bad update $round old binary healthy" ab_wait_until 8 rollback_healthy
+    done
+    check "6h2. incremental rollbacks occur exactly once per update" first_events_exact "$EXITED_EARLY" 4 4 0
+    rm -f "$INCREMENTAL_BUILD"
+    unset WAIT_PULL INCREMENTAL_BUILD
     stop_venue
     ROLL_PROJECT=$DEFAULT_SOURCE
+fi
+
+log "6h3. the app is down while an update builds"
+if [ "$ROLL_PROBE" != 0 ]; then
+    result SKIP "6h3. app down during builds (a copied bash does not run here, exit $ROLL_PROBE)"
+else
+    use_app smoke-rollback "$ROLL_TOKEN"
+    VENUE_APP=$ROLL_PROJECT/bin/app
+    VENUE_START_DIR=$ROLL_PROJECT
+    cat > "$ROLL_PROJECT/install-first" <<'INSTALLHELD'
+#!/bin/sh
+set -eu
+echo $$ > step.pid
+echo update-build-waiting
+touch step-ran
+left=60
+while [ ! -e go ]; do
+    [ "$left" -gt 0 ] || exit 1
+    sleep 1
+    left=$((left - 1))
+done
+[ ! -e fail ] || exit 1
+rm -f bin/app
+cp next-app bin/app
+chmod +x bin/app
+INSTALLHELD
+    chmod +x "$ROLL_PROJECT/install-first"
+    hold_step() {
+        [ -e "$ROLL_PROJECT/step-ran" ] && [ ! -e "$ROLL_PROJECT/go" ] &&
+            kill -0 "$(cat "$ROLL_PROJECT/step.pid")" 2>/dev/null
+    }
+    hold_down() {
+        ! kill -0 "$(app_pid)" 2>/dev/null && rollback_children_gone &&
+            [ "$(wc -l < "$ROLL_PROJECT/child-pids")" -eq "$HOLD_CHILDREN" ] &&
+            [ "$(first_log_count 'app launched (pid ')" -eq "$HOLD_LAUNCHES" ]
+    }
+    hold_quiet() {
+        local tick
+        for tick in 1 2 3 4; do
+            sleep 1
+            hold_step && hold_down || return 1
+        done
+    }
+    hold_heartbeat() {
+        app_state | jq -e '.live == true and (.health.venue | has("pid") | not) and
+            (.health | has("app") | not) and .health.venue.caps.update == true' >/dev/null
+    }
+    hold_restarts() {
+        rollback_events | jq -e '[.alerts[] | select(.event == "restart")] |
+            length == 1 and (.[0].text | startswith("update over"))' >/dev/null
+    }
+    hold_looping() {
+        [ "$(first_log_count 'app launched (pid ')" -ge 2 ] &&
+            app_state | jq -e '.live == true' >/dev/null
+    }
+    for outcome in good fail exits term; do
+        rm -f "$ROLL_PROJECT/go" "$ROLL_PROJECT/fail" "$ROLL_PROJECT/step.pid"
+        first_reset immediate
+        if [ "$outcome" = exits ]; then
+            stop_venue
+            rm -f "$VENUE_APP"
+            cp "$ROLL_PROJECT/bad-app" "$VENUE_APP"
+            FIRST_LOG_FROM=$(($(venue_log | wc -l) + 1))
+            (
+                cd "$ROLL_PROJECT" || exit 1
+                ANCHORBOLT_REBOOT_CMD="$T/reboot-ok" exec "$BIN" start -p "$VENUE_APP" --log-dir "$VLOG" \
+                    --watchdog-timeout 3 --grace 4 --port "$MCP_PORT" --server "$URL" --token "$TOKEN" --no-screenshots
+            ) >> "$T/start.log" 2>&1 &
+            START_PID=$!; ab_track_pid "$START_PID"
+            echo "$START_PID" > "$T/start.pid"
+            check "6h3. exiting app keeps starting" ab_wait_until 12 hold_looping
+            check "6h3. exiting app has the bad binary" \
+                [ "$(rollback_sum "$VENUE_APP")" = "$(rollback_sum "$ROLL_PROJECT/bad-app")" ]
+        fi
+        mark_events
+        ROLL_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
+        old=$(app_pid)
+        held_sum=$(rollback_sum "$VENUE_APP")
+        HOLD_CHILDREN=$(wc -l < "$ROLL_PROJECT/child-pids")
+        [ "$outcome" != fail ] || touch "$ROLL_PROJECT/fail"
+        r=$(cmd '{"action":"update"}')
+        check "6h3. $outcome: update accepted" jq -e '.ok == true' <<<"$r"
+        check "6h3. $outcome: step waits" ab_wait_until 10 hold_step
+        HOLD_LAUNCHES=$(first_log_count 'app launched (pid ')
+        check "6h3. $outcome: old pid is gone" ab_wait_pid "$old" 1
+        check "6h3. $outcome: no app starts for at least 4 seconds" hold_quiet
+        check "6h3. $outcome: live heartbeat has update but no app or pid" ab_wait_until 12 hold_heartbeat
+        check "6h3. $outcome: step output reaches server while waiting" ab_wait_until 12 rollback_log '[update] update-build-waiting' 1
+        check "6h3. $outcome: step still waits" hold_step
+        check "6h3. $outcome: app is still down" hold_down
+        check "6h3. $outcome: binary stays in place" [ "$(rollback_sum "$VENUE_APP")" = "$held_sum" ]
+        if [ "$outcome" = good ]; then
+            r=$(cmd '{"action":"update"}')
+            check "6h3. second update refused" jq -e '.ok == false and .error == "an update is already running"' <<<"$r"
+            for action in rollback reboot; do
+                r=$(cmd "{\"action\":\"$action\"}")
+                check "6h3. $action refused" jq -e '.ok == false and .error == "an update is running; wait for it to finish"' <<<"$r"
+            done
+            r=$(cmd '{"action":"restart"}')
+            check "6h3. restart accepted during build" jq -e '.ok == true' <<<"$r"
+            check "6h3. restart starts nothing while step waits" hold_quiet
+        fi
+        if [ "$outcome" = term ]; then
+            kill -TERM "$START_PID"
+            check "6h3. SIGTERM ends start within 8 seconds" ab_wait_pid "$START_PID" 8
+            ab_wait_or_fail "$START_PID" 20; wait "$START_PID"; status=$?; START_PID=
+            check "6h3. SIGTERM returns status 0" [ "$status" = 0 ]
+            check "6h3. SIGTERM starts no app" hold_down
+            check "6h3. SIGTERM keeps old binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+            continue
+        fi
+        touch "$ROLL_PROJECT/go"
+        check "6h3. $outcome: app comes back with a new pid" wait_app "$old"
+        check "6h3. $outcome: app healthy" ab_wait_until 12 rollback_healthy
+        if [ "$outcome" = fail ]; then
+            check "6h3. failed step keeps old binary" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_OLD_SUM" ]
+            check "6h3. failed step logged" ab_wait_until 12 rollback_log 'update FAILED (exit 1)' 1
+        else
+            check "6h3. $outcome: new binary verified" ab_wait_until 12 rollback_event update 'update verified:' 1
+            check "6h3. $outcome: new checksum" [ "$(rollback_sum "$VENUE_APP")" = "$ROLL_NEW_SUM" ]
+        fi
+        if [ "$outcome" = good ]; then
+            check "6h3. exactly one update over restart" ab_wait_until 8 hold_restarts
+            new=$(app_pid)
+            sleep 5
+            check "6h3. same pid after five more seconds" [ "$(app_pid)" = "$new" ]
+            check "6h3. still healthy after five more seconds" rollback_healthy
+            check "6h3. exactly one new app process" [ "$(wc -l < "$ROLL_PROJECT/child-pids")" -eq "$((HOLD_CHILDREN + 1))" ]
+            check "6h3. exactly one new launch" [ "$(first_log_count 'app launched (pid ')" -eq "$((HOLD_LAUNCHES + 1))" ]
+            check "6h3. still exactly one update over restart" hold_restarts
+            check "6h3. no offline or down event" jq -e \
+                '[.alerts[] | select(.event == "offline" or .event == "down")] | length == 0' <<<"$(rollback_events)"
+        fi
+        stop_venue
+        [ "$outcome" != fail ] ||
+            check "6h3. failed step does not roll back" first_events_exact 'rolling back:' 0 0 0
+    done
 fi
 
 log "6i. tokens reach only the app, including during failed updates"

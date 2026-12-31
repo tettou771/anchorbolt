@@ -111,6 +111,8 @@ atomic<bool> g_stop{false};
 atomic<int64_t> g_appFrameNs{0};
 atomic<bool> g_restartRequested{false};  // set by the remote restart command
 atomic<bool> g_updateRunning{false};     // one update pipeline at a time
+atomic<bool> g_updateHold{false};        // the update wants the app down
+atomic<bool> g_updateAppDown{false};     // the loop is waiting with the app down
 atomic<bool> g_updateEnd{false};         // start is ending
 // Remote reboot: the command channel accepts it and hands it to the
 // supervision loop, which stops the app, reboots and answers the command
@@ -129,7 +131,6 @@ bool g_updateWaiting = false;
 bool g_updateWaitCancelled = false;
 bool g_updateRestoreFailed = false;
 unsigned g_updateWaitRestarts = 0;
-bool g_updateBinaryAway = false;         // Windows: renamed away for the build
 bool g_updateRolledBack = false;         // the binary is older than what the project builds
 atomic<bool> g_updateVerify{false};      // next app run must prove the update
 // The app as the supervision loop sees it, for the live view's crop: a

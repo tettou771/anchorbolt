@@ -34,52 +34,63 @@ FirstRunDecision firstRunDecision(bool pending, bool healthy, FirstRunEnd end, b
     return backupMade ? FirstRunDecision::Rollback : FirstRunDecision::NoBackup;
 }
 
-BinaryBackup keepCurrentBinaryWindows(const fs::path& binary, const RollbackRename& rename) {
-    fs::path prev = binary.string() + ".prev", aside = prev.string() + ".old";
+// Windows scanners can briefly hold a file across a rename.
+static void renameBinary(const fs::path& from, const fs::path& to, error_code& ec) {
+#ifdef _WIN32
+    auto until = chrono::steady_clock::now() + chrono::seconds(2);
+    for (;;) {
+        fs::rename(from, to, ec);
+        if (!ec || (ec.value() != ERROR_ACCESS_DENIED && ec.value() != ERROR_SHARING_VIOLATION) ||
+            chrono::steady_clock::now() >= until) return;
+        this_thread::sleep_for(chrono::milliseconds(20));
+    }
+#else
+    fs::rename(from, to, ec);
+#endif
+}
+
+static bool copyBinary(const fs::path& source, const fs::path& tmp, string& reason, bool restoring) {
     error_code ec;
-    auto current = fs::status(binary, ec); // follows links, including a missing target
-    if (ec == errc::no_such_file_or_directory || (!ec && !fs::exists(current)))
-        return {BackupStatus::NothingToKeep, ""};
-    if (ec) return {BackupStatus::Failed, ec.message()};
-    if (!fs::is_regular_file(current))
-        return {BackupStatus::Failed, make_error_code(errc::invalid_argument).message()};
-    auto occupied = [&](const fs::path& path) {
-        auto status = fs::symlink_status(path, ec);
-        if (ec == errc::no_such_file_or_directory) ec.clear();
-        return fs::exists(status);
+    auto fail = [&](const string& operation, const error_code& error) {
+        reason = (restoring ? operation + ": " : "") + error.message();
+        error_code cleanup;
+        fs::remove(tmp, cleanup);
+        if (restoring && cleanup) reason += "; remove " + tmp.string() + ": " + cleanup.message();
+        return false;
     };
-    bool hadPrev = occupied(prev);
-    if (ec) return {BackupStatus::Failed, ec.message()};
-    if (hadPrev) {
-        for (unsigned n = 1; occupied(aside); ++n) {
-            if (ec) return {BackupStatus::Failed, ec.message()};
-            aside = prev.string() + ".old." + to_string(n);
-        }
-        if (ec) return {BackupStatus::Failed, ec.message()};
-        rename(prev, aside, ec);
-        if (ec) return {BackupStatus::Failed, ec.message()};
+    // Remove stale links rather than copying through them.
+    fs::remove(tmp, ec);
+    if (ec) return fail("remove " + tmp.string(), ec);
+    fs::copy_file(source, tmp, fs::copy_options::none, ec);
+    if (ec) return fail("copy " + source.string(), ec);
+    auto mode = fs::status(source, ec).permissions();
+    if (ec) return fail("read permissions of " + source.string(), ec);
+    fs::permissions(tmp, mode, ec);
+    if (ec) return fail("set permissions of " + tmp.string(), ec);
+    // Best effort: a build tool then sees a restored binary as old as it is
+    // and links again.
+    auto time = fs::last_write_time(source, ec);
+    if (!ec) fs::last_write_time(tmp, time, ec);
+#ifdef _WIN32
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(file);   // best effort
+        CloseHandle(file);
     }
-    rename(binary, prev, ec);
-    if (ec) {
-        string reason = ec.message();
-        if (hadPrev) {
-            error_code recovery;
-            rename(aside, prev, recovery);
-            if (recovery) reason += "; " + recovery.message();
-        }
-        return BinaryBackup{BackupStatus::Failed, reason};
+#else
+    if (!fileutil::syncPath(tmp)) {
+        int error = errno;
+        if (restoring || (error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP))
+            return fail("flush " + tmp.string(), error_code(error, generic_category()));
     }
-    if (hadPrev) fs::remove(aside, ec);
-    return {BackupStatus::Kept, ""};
+#endif
+    return true;
 }
 
 void dropCurrentBinary(const fs::path& binary) {
-#ifdef _WIN32
-    (void)binary;   // its stage made no file
-#else
     error_code ec;
     fs::remove(binary.string() + ".prev.new", ec);
-#endif
 }
 
 BinaryBackup stageCurrentBinary(const fs::path& binary) {
@@ -90,98 +101,59 @@ BinaryBackup stageCurrentBinary(const fs::path& binary) {
     if (ec) return {BackupStatus::Failed, ec.message()};
     if (!fs::is_regular_file(current))
         return {BackupStatus::Failed, make_error_code(errc::invalid_argument).message()};
-#ifndef _WIN32
-    fs::path tmp = binary.string() + ".prev.new";
-    auto fail = [&](const error_code& error) {
-        string reason = error.message();
-        error_code cleanup;
-        fs::remove(tmp, cleanup);
-        return BinaryBackup{BackupStatus::Failed, reason};
-    };
-    fs::remove(tmp, ec);
-    if (ec) return fail(ec);
-    fs::copy_file(binary, tmp, fs::copy_options::none, ec);
-    if (ec) return fail(ec);
-    auto mode = fs::status(binary, ec).permissions();
-    if (ec) return fail(ec);
-    fs::permissions(tmp, mode, ec);
-    if (ec) return fail(ec);
-    if (!fileutil::syncPath(tmp)) {
-        int error = errno;
-        if (error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP)
-            return fail(error_code(error, generic_category()));
-    }
-#endif
+    string reason;
+    if (!copyBinary(binary, binary.string() + ".prev.new", reason, false))
+        return {BackupStatus::Failed, reason};
     return {BackupStatus::Kept, ""};
 }
 
 BinaryBackup commitCurrentBinary(const fs::path& binary) {
-#ifdef _WIN32
-    return keepCurrentBinaryWindows(binary,
-        [](const fs::path& from, const fs::path& to, error_code& ec) {
-            if (MoveFileW(from.c_str(), to.c_str())) ec.clear();
-            else ec = error_code(GetLastError(), system_category());
-        });
-#else
     fs::path prev = binary.string() + ".prev", tmp = prev.string() + ".new";
     fs::path directory = binary.parent_path().empty() ? fs::path(".") : binary.parent_path();
     error_code ec;
-    fs::rename(tmp, prev, ec);
+    renameBinary(tmp, prev, ec);
     if (ec) return {BackupStatus::Failed, ec.message()};
     // The rename committed the backup. A later flush cannot undo that rename.
     if (!fileutil::syncPath(directory, true))
         eventLog("[update] backup warning: directory flush failed: " +
                  error_code(errno, generic_category()).message());
     return {BackupStatus::Kept, ""};
-#endif
 }
 
-bool moveBinaryAsideWindows(const fs::path& binary, string& reason, const RollbackRename& rename) {
+bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& reason,
+                          const RollbackRename& rename) {
     reason.clear();
-    fs::path old = binary.string() + ".old";
+    fs::path old = target.string() + ".old";
     error_code ec;
-    fs::remove(old, ec);   // one that stays makes the next rename fail
-    ec.clear();
-    rename(binary, old, ec);
-    if (ec) reason = "rename binary to " + old.string() + ": " + ec.message();
-    return !ec;
-}
-
-bool restorePreviousBinaryWindows(const fs::path& binary, string& reason,
-                                  const RollbackRename& rename) {
-    reason.clear();
-    fs::path old = binary.string() + ".old", prev = binary.string() + ".prev";
-    error_code ec;
-    bool exists = fs::exists(binary, ec);
-    if (ec) { reason = "inspect " + binary.string() + ": " + ec.message(); return false; }
-    if (!exists) {
-        rename(prev, binary, ec);
-        if (!ec) return true;
-        reason = "rename " + prev.string() + " to binary: " + ec.message();
-        error_code statusError;
-        if (fs::exists(old, statusError)) reason += "; binary remains at " + old.string();
+    bool exists = fs::exists(target, ec);
+    if (ec) { reason = "inspect " + target.string() + ": " + ec.message(); return false; }
+    if (exists) {
+        fs::remove(old, ec);   // one that stays makes the rename fail
+        rename(target, old, ec);
+        if (ec) { reason = "rename binary to " + old.string() + ": " + ec.message(); return false; }
+    }
+    rename(tmp, target, ec);
+    if (ec) {
+        reason = "rename " + tmp.string() + " to binary: " + ec.message();
+        if (exists) {
+            error_code recovery;
+            rename(old, target, recovery);
+            if (recovery)
+                reason += "; restoring binary from " + old.string() + " also failed: " +
+                          recovery.message() + "; binary remains at " + old.string();
+        }
         return false;
     }
-    if (!moveBinaryAsideWindows(binary, reason, rename)) return false;
-    rename(prev, binary, ec);
-    if (!ec) return true;
-    // Preserve the second rename's error even when recovery succeeds.
-    reason = "rename " + prev.string() + " to binary: " + ec.message();
-    error_code recovery;
-    rename(old, binary, recovery);
-    if (recovery)
-        reason += "; restoring binary from " + old.string() + " also failed: " +
-                  recovery.message() + "; binary remains at " + old.string();
-    return false;
+    fs::remove(old, ec);   // a running executable can stay until the next replacement
+    return true;
 }
 
 bool restorePreviousBinary(const fs::path& binary, string& reason) {
-#ifdef _WIN32
-    return restorePreviousBinaryWindows(binary, reason,
-        [](const fs::path& from, const fs::path& to, error_code& ec) { fs::rename(from, to, ec); });
-#else
     reason.clear();
     error_code ec;
+#ifdef _WIN32
+    fs::path target = binary;
+#else
     // Keep the app's symlink (and the backup at the configured path), as the
     // update pipeline does. Stage next to the resolved target for one rename.
     // Resolve even dangling links by hand: weakly_canonical leaves those at
@@ -212,44 +184,34 @@ bool restorePreviousBinary(const fs::path& binary, string& reason) {
         if (ec) { reason = "read symlink " + target.string() + ": " + ec.message(); return false; }
         target = next.is_absolute() ? next : directory / next;
     }
+#endif
     fs::path prev = binary.string() + ".prev", tmp = target.string() + ".rollback";
-    auto fail = [&](const string& operation, const error_code& error) {
-        reason = operation + ": " + error.message();
-        error_code cleanup;
-        fs::remove(tmp, cleanup);
-        if (cleanup) reason += "; remove " + tmp.string() + ": " + cleanup.message();
-        return false;
-    };
-    // Remove instead of overwriting: even a stale symlink must not redirect
-    // the copy to the live binary or to another file.
-    fs::remove(tmp, ec);
-    if (ec) return fail("remove " + tmp.string(), ec);
-    fs::copy_file(prev, tmp, fs::copy_options::none, ec);
-    if (ec) return fail("copy " + prev.string(), ec);
-    auto mode = fs::status(prev, ec).permissions();
-    if (ec) return fail("read permissions of " + prev.string(), ec);
-    fs::permissions(tmp, mode, ec);
-    if (ec) return fail("set permissions of " + tmp.string(), ec);
-    if (!fileutil::syncPath(tmp))
-        return fail("flush " + tmp.string(), error_code(errno, generic_category()));
+    if (!copyBinary(prev, tmp, reason, true)) return false;
+#ifdef _WIN32
+    bool replaced = replaceRunningBinary(tmp, target, reason, renameBinary);
+#else
     fs::rename(tmp, target, ec);
-    if (ec) return fail("rename " + tmp.string() + " to " + target.string(), ec);
+    bool replaced = !ec;
+    if (ec) reason = "rename " + tmp.string() + " to " + target.string() + ": " + ec.message();
+#endif
+    if (!replaced) {
+        fs::remove(tmp, ec);
+        if (ec) reason += "; remove " + tmp.string() + ": " + ec.message();
+        return false;
+    }
     // The replacement has happened; a durability warning cannot undo it.
     if (!fileutil::syncPath(target.parent_path(), true)) {
         string why = error_code(errno, generic_category()).message();
         eventLog("[update] rollback warning: directory flush failed: " + why);
     }
     return true;
-#endif
 }
 
 // --- remote update -------------------------------------------------------------
-// Dashboard-triggered deploy: run a pipeline (default git pull -> trusscli
-// update -> trusscli build --release --yes) in the project directory WHILE the old binary
-// keeps running, and restart onto the new binary only if every step succeeds
-// — a failed build never takes the installation down. The previous binary is
-// kept as <binary>.prev; if the new one doesn't prove itself on its first
-// run, the supervision loop rolls back automatically.
+// Dashboard-triggered deploy: stage the current binary, pull with the app
+// running, then stop it for the build. Keep the backup as <binary>.prev and
+// start the result after every step succeeds. A failed build restores the
+// previous binary; a new binary that fails its first run rolls back too.
 
 // Quote a path for the shell: cmd.exe wants double
 // quotes, /bin/sh gets the bulletproof single-quote form.
@@ -343,13 +305,9 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         }
         BinaryBackup backup;
         bool keepPrevious = false, committed = false;
-#ifdef _WIN32
-        bool movedAside = false;
-#else
         uintmax_t originalSize = 0;
         fs::file_time_type originalTime{};
         bool originalKnown = false;
-#endif
         string waitLimit;
         struct StagedBackup {
             const string& binary;
@@ -362,35 +320,19 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             }
             ~StagedBackup() { drop(); }
         } staged{opt.runPath};
-        // Called with the binary lock held.
+        // Called with the app down and the binary lock held.
         auto commitBackup = [&]() {
-#ifdef _WIN32
-            if (keepPrevious) {
-                string reason;
-                movedAside = moveBinaryAsideWindows(opt.runPath, reason,
-                    [](const fs::path& from, const fs::path& to, error_code& ec) { fs::rename(from, to, ec); });
-                if (!movedAside) eventLog("[update] could not move the current binary aside: " + reason);
-            }
-#endif
             if (!keepPrevious && backup.status == BackupStatus::Kept)
                 backup = commitCurrentBinary(opt.runPath);
             if (backup.status == BackupStatus::Failed) return;
             staged.pending = false;
             committed = true;
-#ifndef _WIN32
             error_code ec;
             originalSize = fs::file_size(opt.runPath, ec);
             if (!ec) {
                 originalTime = fs::last_write_time(opt.runPath, ec);
                 originalKnown = !ec;
             }
-#endif
-#ifdef _WIN32
-            if (movedAside || (!keepPrevious && backup.status == BackupStatus::Kept)) {
-                lock_guard<mutex> lock(g_updateMutex);
-                g_updateBinaryAway = true;
-            }
-#endif
             if (!keepPrevious) {
                 lock_guard<mutex> lock(g_updateMutex);
                 // An earlier check stays pending; .prev no longer belongs to it.
@@ -401,16 +343,6 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (!committed || backup.status != BackupStatus::Kept) return;
             lock_guard<mutex> binaryLock(g_updateBinaryMutex);
             error_code ec;
-#ifdef _WIN32
-            if (keepPrevious) {
-                if (movedAside) {
-                    fs::rename(opt.runPath + ".old", opt.runPath, ec);
-                    eventLog(ec ? "[update] the previous binary could not be put back: " + ec.message() :
-                                  "[update] the previous binary was put back");
-                }
-                return;
-            }
-#else
             if (fs::exists(opt.runPath, ec) && originalKnown) {
                 auto size = fs::file_size(opt.runPath, ec);
                 if (!ec && size == originalSize) {
@@ -418,11 +350,19 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     if (!ec && time == originalTime) return;
                 }
             }
-#endif
             string reason;
-            if (restorePreviousBinary(opt.runPath, reason))
+            if (restorePreviousBinary(opt.runPath, reason)) {
                 eventLog("[update] the previous binary was put back");
-            else eventLog("[update] the previous binary could not be put back: " + reason);
+                if (keepPrevious) {
+                    lock_guard<mutex> lock(g_updateMutex);
+                    ++g_updateGeneration;
+                    g_updateVerify = false;
+                    g_updateBackupMade = false;
+                    g_updateCheckOpen = false;
+                    g_updateRestoreFailed = false;
+                    g_updateRolledBack = true;
+                }
+            } else eventLog("[update] the previous binary could not be put back: " + reason);
         };
         auto stopped = [&](const string& cmd = "", bool left = false) {
             eventLog("[update] stopped: start is ending" +
@@ -471,7 +411,6 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (stopping()) { binaryLock.unlock(); stopped(); return; }
             staged.pending = !keepPrevious;
             backup = keepPrevious ? BinaryBackup{BackupStatus::Kept, ""} : stageCurrentBinary(opt.runPath);
-            if (opt.updateCustom && !stopping() && backup.status != BackupStatus::Failed) commitBackup();
         }
         const string& reason = backup.reason;
         if (backup.status == BackupStatus::NothingToKeep)
@@ -502,6 +441,27 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                          " steps in " + opt.projectDir + ")");
         string gitBefore = gitHash(opt.projectDir);
 
+        auto beginBuild = [&]() {
+            eventLog("[update] stopping the app for the build");
+            g_updateHold = true;
+            while (!g_updateAppDown && !stopping())
+                this_thread::sleep_for(chrono::milliseconds(10));
+            if (stopping()) { stopped(); return false; }
+            unique_lock<mutex> binaryLock(g_updateBinaryMutex);
+            if (stopping()) { binaryLock.unlock(); stopped(); return false; }
+            commitBackup();
+            if (backup.status == BackupStatus::Failed) {
+                string text = "update stopped: the current binary could not be kept (" +
+                              backup.reason + "). The build did not run.";
+                eventLog(text);
+                queueSuperviseEvent("alert", text);
+                g_updateFailed = true;
+                return false;
+            }
+            return true;
+        };
+        if (opt.updateCustom && !beginBuild()) return;
+
         bool ok = true;
         for (size_t i = 0; i < opt.updateCmds.size(); ++i) {
             if (stopping()) { stopped(); return; }
@@ -528,7 +488,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     this_thread::sleep_for(chrono::milliseconds(10));
                 if (stopping()) { stopped(cmd); return; }
                 string fmsg = "update FAILED (exit " + to_string(code) + "): " + cmd +
-                              " - app keeps running on the old binary";
+                              " - the previous binary is used";
                 eventLog("[update] " + fmsg);
                 if (auto n = g_notifier) n->notify("update", fmsg);
                 ok = false;
@@ -561,37 +521,20 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     return;
                 }
             }
-            if (i == 0 && !opt.updateCustom) {
-                unique_lock<mutex> binaryLock(g_updateBinaryMutex);
-                if (stopping()) {
-                    binaryLock.unlock();
-                    stopped();
-                    return;
-                }
-                commitBackup();
-                if (backup.status == BackupStatus::Failed) {
-                    string text = "update stopped: the current binary could not be kept (" +
-                                  backup.reason + "). The build did not run.";
-                    eventLog(text);
-                    queueSuperviseEvent("alert", text);
-                    ok = false;
-                    break;
-                }
-            }
+            if (i == 0 && !opt.updateCustom && !beginBuild()) return;
         }
         if (ok) {
             error_code e2;
             if (!fs::exists(opt.runPath, e2)) {
                 // A "successful" pipeline that produced no binary (custom
                 // pipeline oddity): nothing to restart onto.
-                eventLog("[update] pipeline produced no binary at " + opt.runPath +
-                                 "; app keeps running");
+                eventLog("[update] pipeline produced no binary at " + opt.runPath);
                 ok = false;
             }
         }
         if (ok) {
             g_updateFailed = false;
-            eventLog("[update] pipeline succeeded; restarting onto the new binary");
+            eventLog("[update] pipeline succeeded; starting the new binary");
             lock_guard<mutex> lock(g_updateMutex);
             ++g_updateGeneration;
             // A kept backup counts only if the last update had made one.
@@ -599,9 +542,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             g_updateCheckOpen = true;
             g_updateRestoreFailed = false;
             g_updateRolledBack = false;
-            g_updateBinaryAway = false;
             g_updateVerify = true;
-            g_restartRequested = true;
         } else {
             g_updateFailed = true;
             putBack();
@@ -625,8 +566,8 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 ~Finish() {
                     if (!result.released) {
                         lock_guard<mutex> lock(g_updateMutex);
-                        g_updateBinaryAway = false;
                         g_updateWaiting = false;
+                        g_updateHold = false;
                         g_updateRunning = false;
                     }
                 }
@@ -646,7 +587,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     }
                     result->done = true;
                     result->cv.notify_one();
-                } else eventLog("[update] failed: " + detail);
+                } else {
+                    g_updateFailed = true;
+                    eventLog("[update] failed: " + detail);
+                }
             };
             try { pipeline(waiting, waitBegan); }
             catch (const system_error& e) { failed(e.code().message(), e.what()); }
@@ -668,7 +612,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
     if (!result->done)
         return {true, "update started: keeping the current binary first - progress streams into the log"};
     if (!result->reason.empty()) return {false, failureText(result->reason)};
-    return {true, "update started - progress streams into the log; the app restarts only if the build succeeds"};
+    return {true, "update started - progress streams into the log; the app is stopped while it builds"};
 }
 
 } // namespace startimpl
