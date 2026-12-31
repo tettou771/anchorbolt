@@ -212,6 +212,10 @@ protected API, `/mcp` and share creation answer 401 until an operator is created
 with the command in the server log. No restart is needed; paste the resulting
 token into the page.
 
+After 0.17.0, on Linux and macOS, the steps of a remote update run in a session of their
+own with an empty input: a custom `update` step can no longer ask for a password or a
+passphrase at the terminal of `anchorbolt start`.
+
 ### Sign in with Google (self-hosted)
 
 **Not yet tested against Google.** In Google Cloud Console, create an OAuth
