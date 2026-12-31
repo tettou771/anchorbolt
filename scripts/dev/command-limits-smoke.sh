@@ -3015,7 +3015,12 @@ CUTGIT
     stop_venue
 
     # While the previous binary is put back after a failed first-run check, before and after the rename.
-    if strace -o /dev/null true >/dev/null 2>&1; then
+    # Ask for what is used below: -D and a changed rename. The probe's rename only
+    # says that it succeeded, so the file is still there.
+    echo probe > "$T/cut-probe"
+    if strace -D -q -o "$T/cut-trace" -P "$T/cut-probe" -e trace=rename,renameat,renameat2 \
+        -e inject=rename,renameat,renameat2:retval=0 mv "$T/cut-probe" "$T/cut-probe-moved" >/dev/null 2>&1 &&
+        [ -e "$T/cut-probe" ]; then
         cut_new_launched() { [ "$(first_log_count 'app launched (pid ')" -ge 2 ]; }
         cut_restore_waiting() {
             if [ "$1" = delay_enter ]; then
@@ -3047,7 +3052,7 @@ CUTGIT
             stop_venue
         done
     else
-        result SKIP "6h4. cut in the restore (needs strace)"
+        result SKIP "6h4. cut in the restore (needs strace with -D and inject)"
     fi
 
     # The new binary gives up while a later update pulls, and that pull fails.
