@@ -1,4 +1,5 @@
 #include "SendMessage.h"
+#include "SysUtil.h"
 #include "common/MessageText.h"
 #include "Start.h"
 #include "common/FileUtil.h"
@@ -269,15 +270,6 @@ void printMessageHelp() {
 }
 
 #ifdef _WIN32
-bool toUtf8(const wstring& in, string& out) {
-    out.clear();
-    if (in.empty()) return true;
-    int n = WideCharToMultiByte(CP_UTF8, 0, in.data(), (int)in.size(), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return false;
-    out.resize(n);
-    return WideCharToMultiByte(CP_UTF8, 0, in.data(), (int)in.size(), out.data(), n, nullptr, nullptr) == n;
-}
-
 bool wideArguments(vector<string>& args, vector<wstring>& wide) {
     int count = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -289,7 +281,7 @@ bool wideArguments(vector<string>& args, vector<wstring>& wide) {
     vector<wstring> original;
     for (int i = start + 1; ok && i < count; ++i) {
         string s;
-        ok = toUtf8(argv[i], s);
+        ok = sysutil::toUtf8(argv[i], s);
         converted.push_back(s);
         original.push_back(argv[i]);
     }
@@ -316,7 +308,7 @@ int readText(string& text) {
             if (wide.size() > kStdinBytes) return 4;
             if (end < n) break;
         }
-        if (!toUtf8(wide, text)) return 1;
+        if (!sysutil::toUtf8(wide, text)) return 1;
         return text.size() > kStdinBytes ? 4 : 0;
     }
     if (_setmode(_fileno(stdin), _O_BINARY) == -1) return 1;
@@ -335,7 +327,7 @@ int readText(string& text) {
         if (n <= 0) return 1;
         wstring wide(n, L'\0');
         if (MultiByteToWideChar(cp, 0, text.data(), (int)text.size(), wide.data(), n) != n ||
-            !toUtf8(wide, text)) return 1;
+            !sysutil::toUtf8(wide, text)) return 1;
     }
 #endif
     return 0;

@@ -203,6 +203,7 @@ extern atomic<bool> g_stop;
 extern atomic<int64_t> g_appFrameNs;
 extern atomic<bool> g_restartRequested;
 extern atomic<bool> g_updateRunning;
+extern atomic<bool> g_updateEnd;
 extern atomic<bool> g_rebootRequested;
 extern atomic<bool> g_rebootPending;
 extern mutex g_rebootMutex;

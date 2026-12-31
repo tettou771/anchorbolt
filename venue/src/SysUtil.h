@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <string>
 
@@ -21,6 +22,9 @@
 namespace sysutil {
 
 #ifdef _WIN32
+bool toUtf8(const std::wstring& in, std::string& out);
+unsigned consoleCodePage();
+std::string consoleToUtf8(const std::string& text, unsigned codePage = 0);
 // Native path; empty on failure, with a human-readable Windows error.
 std::filesystem::path windowsSystemDirectory(std::string& error);
 #endif
@@ -88,6 +92,15 @@ inline bool runCapture(const std::string& cmd, std::string& out) {
 // Empty stdin, combined output, exit status (124 on timeout). POSIX keeps
 // the historical fallback without a limit when `timeout` is unavailable.
 int runLimited(const std::string& cmd, int seconds, std::string& out);
+
+struct StepResult {
+    enum End { Exited, NotStarted, Stopped } end;
+    int code;
+    bool left = false;
+};
+
+StepResult runStep(const std::string& cmd, const std::function<bool()>& stop,
+                   const std::function<void(const std::string&)>& onLine);
 
 inline std::string trimWs(std::string s) {
     while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();

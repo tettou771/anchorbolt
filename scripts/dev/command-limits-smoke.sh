@@ -1435,6 +1435,119 @@ check "6f. reboot after update runs marker" [ -e "$MARK" ]
 ab_wait_or_fail "$START_PID" 30; wait "$START_PID" 2>/dev/null; START_PID=
 rm -f "$MARK" "$ENTRY_CONFIG"
 
+log "6f2. start is stopped while a step of an update runs that prints nothing"
+cat > "$T/app/silent-step" <<'STEP'
+#!/bin/sh
+printf '%s %s\n' "$$" "$(LC_ALL=C ps -o lstart= -p $$)" >> "$AB_CHILDREN"
+case "${1:-}" in
+    removed|gaveup) rm -f mcpapp || exit 1 ;;
+    replaced|together|owngroup) rm -f mcpapp && printf 'cut off\n' > mcpapp || exit 1 ;;
+esac
+sleep 25 &
+child=$!
+printf '%s %s\n' "$child" "$(LC_ALL=C ps -o lstart= -p "$child")" >> "$AB_CHILDREN"
+echo "$child" > step-child.pid
+echo $$ > step.pid
+wait "$child"
+STEP
+chmod +x "$T/app/silent-step"
+cp -p "$VENUE_APP" "$T/before-silent-step"
+silent_step() {
+    STEP_PID=$(cat "$T/app/step.pid" 2>/dev/null)
+    STEP_CHILD_PID=$(cat "$T/app/step-child.pid" 2>/dev/null)
+    [ -n "$STEP_PID" ] && [ -n "$STEP_CHILD_PID" ] &&
+        kill -0 "$STEP_PID" 2>/dev/null && kill -0 "$STEP_CHILD_PID" 2>/dev/null
+}
+silent_cut_received() {
+    curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$SILENT_LOG_AFTER" |
+        jq -e '.lines | any(.text | contains("[update] stopped: start is ending; the step was ended"))' >/dev/null
+}
+for scenario in up frozen removed replaced together gaveup owngroup; do
+    step="exec ./silent-step $scenario"
+    if [ "$scenario" = owngroup ]; then
+        if command -v timeout >/dev/null 2>&1; then step="timeout 60 ./silent-step owngroup"
+        else step='bash -c "set -m; ./silent-step owngroup & wait"'; fi
+    fi
+    jq -n --arg step "$step" '{noScreenshots:true, update:[$step]}' > "$ENTRY_CONFIG"
+    rm -f "$T/app/step.pid" "$T/app/step-child.pid"
+    start_venue "$T/reboot-ok"
+    if [ "$scenario" = replaced ] || [ "$scenario" = together ] || [ "$scenario" = owngroup ]; then
+        SILENT_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
+        check "6f2. $scenario: read the server log cursor" [ -n "$SILENT_LOG_AFTER" ]
+    fi
+    r=$(cmd '{"action":"update"}')
+    check "6f2. $scenario: silent update accepted" jq -e '.ok == true' <<<"$r"
+    check "6f2. $scenario: the step and its child run" ab_wait_until 10 silent_step
+    if [ "$scenario" = owngroup ]; then
+        step_group=$(ps -o pgid= -p "$STEP_PID" | tr -d ' ')
+        step_session=$(ps -o sess= -p "$STEP_PID" 2>/dev/null | tr -d ' ')
+        if [ "$(uname -s)" != Darwin ]; then
+            session_group=$(ps -o pgid= -p "$step_session" | tr -d ' ')
+            check "6f2. $scenario: the step has its own group in the session" \
+                test -n "$step_group" -a -n "$session_group" -a "$step_group" != "$session_group"
+        fi
+    fi
+    if [ "$scenario" = frozen ]; then kill -STOP "$SERVE_PID"; sleep 4; fi
+    if [ "$scenario" = together ]; then
+        kill -TERM "$STEP_PID" "$STEP_CHILD_PID" "$START_PID"
+    elif [ "$scenario" = gaveup ]; then
+        kill -TERM "$(app_pid)"   # start cannot run the removed binary and ends by itself
+    else
+        kill -TERM "$START_PID"
+    fi
+    # A frozen server holds the stop up for its bound of 4 s.
+    check "6f2. $scenario: start ends within 8 seconds" ab_wait_pid "$START_PID" 8
+    ab_wait_or_fail "$START_PID" 40; wait "$START_PID"; status=$?; START_PID=
+    want=0; [ "$scenario" != gaveup ] || want=1
+    check "6f2. $scenario: with status $want" [ "$status" = "$want" ]
+    check "6f2. $scenario: the step is gone" ab_wait_pid "$STEP_PID" 3
+    check "6f2. $scenario: its child is gone" ab_wait_pid "$STEP_CHILD_PID" 3
+    [ "$scenario" != frozen ] || kill -CONT "$SERVE_PID"
+    if [ "$scenario" != up ] && [ "$scenario" != frozen ]; then
+        check "6f2. $scenario: the old binary is back byte for byte" cmp -s "$T/before-silent-step" "$VENUE_APP"
+        check "6f2. $scenario: the binary is executable" [ -x "$VENUE_APP" ]
+    fi
+    start_venue "$T/reboot-ok"
+    check "6f2. $scenario: another start runs" kill -0 "$START_PID"
+    if [ "$scenario" = replaced ] || [ "$scenario" = together ] || [ "$scenario" = owngroup ]; then
+        check "6f2. $scenario: the cut reaches the server after the next start connects" ab_wait_until 20 silent_cut_received
+        r=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$SILENT_LOG_AFTER")
+        check "6f2. $scenario: no failed update in the server log" jq -e '.lines | all(.text | contains("update FAILED") | not)' <<<"$r"
+    fi
+    stop_venue
+done
+rm -f "$ENTRY_CONFIG" "$T/app/step.pid" "$T/app/step-child.pid"
+
+log "6f3. a step fails after it removed or replaced the app's binary"
+silent_log() {  # text
+    curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$SILENT_LOG_AFTER" |
+        jq -e --arg text "$1" '.lines | any(.text | contains($text))' >/dev/null
+}
+for scenario in removed replaced untouched; do
+    case $scenario in
+        removed) step='rm -f mcpapp; exit 3' ;;
+        replaced) step="rm -f mcpapp; printf 'cut off\\n' > mcpapp; exit 3" ;;
+        untouched) step='exit 3' ;;
+    esac
+    jq -n --arg step "$step" '{noScreenshots:true, update:[$step]}' > "$ENTRY_CONFIG"
+    start_venue "$T/reboot-ok"
+    SILENT_LOG_AFTER=$(curl -sf --max-time 2 "$URL/api/log/$APP_ID" | jq -er '.next')
+    old=$(app_pid)
+    r=$(cmd '{"action":"update"}')
+    check "6f3. $scenario: update accepted" jq -e '.ok == true' <<<"$r"
+    check "6f3. $scenario: the failure is in the log" ab_wait_until 20 silent_log 'update FAILED (exit 3)'
+    if [ "$scenario" != untouched ]; then
+        check "6f3. $scenario: the log says that the binary was put back" ab_wait_until 10 silent_log '[update] the previous binary was put back'
+    fi
+    check "6f3. $scenario: the binary is the old one" cmp -s "$T/before-silent-step" "$VENUE_APP"
+    kill -TERM "$old"
+    check "6f3. $scenario: the app starts again after it ended" wait_app "$old"
+    [ "$scenario" != untouched ] ||
+        check "6f3. untouched: nothing was put back" [ "$(silent_log 'was put back' && echo yes)" = "" ]
+    stop_venue
+done
+rm -f "$ENTRY_CONFIG" "$T/before-silent-step"
+
 log "6e. an update drops a config key and leaves an app that cannot start"
 mkdir -p "$T/update-project/bin"
 cp "$T/app/mcpapp" "$T/update-project/bin/mcpapp"
