@@ -81,6 +81,9 @@ string runReboot() {
     if (status == 124 || status == 137)
         return "the reboot command did not finish within " + to_string(limit) + " s";
     out = sysutil::trimWs(out);
+#ifdef _WIN32
+    out = sysutil::consoleToUtf8(out);
+#endif
 #if defined(__linux__)
     string lower = out;
     for (char& c : lower) c = (char)tolower((unsigned char)c);

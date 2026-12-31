@@ -114,6 +114,8 @@ token があれば、初回に server に届かなくてもアプリはすぐに
 
 このバージョンから、オペレーターを登録せずに使う運用では、サービスの unit に `--open` を追加してください。登録済みのサーバーは変更不要です。未登録のまま設定を変えずに更新しても、venue の記録・サムネイルの送信、コマンドのポーリング、アプリの監視、通知の送信は続きます。ダッシュボードと保護された API、`/mcp`、共有リンクの作成は 401 を返します。サーバーログのコマンドでオペレーターを作成し、そのトークンを画面に貼り付ければ使えます。再起動は不要です。
 
+0.17.0 より後の Linux と macOS では、リモートアップデートのステップは自分のセッションで、空の入力で動きます。`update` に書いたコマンドが、`anchorbolt start` の端末でパスワードやパスフレーズを聞くことはできなくなります。
+
 ### Google でサインインする（セルフホスト）
 
 **Google との接続はまだ未検証です。** Google Cloud Console で種類が **Web application** の OAuth client を作り、authorized redirect URI に `https://<your server>/auth/oidc/callback` を登録します。client secret は serve の実行ユーザーだけが読めるファイルに保存し（`chmod 600 <file>`）、serve を起動します。

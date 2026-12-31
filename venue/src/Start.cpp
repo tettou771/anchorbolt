@@ -111,6 +111,7 @@ atomic<bool> g_stop{false};
 atomic<int64_t> g_appFrameNs{0};
 atomic<bool> g_restartRequested{false};  // set by the remote restart command
 atomic<bool> g_updateRunning{false};     // one update pipeline at a time
+atomic<bool> g_updateEnd{false};         // start is ending
 // Remote reboot: the command channel accepts it and hands it to the
 // supervision loop, which stops the app, reboots and answers the command
 // (cmd id + requester). g_rebootPending stays set until that is over.
@@ -264,7 +265,17 @@ mode_t g_inheritedUmask = 022;
 
 using namespace startimpl;
 
-int cmdStart(const vector<string>& args) {
+// End the process without the static destructors and without waiting for a
+// stream another thread reads: only our own output is flushed.
+[[noreturn]] static void exitNow(int rc) {
+    cout.flush();
+    cerr.flush();
+    fflush(stdout);
+    fflush(stderr);
+    _Exit(rc);
+}
+
+static int runStart(const vector<string>& args) {
     // Consume secrets before any thread or child exists. Only spawnApp restores
     // the app's MCP token, in that child's environment.
     optional<string> envToken;
@@ -587,6 +598,8 @@ int cmdStart(const vector<string>& args) {
     // cursor are saved synchronously), so the process ends at once instead.
     // The stop gate opens last: whoever waits on it may let the OS end us.
     auto finish = [&](int rc) -> int {
+        g_updateEnd = true;
+        noteStopAsked();
         if (mcpTokenWritten) {
             error_code ec;
             fs::remove(mcpTokenFile, ec);
@@ -599,6 +612,12 @@ int cmdStart(const vector<string>& args) {
         // The stop record is already spooled and both fleet threads joined.
         // A detached sender must keep its crash reservation instead.
         if (clean && push) g_store->records().closeClean();
+        while (g_updateRunning && msSinceStopAsked() < 3500)
+            this_thread::sleep_for(chrono::milliseconds(10));
+        if (g_updateRunning) {
+            logNotice("anchorbolt") << "the update did not end in time";
+            eventLog("the update did not end in time");
+        }
         // Before the gate opens: a console handler or WM_ENDSESSION waiting
         // on it lets Windows end the process the moment it returns. Both
         // writes are flushed when they return (the console with endl, the
@@ -615,10 +634,7 @@ int cmdStart(const vector<string>& args) {
 #endif
         if (!clean) {
             logNotice("anchorbolt") << "exiting with a fleet-server request still in flight";
-            cout.flush();
-            cerr.flush();
-            fflush(nullptr);
-            _Exit(rc);
+            exitNow(rc);
         }
         return rc;
     };
@@ -771,4 +787,13 @@ int cmdStart(const vector<string>& args) {
     // unreachable server must not hold up exit), then persist the cursor
     // unconditionally — the lazy 60s cadence doesn't apply to exit.
     return finish(result.exitCode);
+}
+
+int cmdStart(const vector<string>& args) {
+    int rc = runStart(args);
+#ifndef _WIN32
+    // An update thread may still run; the static destructors must not meet it.
+    if (g_updateRunning) exitNow(rc);
+#endif
+    return rc;
 }

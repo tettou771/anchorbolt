@@ -1157,7 +1157,9 @@ pipeline on the venue machine — by default `git pull --ff-only` →
 (prepend `trusscli upgrade` to also update TrussC itself; use any commands for
 non-TrussC projects). The commands run with `start`'s environment (without
 `ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN`), and what they print goes into the log that
-is sent to the fleet server.
+is sent to the fleet server. On Windows a line that is not UTF-8 is read in the
+console code page of the PC (932 on a Japanese one); the output of a failed reboot
+command, too.
 
 The pipeline runs **while the old binary keeps running**, so a failed build
 never takes the installation down — the build output streams live into the
@@ -1195,6 +1197,33 @@ the binary of the last update is then renamed to `<binary>.old` for the build.
 
 On Windows the app cannot be started while a build has its binary renamed away: `start`
 tries again every 5 s until the build is over.
+
+Unless every step succeeds, the binary from before the update is put back when it is
+missing or was replaced, also by a file that a linker has only half written; the log says so.
+When the update left the backup as it was (the two cases above), Linux and macOS put back
+`<binary>.prev`, which is older: the binary from before the last update. Windows puts back
+the one it renamed to `<binary>.old`.
+
+When `start` ends during an update (a stop, Ctrl+C, the end of the session), it ends the
+running step and the programs that step started, the steps after it do not run, and the
+binary is put back in the same way before `start` leaves. This takes up to about 2 s when
+a program does not end by itself; when one is still running after that (one that runs as
+another user, for example), the log says so, and it can still change the binary.
+A program that a finished step left running is not touched. On Linux and macOS a step runs
+in a session of its own with an empty input, so it cannot ask at the terminal of `start`.
+Every program in that session is ended, also one in a process group of its own; a program
+that starts another session (a daemon) is not.
+
+A step is over when its shell has ended and its output is closed. On Windows it is also
+over when nothing was printed for half a second after the shell ended, because a program
+left behind keeps the output open there even when its own is redirected. So a step must
+wait for the programs whose work the next step needs. On Linux and macOS, redirect the
+output of a program that stays (`>/dev/null 2>&1`).
+
+When `start` itself is killed, nothing puts the binary back, and the steps after the
+running one do not run. The running step may go on to its end or be cut off: on Linux and
+macOS its next output can end it, because nobody reads it any more, and a service manager
+such as systemd can end it together with `start`.
 
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
 (Windows) are temporary names beside the binary; do not keep files of these names there.
