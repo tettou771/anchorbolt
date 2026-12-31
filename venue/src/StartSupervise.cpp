@@ -915,20 +915,12 @@ struct AppRun {
             }
             if (decision == FirstRunDecision::Rollback) {
                 // Once begun, finish the restore and report it even on stop.
-                bool restored = false;
-                try {
-                    string reason;
-                    restored = restorePreviousBinary(opt.runPath, reason);
-                    text = !restored ? "rollback FAILED: " + reason :
-                        firstRunEnd == FirstRunEnd::CannotStart
-                        ? "rolling back: the new binary could not be started; previous binary restored"
-                        : "rolling back: the new binary exited before passing the boot grace; previous binary restored";
-                } catch (const exception& e) {
-                    text = string("rollback FAILED: ") + e.what();
-                } catch (...) {
-                    text = "rollback FAILED: unknown exception";
-                }
-                if (restored) markUpdateFailed();
+                string reason;
+                bool restored = restoreUpdateBackup(opt.runPath, reason);
+                text = !restored ? "rollback FAILED: " + reason :
+                    firstRunEnd == FirstRunEnd::CannotStart
+                    ? "rolling back: the new binary could not be started; previous binary restored"
+                    : "rolling back: the new binary exited before passing the boot grace; previous binary restored";
                 {
                     lock_guard<mutex> lock(g_updateMutex);
                     g_updateBackupMade = !restored;

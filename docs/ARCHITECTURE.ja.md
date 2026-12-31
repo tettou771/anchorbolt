@@ -449,6 +449,7 @@ stateDiagram-v2
 | ビルドの間で、バイナリは前のまま | `building` | それを起動する |
 | ビルドの間で、バイナリが無いか変わっている（完成していても同じ） | `building` | `.prev` を戻して起動する |
 | first-run check の間 | `checking` | 新しいバイナリを check なしで起動する。Roll back が使える。phase は、アプリが応答するか、boot grace の間動き続けるか、自分で終わるまで残る |
+| first-run check に通らず、`.prev` を戻している間 | `building` | `.prev` を戻して起動する |
 | アップデートが失敗したか、終わらせられた後 | `failed` | アプリを起動する |
 
 - `pulling`、`building`、`failed`、読めないファイルの後は、pull で新しい物が無くても、次の Update がビルドします。`failed` は、アップデートが成功するまで残ります。

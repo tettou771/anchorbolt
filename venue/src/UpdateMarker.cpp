@@ -176,6 +176,23 @@ void markUpdateFailed() {
     setUpdatePhase(UpdatePhase::Failed, false);
 }
 
+bool restoreUpdateBackup(const string& binary, string& reason) {
+    optional<UpdateMarker> kept;
+    {
+        lock_guard<mutex> lock(markerMutex);
+        kept = currentMarker;
+    }
+    setUpdatePhase(UpdatePhase::Building, true);
+    bool restored = false;
+    try { restored = restorePreviousBinary(binary, reason); }
+    catch (const exception& e) { reason = e.what(); }
+    catch (...) { reason = "unknown exception"; }
+    if (restored) markUpdateFailed();
+    else if (kept) setUpdateMarker(std::move(*kept));
+    else clearUpdateMarker();
+    return restored;
+}
+
 FirstLaunch recoverUpdate(const StartOptions& opt, const fs::path& stateFolder) {
     try {
         fs::path file = opt.noDisk ? fs::path{} : stateFolder / "update.json";

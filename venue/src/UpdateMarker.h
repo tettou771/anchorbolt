@@ -41,6 +41,9 @@ void clearUpdateMarker();
 void closeUpdateCheck();
 void setUpdatePhase(UpdatePhase phase, bool backup);   // keeps the commits
 void markUpdateFailed();
+// Mark the restore as building, then failed on success; keep the marker on failure.
+// The caller holds g_updateBinaryMutex and not g_updateMutex.
+bool restoreUpdateBackup(const string& binary, string& reason);
 FirstLaunch recoverUpdate(const StartOptions& opt, const fs::path& stateFolder);
 int updateMarkerSelftest(const fs::path& root, const function<void(const string&, bool)>& expect);
 

@@ -1303,6 +1303,7 @@ stateDiagram-v2
 | during the build, the binary is as before | `building` | starts it |
 | during the build, the binary is missing or changed (also when it is complete) | `building` | puts `.prev` back and starts it |
 | during the first-run check | `checking` | starts the new binary, without a check; Roll back is available. The phase stays until the app answers, runs for the boot grace or ends by itself |
+| while `.prev` is put back after a failed first-run check | `building` | puts `.prev` back and starts it |
 | after an update that failed or was ended | `failed` | starts the app |
 
 - After `pulling`, `building`, `failed` and a file that cannot be read, the next Update builds

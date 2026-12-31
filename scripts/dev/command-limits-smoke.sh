@@ -184,6 +184,7 @@ start_serve() {  # extra args
 }
 stop_serve() { kill -TERM "$SERVE_PID" 2>/dev/null; ab_wait_or_fail "$SERVE_PID" 20; wait "$SERVE_PID" 2>/dev/null; SERVE_PID=; }
 
+VENUE_PREFIX=()   # a command in front of start, for one block of 6h4
 start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     local hook=$1; shift
     FLOG=$(ab_log_folder "$VLOG" "${VENUE_APP:-$T/app/smokeapp}")
@@ -198,7 +199,7 @@ start_venue() {  # $1 = reboot hook, rest = extra args; the app is $VENUE_APP
     fi
     (
         if [ -n "${VENUE_START_DIR:-}" ]; then cd "$VENUE_START_DIR" || exit 1; fi
-        ANCHORBOLT_REBOOT_CMD=$hook exec "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" \
+        ANCHORBOLT_REBOOT_CMD=$hook exec ${VENUE_PREFIX[@]+"${VENUE_PREFIX[@]}"} "$BIN" start -p "${VENUE_APP:-$T/app/smokeapp}" \
             --watchdog-timeout 3 --port "$MCP_PORT" --server "$URL" "$@"
     ) >> "$T/start.log" 2>&1 &
     START_PID=$!; ab_track_pid "$START_PID"
@@ -3012,6 +3013,42 @@ CUTGIT
     check "6h4. check, cut twice: no marker is left" cut_is none
     check "6h4. check, cut twice: one alert per start" [ "$(rollback_events | jq '[.alerts[] | select(.event == "alert")] | length')" = 2 ]
     stop_venue
+
+    # While the previous binary is put back after a failed first-run check, before and after the rename.
+    if strace -o /dev/null true >/dev/null 2>&1; then
+        cut_new_launched() { [ "$(first_log_count 'app launched (pid ')" -ge 2 ]; }
+        cut_restore_waiting() {
+            if [ "$1" = delay_enter ]; then
+                [ -f "$VENUE_APP.rollback" ] &&
+                    [ "$(wc -c < "$VENUE_APP.rollback")" -eq "$(wc -c < "$VENUE_APP.prev")" ]
+            else
+                [ ! -e "$VENUE_APP.rollback" ] && cut_sum "$VENUE_APP" "$ROLL_OLD_SUM"
+            fi
+        }
+        for when in delay_enter delay_exit; do
+            # The supervisor runs on the main thread; -D keeps start as our child.
+            VENUE_PREFIX=(strace -D -q -o "$T/cut-trace" -P "$VENUE_APP.rollback"
+                -e trace=rename,renameat,renameat2 -e "inject=rename,renameat,renameat2:$when=30000000")
+            CUT_GRACE=12 cut_reset delayed
+            VENUE_PREFIX=()
+            cp "$CUT_SOURCE/bad-app" "$ROLL_PROJECT/next-app"
+            cut_update "restore cut, $when"
+            check "6h4. restore cut, $when: the new binary starts" ab_wait_until 15 cut_new_launched
+            check "6h4. restore cut, $when: phase building" ab_wait_until 5 cut_is building
+            check "6h4. restore cut, $when: the rename waits" ab_wait_until 5 cut_restore_waiting "$when"
+            check "6h4. restore cut, $when: still building" cut_is building
+            cut_kill start
+            CUT_GRACE=4 cut_start
+            check "6h4. restore cut, $when: said once" ab_wait_until 10 cut_alert "$CUT_BACK"
+            check "6h4. restore cut, $when: the previous binary is back" cut_sum "$VENUE_APP" "$ROLL_OLD_SUM"
+            check "6h4. restore cut, $when: phase failed" cut_is failed
+            check "6h4. restore cut, $when: healthy" ab_wait_until 10 rollback_healthy
+            cut_builds_again "restore cut, $when"
+            stop_venue
+        done
+    else
+        result SKIP "6h4. cut in the restore (needs strace)"
+    fi
 
     # The new binary gives up while a later update pulls, and that pull fails.
     CUT_GRACE=12 cut_reset delayed

@@ -224,6 +224,62 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
                 readUpdateMarker(file, m.binary, out) == MarkerRead::Ok && out.phase == UpdatePhase::Failed);
         }
 
+        fresh();
+        write(prev, "previous");
+        m = {binary.string(), UpdatePhase::Checking, true, binaryStamp(binary), "abc", "def"};
+        writeUpdateMarker(file, m);
+        useUpdateMarker(file, m.binary);
+        vector<pair<UpdateMarker, string>> atWrite;
+        uint32_t writes = 0;
+        bool markersRead = true;
+        fileutil::detail::tempNameForTest = [&]() -> uint32_t {
+            UpdateMarker marker;
+            markersRead &= readUpdateMarker(file, m.binary, marker) == MarkerRead::Ok;
+            atWrite.push_back({marker, read(binary)});
+            fs::copy_file(file, dir / ("marker-at-write-" + to_string(++writes)));
+            return writes;
+        };
+        bool restored;
+        string reason;
+        {
+            lock_guard<mutex> lock(g_updateBinaryMutex);
+            restored = restoreUpdateBackup(m.binary, reason);
+        }
+        fileutil::detail::tempNameForTest = reset.tempName;
+        expect("first-run restore marks failed", restored && g_updateFailed &&
+            readUpdateMarker(file, m.binary, out) == MarkerRead::Ok && out.phase == UpdatePhase::Failed);
+        expect("first-run restore writes building before replacing the binary", markersRead && atWrite.size() == 2 &&
+            atWrite[0].first.phase == UpdatePhase::Checking && atWrite[0].second == "original" &&
+            atWrite[1].first.phase == UpdatePhase::Building && atWrite[1].first.backup && !atWrite[1].first.before &&
+            atWrite[1].first.from == "abc" && atWrite[1].first.to == "def" && atWrite[1].second == "previous");
+        fs::copy_file(dir / "marker-at-write-2", file, fs::copy_options::overwrite_existing);
+        g_updateFailed = false;
+        expect("cut after first-run restore recovers", recoverUpdate(opt, file.parent_path()) == FirstLaunch::Normal &&
+            read(binary) == "previous" && g_updateFailed && eventIs(restoredText) &&
+            readUpdateMarker(file, m.binary, out) == MarkerRead::Ok && out.phase == UpdatePhase::Failed);
+
+        for (int marker = 0; marker < 3; ++marker) for (bool failed : {false, true}) {
+            fresh();
+            write(prev, "previous");
+            fs::path blocked = binary.string() + ".rollback";
+            fs::create_directory(blocked);
+            write(blocked / "kept", "occupied");
+            m = {binary.string(), marker == 0 ? UpdatePhase::Checking : UpdatePhase::Failed,
+                 marker == 0, binaryStamp(binary), "abc", "def"};
+            if (marker != 2) writeUpdateMarker(file, m);
+            string kept = read(file);
+            useUpdateMarker(file, m.binary);
+            g_updateFailed = failed;
+            reason.clear();
+            {
+                lock_guard<mutex> lock(g_updateBinaryMutex);
+                restored = restoreUpdateBackup(m.binary, reason);
+            }
+            expect("failed first-run restore keeps marker " + to_string(marker) + "/" + to_string(failed),
+                !restored && !reason.empty() && (marker == 2 ? !fs::exists(file) : read(file) == kept) &&
+                read(binary) == "original" && g_updateFailed == failed);
+        }
+
         // Missing in the pull: the copy is the binary that ran, .prev is older.
         for (bool older : {false, true}) for (int copy = 0; copy < 4; ++copy) {
             fresh();
