@@ -1148,6 +1148,18 @@ the binary of the last update is then renamed to `<binary>.old` for the build.
 On Windows the app cannot be started while a build has its binary renamed away: `start`
 tries again every 5 s until the build is over.
 
+Unless every step succeeds, the binary from before the update is put back when it is
+missing or was replaced, also by a file that a linker has only half written; the log says so.
+
+When `start` ends during an update (a stop, Ctrl+C, the end of the session), it ends the
+running step and the programs that step started, the steps after it do not run, and the
+binary is put back in the same way before `start` leaves. This takes up to about 2 s when
+a program does not end by itself. When `start` itself is killed, nothing can put the
+binary back: the running step goes on to its end and the steps after it do not run.
+A program that a finished step left running is not touched. On Linux and macOS a step runs
+in a session of its own with an empty input, so it cannot ask at the terminal of `start`,
+and a program that starts a session of its own (a daemon) is not ended with the step.
+
 `<binary>.prev.new` and `<binary>.rollback` (Linux, macOS) and `<binary>.prev.old`
 (Windows) are temporary names beside the binary; do not keep files of these names there.
 

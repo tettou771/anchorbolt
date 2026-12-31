@@ -731,6 +731,117 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
     return skipped;
 }
 
+static int stepSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
+    using sysutil::StepResult;
+    fs::path dir = root / "step";
+    fs::create_directory(dir);
+    auto write = [](const fs::path& path, const string& text) {
+        ofstream out(path, ios::binary);
+        out << text;
+        out.close();
+        if (!out) throw runtime_error("cannot write step fixture");
+    };
+    auto quoted = [](const fs::path& path) {
+        auto utf8 = path.u8string();
+        return sysutil::quoteArg(string(utf8.begin(), utf8.end()));
+    };
+    vector<string> lines;
+    auto onLine = [&](const string& line) { lines.push_back(line); };
+    auto deadline = chrono::steady_clock::now() + chrono::seconds(20);
+    auto timeout = [&]() { return chrono::steady_clock::now() >= deadline; };
+#ifdef _WIN32
+    string command = "echo step-out&echo step-err>&2&echo " + string(5000, 'x') +
+                     "&echo.&<nul set /p \"=last\"&exit /b 37";
+#else
+    string command = "printf 'step-out\\n'; printf 'step-err\\n' >&2; printf '" + string(5000, 'x') +
+                     "\\n\\nlast'; exit 37";
+#endif
+    auto result = sysutil::runStep(command, timeout, onLine);
+    expect("runStep exit code and stdout/stderr lines", result.end == StepResult::Exited && result.code == 37 &&
+           lines.size() == 5 && lines[0] == "step-out" && lines[1] == "step-err");
+    expect("runStep 5000 byte line in two pieces", lines.size() == 5 &&
+           lines[2] == string(4095, 'x') && lines[3] == string(905, 'x'));
+    expect("runStep last line without newline and no empty lines", lines.size() == 5 && lines[4] == "last");
+    fs::path marker = dir / "marker", ready = dir / "ready";
+    lines.clear();
+    result = sysutil::runStep("echo marker > " + quoted(marker), []() { return true; }, onLine);
+    expect("runStep already stopped starts nothing", result.end == StepResult::Stopped &&
+           !fs::exists(marker) && lines.empty());
+#ifdef _WIN32
+    if (!sysutil::haveTool("powershell.exe")) {
+        cout << "SKIP 7 runStep children (PowerShell is not installed), SIGTERM, stdin, NUL and closed pipe (POSIX only)" << endl;
+        return 7;
+    }
+    fs::path child = dir / fs::u8path("step child \xc3\xa9.cmd");
+    write(child, "@echo off\r\nset \"step_dir=%~dp0\"\r\n"
+                 "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \""
+                 "[IO.File]::WriteAllText($env:step_dir + 'ready', 'ready'); Start-Sleep -Milliseconds 1200; "
+                 "[IO.File]::WriteAllText($env:step_dir + 'marker', 'marker')\"\r\n");
+    string launch = "start \"\" /b cmd.exe /d /s /c \"" + quoted(child) + "\"";
+    string silent = launch + " & exit /b 0";
+    string leftover = launch + " <nul >nul 2>&1 & exit /b 0";
+#else
+    fs::path child = dir / "child.sh";
+    string body = "echo ready > " + quoted(ready) + "; sleep 1; echo marker > " + quoted(marker) + "\n";
+    write(child, body);
+    string launch = "sh " + quoted(child);
+    string silent = launch + " & exit 0";
+    string leftover = launch + " </dev/null >/dev/null 2>&1 & exit 0";
+#endif
+    auto began = chrono::steady_clock::now(), childReady = began;
+    auto stopWhenReady = [&]() {
+        if (!fs::exists(ready) && !timeout()) return false;
+        childReady = chrono::steady_clock::now();
+        return true;
+    };
+    deadline = began + chrono::seconds(20);
+    result = sysutil::runStep(silent, stopWhenReady, onLine);
+    expect("runStep silent stop is bounded", result.end == StepResult::Stopped &&
+           chrono::steady_clock::now() - childReady < chrono::seconds(5) && lines.empty());
+    this_thread::sleep_until(childReady + chrono::milliseconds(1600));
+    expect("runStep stopped child cannot write marker", fs::exists(ready) && !fs::exists(marker));
+    fs::remove(ready);
+    fs::remove(marker);
+    deadline = chrono::steady_clock::now() + chrono::seconds(20);
+    result = sysutil::runStep(leftover, timeout, onLine);
+    bool returnedBeforeChild = !fs::exists(marker);
+    while (!fs::exists(marker) && !timeout()) this_thread::sleep_for(chrono::milliseconds(20));
+    expect("runStep finished shell leaves redirected child alive", result.end == StepResult::Exited &&
+           result.code == 0 && returnedBeforeChild && fs::exists(marker));
+#ifndef _WIN32
+    fs::remove(ready);
+    fs::remove(marker);
+    write(child, "trap '' TERM; echo ready > " + quoted(ready) +
+                 "; sleep 2; echo marker > " + quoted(marker) + "\n");
+    began = childReady = chrono::steady_clock::now();
+    deadline = began + chrono::seconds(20);
+    result = sysutil::runStep(silent, stopWhenReady, onLine);
+    bool bounded = chrono::steady_clock::now() - childReady < chrono::seconds(5);
+    this_thread::sleep_until(childReady + chrono::milliseconds(2300));
+    expect("runStep child ignoring SIGTERM is ended", result.end == StepResult::Stopped && bounded &&
+           fs::exists(ready) && !fs::exists(marker));
+    deadline = chrono::steady_clock::now() + chrono::seconds(20);
+    lines.clear();
+    result = sysutil::runStep("cat; printf 'stdin-ended\\n'", timeout, onLine);
+    expect("runStep empty stdin", result.end == StepResult::Exited && result.code == 0 &&
+           lines == vector<string>{"stdin-ended"});
+    lines.clear();
+    result = sysutil::runStep("printf 'before\\000discarded\\r\\n\\r\\nafter\\r'", timeout, onLine);
+    expect("runStep NUL and trailing CR", result.end == StepResult::Exited &&
+           lines == vector<string>{"before", "after"});
+    fs::remove(ready);
+    deadline = chrono::steady_clock::now() + chrono::seconds(20);
+    result = sysutil::runStep("exec >/dev/null 2>&1; echo ready > " + quoted(ready) + "; exec sleep 8",
+        [&]() { return fs::exists(ready) || timeout(); }, onLine);
+    expect("runStep stop after pipe closes", result.end == StepResult::Stopped &&
+           fs::exists(ready) && !timeout());
+    return 0;
+#else
+    cout << "SKIP 4 runStep SIGTERM, stdin, NUL and closed pipe (POSIX only)" << endl;
+    return 4;
+#endif
+}
+
 int cmdDenySelftest(const vector<string>&) {
     int checks = 0, fails = 0, skipped = 0;
     auto expect = [&](const string& what, bool ok) {
@@ -855,6 +966,7 @@ int cmdDenySelftest(const vector<string>&) {
         skipped += 3;
         cout << "SKIP 3 Windows absolute reboot command and current-directory shadowing" << endl;
 #endif
+        skipped += stepSelftest(temp.path, expect);
         struct LimitedRow {
             string name, command;
             int status, limit;

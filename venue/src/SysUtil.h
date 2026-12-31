@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <string>
 
@@ -88,6 +89,14 @@ inline bool runCapture(const std::string& cmd, std::string& out) {
 // Empty stdin, combined output, exit status (124 on timeout). POSIX keeps
 // the historical fallback without a limit when `timeout` is unavailable.
 int runLimited(const std::string& cmd, int seconds, std::string& out);
+
+struct StepResult {
+    enum End { Exited, NotStarted, Stopped } end;
+    int code;
+};
+
+StepResult runStep(const std::string& cmd, const std::function<bool()>& stop,
+                   const std::function<void(const std::string&)>& onLine);
 
 inline std::string trimWs(std::string s) {
     while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();

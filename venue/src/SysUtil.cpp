@@ -1,5 +1,9 @@
 #include "SysUtil.h"
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -8,9 +12,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <algorithm>
-#include <chrono>
 #include <vector>
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
 #endif
 
 using namespace std;
@@ -26,6 +32,24 @@ filesystem::path windowsSystemDirectory(string& error) {
     DWORD code = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
     error = "cannot find the Windows system directory (error " + to_string(code) + ")";
     return {};
+}
+
+static bool commandWide(const string& cmd, vector<wchar_t>& wide) {
+    // Prefer UTF-8 (including non-ASCII test paths), falling back to the
+    // current ANSI code page for existing command overrides.
+    UINT page = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    int count = MultiByteToWideChar(page, flags, cmd.c_str(), -1, nullptr, 0);
+    if (!count) {
+        page = CP_ACP;
+        flags = 0;
+        count = MultiByteToWideChar(page, flags, cmd.c_str(), -1, nullptr, 0);
+    }
+    if (!count) return false;
+    wide.resize(count);
+    if (!MultiByteToWideChar(page, flags, cmd.c_str(), -1, wide.data(), count))
+        return false;
+    return true;
 }
 #endif
 
@@ -69,20 +93,8 @@ int runLimited(const string& cmd, int seconds, string& out) {
         return status;
     };
 
-    // Prefer UTF-8 (including non-ASCII test paths), falling back to the
-    // current ANSI code page for existing command overrides.
-    UINT page = CP_UTF8;
-    DWORD flags = MB_ERR_INVALID_CHARS;
-    int count = MultiByteToWideChar(page, flags, cmd.c_str(), -1, nullptr, 0);
-    if (!count) {
-        page = CP_ACP;
-        flags = 0;
-        count = MultiByteToWideChar(page, flags, cmd.c_str(), -1, nullptr, 0);
-    }
-    if (!count) return finish(-1, GetLastError());
-    vector<wchar_t> wide(count);
-    if (!MultiByteToWideChar(page, flags, cmd.c_str(), -1, wide.data(), count))
-        return finish(-1, GetLastError());
+    vector<wchar_t> wide;
+    if (!commandWide(cmd, wide)) return finish(-1, GetLastError());
     auto systemDir = windowsSystemDirectory(out);
     if (systemDir.empty()) return finish(-1);
     wstring exe = (systemDir / L"cmd.exe").wstring();
@@ -166,6 +178,212 @@ int runLimited(const string& cmd, int seconds, string& out) {
         } else if (WaitForSingleObject(pi.hProcess, 20) == WAIT_FAILED) {
             return finish(-1, GetLastError());
         }
+    }
+#endif
+}
+
+StepResult runStep(const string& cmd, const function<bool()>& stop,
+                   const function<void(const string&)>& onLine) {
+    if (stop()) return {StepResult::Stopped, -1};
+    string line;
+    auto emit = [&]() {
+        string text = line.substr(0, line.find('\0'));
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+        if (!text.empty()) onLine(text);
+        line.clear();
+    };
+    auto output = [&](const char* buf, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            line += buf[i];
+            if (buf[i] == '\n' || line.size() == 4095) emit();
+        }
+    };
+#ifndef _WIN32
+    int pfd[2];
+#if defined(__linux__)
+    if (pipe2(pfd, O_CLOEXEC) != 0) return {StepResult::NotStarted, -1};
+#else
+    if (pipe(pfd) != 0) return {StepResult::NotStarted, -1};
+    if (fcntl(pfd[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return {StepResult::NotStarted, -1};
+    }
+#endif
+    if (fcntl(pfd[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(pfd[0]); close(pfd[1]);
+        return {StepResult::NotStarted, -1};
+    }
+    const char* command = cmd.c_str();
+    pid_t pid = fork();
+    if (pid == 0) {
+        // A separate session makes terminal prompts fail instead of suspending
+        // the step, and Ctrl+C reaches it only through start.
+        if (setsid() < 0) _exit(127);
+        close(pfd[0]);
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul < 0 || dup2(nul, STDIN_FILENO) < 0) _exit(127);
+        if (nul != STDIN_FILENO) close(nul);
+        for (int target : {STDOUT_FILENO, STDERR_FILENO}) {
+            if (pfd[1] == target) {
+                if (fcntl(target, F_SETFD, 0) < 0) _exit(127);
+            } else if (dup2(pfd[1], target) < 0) _exit(127);
+        }
+        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
+        execl("/bin/sh", "sh", "-c", command, (char*)nullptr);
+        _exit(127);
+    }
+    close(pfd[1]);
+    if (pid < 0) {
+        close(pfd[0]);
+        return {StepResult::NotStarted, -1};
+    }
+    bool reaped = false, ended = false;
+    int status = 0;
+    auto reap = [&]() {
+        if (!reaped) {
+            pid_t result = waitpid(pid, &status, WNOHANG);
+            if (result == pid) reaped = true;
+            else if (result < 0 && errno == ECHILD) { reaped = true; status = -1; }
+        }
+    };
+    auto endGroup = [&]() {
+        bool gone = false;
+        for (int sig : {SIGTERM, SIGKILL}) {
+            reap();
+            if (reaped && kill(-pid, 0) < 0) break;
+            if (kill(-pid, sig) < 0 && !reaped) kill(pid, sig);
+            auto until = chrono::steady_clock::now() + chrono::seconds(1);
+            do {
+                reap();
+                if (reaped && kill(-pid, 0) < 0) { gone = true; break; }
+                this_thread::sleep_for(chrono::milliseconds(20));
+            } while (chrono::steady_clock::now() < until);
+            if (gone) break;
+        }
+        reap();
+    };
+    struct Cleanup {
+        int fd;
+        bool& ended;
+        const function<void()> stop;
+        ~Cleanup() { if (!ended) stop(); close(fd); }
+    } cleanup{pfd[0], ended, endGroup};
+    bool eof = false;
+    for (;;) {
+        char buf[4096];
+        ssize_t n = 0;
+        if (!eof) {
+            n = read(pfd[0], buf, sizeof(buf));
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) eof = true;
+        }
+        reap();
+        if (reaped && eof) {
+            ended = true;
+            emit();
+            return {StepResult::Exited, status >= 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1};
+        }
+        if (stop()) return {StepResult::Stopped, -1};
+        if (n > 0) output(buf, (size_t)n);
+        else this_thread::sleep_for(chrono::milliseconds(20));
+    }
+#else
+    struct Handles {
+        HANDLE rd = nullptr, wr = nullptr, input = nullptr, job = nullptr;
+        PROCESS_INFORMATION pi{};
+        ~Handles() {
+            for (HANDLE h : {pi.hThread, pi.hProcess, job, input, wr, rd})
+                if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+    } handles;
+    auto close = [](HANDLE& h) {
+        if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = nullptr;
+    };
+    auto& pi = handles.pi;
+    HANDLE &rd = handles.rd, &wr = handles.wr, &input = handles.input, &job = handles.job;
+    vector<wchar_t> wide;
+    if (!commandWide(cmd, wide)) return {StepResult::NotStarted, -1};
+    string error;
+    auto directory = windowsSystemDirectory(error);
+    if (directory.empty()) return {StepResult::NotStarted, -1};
+    wstring exe = (directory / L"cmd.exe").wstring();
+    wstring command = L"\"" + exe + L"\" /s /c \"" + wide.data() + L"\"";
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    if (!CreatePipe(&rd, &wr, &sa, 64 * 1024) || !SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0))
+        return {StepResult::NotStarted, -1};
+    HANDLE source = GetStdHandle(STD_INPUT_HANDLE);
+    if (!source || source == INVALID_HANDLE_VALUE ||
+        !DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &input, 0, TRUE, DUPLICATE_SAME_ACCESS))
+        input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa, OPEN_EXISTING, 0, nullptr);
+    if (input == INVALID_HANDLE_VALUE) return {StepResult::NotStarted, -1};
+    HANDLE inherit[] = {wr, input};
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    if (!size) return {StepResult::NotStarted, -1};
+    vector<char> buffer(size);
+    auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &size)) return {StepResult::NotStarted, -1};
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherit, sizeof(inherit), nullptr, nullptr)) {
+        DeleteProcThreadAttributeList(attrs);
+        return {StepResult::NotStarted, -1};
+    }
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = input;
+    si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = wr;
+    si.lpAttributeList = attrs;
+    BOOL launched = CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                                   CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                                   nullptr, nullptr, &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrs);
+    if (!launched) return {StepResult::NotStarted, -1};
+    close(wr);
+    close(input);
+    // Let the step finish if start is killed: nobody can then put the binary back.
+    job = CreateJobObjectW(nullptr, nullptr);
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) close(job);
+    auto end = [&]() {
+        if (!job || !TerminateJobObject(job, 1)) TerminateProcess(pi.hProcess, 1);
+        auto until = chrono::steady_clock::now() + chrono::seconds(2);
+        do {
+            bool shellEnded = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+            bool childrenEnded = !job ||
+                (QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                           &accounting, sizeof(accounting), nullptr) && !accounting.ActiveProcesses);
+            if (shellEnded && childrenEnded) break;
+            Sleep(20);
+        } while (chrono::steady_clock::now() < until);
+    };
+    bool ended = false;
+    struct Cleanup {
+        bool& ended;
+        const function<void()> stop;
+        ~Cleanup() { if (!ended) stop(); }
+    } cleanup{ended, end};
+    if (ResumeThread(pi.hThread) == (DWORD)-1) return {StepResult::NotStarted, -1};
+    close(pi.hThread);
+    auto finish = [&]() -> StepResult {
+        DWORD code = 0;
+        bool haveCode = GetExitCodeProcess(pi.hProcess, &code) != 0;
+        ended = true;
+        emit();
+        return {StepResult::Exited, haveCode ? (int)code : -1};
+    };
+    bool eof = false;
+    for (;;) {
+        char buf[4096];
+        DWORD bytes = 0, n = 0;
+        if (!eof && !PeekNamedPipe(rd, nullptr, 0, nullptr, &bytes, nullptr)) eof = true;
+        if (bytes && !ReadFile(rd, buf, min<DWORD>(bytes, sizeof(buf)), &n, nullptr)) eof = true;
+        bool shellEnded = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+        if (shellEnded && eof) return finish();
+        if (stop()) return {StepResult::Stopped, -1};
+        if (n) output(buf, n);
+        else Sleep(20);
     }
 #endif
 }

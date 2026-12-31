@@ -251,12 +251,7 @@ bool restorePreviousBinary(const fs::path& binary, string& reason) {
 // kept as <binary>.prev; if the new one doesn't prove itself on its first
 // run, the supervision loop rolls back automatically.
 
-#ifdef _WIN32
-#define popen _popen
-#define pclose _pclose
-#endif
-
-// Quote a path for the shell popen() runs commands in: cmd.exe wants double
+// Quote a path for the shell: cmd.exe wants double
 // quotes, /bin/sh gets the bulletproof single-quote form.
 string quotePath(const string& s) {
 #ifdef _WIN32
@@ -328,6 +323,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         return "update not started: the current binary could not be kept (" + reason + "). Nothing was changed.";
     };
     auto pipeline = [opt, result, failureText](bool waiting, chrono::steady_clock::time_point waitBegan) {
+        auto stopping = []() { return g_stop || g_updateEnd; };
         if (waiting) eventLog("[update] waiting for the first-run check of the last update");
         auto waitSec = updateWaitSec(opt.graceSec);
         if (const char* value = getenv("ANCHORBOLT_TEST_UPDATE_WAIT_SEC")) {
@@ -341,7 +337,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             long n = strtol(value, &end, 10);
             if (end != value && !*end && n > 0 && n <= 60000) {
                 auto until = chrono::steady_clock::now() + chrono::milliseconds(n);
-                while (!g_stop && chrono::steady_clock::now() < until)
+                while (!stopping() && chrono::steady_clock::now() < until)
                     this_thread::sleep_for(chrono::milliseconds(10));
             }
         }
@@ -349,6 +345,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         bool keepPrevious = false, committed = false;
 #ifdef _WIN32
         bool movedAside = false;
+#else
+        uintmax_t originalSize = 0;
+        fs::file_time_type originalTime{};
+        bool originalKnown = false;
 #endif
         string waitLimit;
         struct StagedBackup {
@@ -377,6 +377,14 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (backup.status == BackupStatus::Failed) return;
             staged.pending = false;
             committed = true;
+#ifndef _WIN32
+            error_code ec;
+            originalSize = fs::file_size(opt.runPath, ec);
+            if (!ec) {
+                originalTime = fs::last_write_time(opt.runPath, ec);
+                originalKnown = !ec;
+            }
+#endif
 #ifdef _WIN32
             if (movedAside || (!keepPrevious && backup.status == BackupStatus::Kept)) {
                 lock_guard<mutex> lock(g_updateMutex);
@@ -389,10 +397,43 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 g_updateBackupMade = false;
             }
         };
+        auto putBack = [&]() {
+            if (!committed || backup.status != BackupStatus::Kept) return;
+            lock_guard<mutex> binaryLock(g_updateBinaryMutex);
+            error_code ec;
+#ifdef _WIN32
+            if (keepPrevious) {
+                if (movedAside) {
+                    fs::rename(opt.runPath + ".old", opt.runPath, ec);
+                    eventLog(ec ? "[update] the previous binary could not be put back: " + ec.message() :
+                                  "[update] the previous binary was put back");
+                }
+                return;
+            }
+#else
+            if (fs::exists(opt.runPath, ec) && originalKnown) {
+                auto size = fs::file_size(opt.runPath, ec);
+                if (!ec && size == originalSize) {
+                    auto time = fs::last_write_time(opt.runPath, ec);
+                    if (!ec && time == originalTime) return;
+                }
+            }
+#endif
+            string reason;
+            if (restorePreviousBinary(opt.runPath, reason))
+                eventLog("[update] the previous binary was put back");
+            else eventLog("[update] the previous binary could not be put back: " + reason);
+        };
+        auto stopped = [&](const string& cmd = "") {
+            eventLog("[update] stopped: start is ending" +
+                     (cmd.empty() ? string() : "; the step was ended: " + cmd));
+            g_updateFailed = true;
+            putBack();
+        };
         {
             unique_lock<mutex> binaryLock(g_updateBinaryMutex, defer_lock);
             for (;;) {
-                if (waiting && g_stop) {
+                if (waiting && stopping()) {
                     eventLog("[update] stopped while waiting for the first-run check of the last update");
                     return;
                 }
@@ -427,10 +468,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             } else if (waiting) eventLog("[update] the check of the last update is over; going on");
             if (keepPrevious && waitLimit.empty())
                 eventLog("[update] the previous binary is kept as it is: the current one did not pass its first run");
-            if (g_stop) return;
+            if (stopping()) { binaryLock.unlock(); stopped(); return; }
             staged.pending = !keepPrevious;
             backup = keepPrevious ? BinaryBackup{BackupStatus::Kept, ""} : stageCurrentBinary(opt.runPath);
-            if (opt.updateCustom && !g_stop && backup.status != BackupStatus::Failed) commitBackup();
+            if (opt.updateCustom && !stopping() && backup.status != BackupStatus::Failed) commitBackup();
         }
         const string& reason = backup.reason;
         if (backup.status == BackupStatus::NothingToKeep)
@@ -450,7 +491,8 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             result->done = true;
         }
         result->cv.notify_one();
-        if (backup.status == BackupStatus::Failed || (!committed && g_stop)) return;
+        if (backup.status == BackupStatus::Failed) return;
+        if (stopping()) { stopped(); return; }
 #ifdef _WIN32
         _putenv_s("GIT_TERMINAL_PROMPT", "0");  // never hang on a credential prompt
 #else
@@ -459,23 +501,10 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         eventLog("[update] started (" + to_string(opt.updateCmds.size()) +
                          " steps in " + opt.projectDir + ")");
         string gitBefore = gitHash(opt.projectDir);
-#ifdef _WIN32
-        // The live binary was renamed away for the build. Any end without
-        // a new binary must put it back for the next launch.
-        auto restoreIfMissing = [&]() {
-            if (!committed || backup.status != BackupStatus::Kept || (keepPrevious && !movedAside)) return;
-            lock_guard<mutex> binaryLock(g_updateBinaryMutex);
-            error_code ec;
-            if (!fs::exists(opt.runPath, ec))
-                fs::rename(opt.runPath + (keepPrevious ? ".old" : ".prev"), opt.runPath, ec);
-        };
-#else
-        auto restoreIfMissing = []() {};
-#endif
 
         bool ok = true;
         for (size_t i = 0; i < opt.updateCmds.size(); ++i) {
-            if (!committed && g_stop) return;
+            if (stopping()) { stopped(); return; }
             const string& cmd = opt.updateCmds[i];
             eventLog("[update] $ " + cmd);
 #ifdef _WIN32
@@ -483,26 +512,21 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
 #else
             string full = "cd " + quotePath(opt.projectDir) + " && (" + cmd + ") 2>&1";
 #endif
-            FILE* f = popen(full.c_str(), "r");
-            if (!f) {
+            auto step = sysutil::runStep(full, stopping,
+                [](const string& line) { eventLog("[update] " + line); });
+            if (step.end == sysutil::StepResult::Stopped) { stopped(cmd); return; }
+            if (step.end == sysutil::StepResult::NotStarted) {
                 eventLog("[update] FAILED to launch: " + cmd);
                 ok = false;
                 break;
             }
-            char buf[4096];
-            while (fgets(buf, sizeof(buf), f)) {
-                string line(buf);
-                while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
-                    line.pop_back();
-                if (!line.empty()) eventLog("[update] " + line);
-            }
-            int st = pclose(f);
-#ifdef _WIN32
-            int code = st;
-#else
-            int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-#endif
+            int code = step.code;
             if (code != 0) {
+                // A shared stop signal can end the step before start observes it.
+                auto until = chrono::steady_clock::now() + chrono::milliseconds(500);
+                while (!stopping() && chrono::steady_clock::now() < until)
+                    this_thread::sleep_for(chrono::milliseconds(10));
+                if (stopping()) { stopped(cmd); return; }
                 string fmsg = "update FAILED (exit " + to_string(code) + "): " + cmd +
                               " - app keeps running on the old binary";
                 eventLog("[update] " + fmsg);
@@ -538,8 +562,12 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 }
             }
             if (i == 0 && !opt.updateCustom) {
-                lock_guard<mutex> binaryLock(g_updateBinaryMutex);
-                if (g_stop) return;
+                unique_lock<mutex> binaryLock(g_updateBinaryMutex);
+                if (stopping()) {
+                    binaryLock.unlock();
+                    stopped();
+                    return;
+                }
                 commitBackup();
                 if (backup.status == BackupStatus::Failed) {
                     string text = "update stopped: the current binary could not be kept (" +
@@ -558,7 +586,6 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 // pipeline oddity): nothing to restart onto.
                 eventLog("[update] pipeline produced no binary at " + opt.runPath +
                                  "; app keeps running");
-                restoreIfMissing();
                 ok = false;
             }
         }
@@ -577,7 +604,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             g_restartRequested = true;
         } else {
             g_updateFailed = true;
-            restoreIfMissing();
+            putBack();
         }
     };
     bool waiting;
@@ -636,7 +663,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
         return {true, "update started: it waits for the first-run check of the last update - progress streams into the log"};
     unique_lock<mutex> lock(result->mu);
     auto until = chrono::steady_clock::now() + chrono::seconds(10);
-    while (!result->done && !g_stop && chrono::steady_clock::now() < until)
+    while (!result->done && !(g_stop || g_updateEnd) && chrono::steady_clock::now() < until)
         result->cv.wait_for(lock, chrono::milliseconds(100));
     if (!result->done)
         return {true, "update started: keeping the current binary first - progress streams into the log"};
