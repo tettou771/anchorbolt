@@ -8,19 +8,42 @@ using namespace tc;
 
 namespace startimpl {
 
-bool configArgument(const vector<string>& args, fs::path& path) {
+// Every option of start and whether a value follows. parseArgs knows no other, and the
+// options read before it find their way with the same list.
+const map<string, bool>& startFlags() {
+    static const map<string, bool> flags = {
+        {"-p", true}, {"--path", true}, {"--config", true}, {"--cwd", true}, {"--log-dir", true},
+        {"--port", true}, {"--grace", true}, {"--watchdog-timeout", true}, {"--update-timeout", true},
+        {"--log-keep", true}, {"--spool-keep", true}, {"--spool-max-mb", true}, {"--no-disk", false},
+        {"--server", true}, {"--no-server", false}, {"--token", true}, {"--token-file", true},
+        {"--pair", true}, {"--ws-port", true}, {"--ws-url", true}, {"--deny-update", false},
+        {"--deny-reboot", false}, {"--deny-call", false}, {"--deny-restart", false},
+        {"--monitor-only", false}, {"--no-screenshots", false}, {"--mcp-token", false},
+        {"--thumb-interval", true}, {"--thumb-width", true}, {"--thumb-quality", true}};
+    return flags;
+}
+
+// The last value of an option that is needed before parseArgs (empty = not given).
+static bool earlyArgument(const vector<string>& args, const vector<string>& names, fs::path& path) {
     path.clear();
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--") break;
-        if (args[i] != "--config") continue;
+        auto flag = startFlags().find(args[i]);
+        if (flag == startFlags().end() || !flag->second) continue;
+        bool wanted = find(names.begin(), names.end(), args[i]) != names.end();
         if (i + 1 == args.size()) {
-            cerr << "anchorbolt start: --config needs a value" << endl;
+            if (!wanted) break;
+            cerr << "anchorbolt start: " << args[i] << " needs a value" << endl;
             return false;
         }
-        path = args[++i];
+        ++i;
+        if (wanted) path = args[i];
     }
     return true;
 }
+
+bool configArgument(const vector<string>& args, fs::path& path) { return earlyArgument(args, {"--config"}, path); }
+bool pathArgument(const vector<string>& args, fs::path& path) { return earlyArgument(args, {"-p", "--path"}, path); }
 
 bool parseArgs(const vector<string>& args, StartOptions& opt) {
     fs::path config;
@@ -28,13 +51,19 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
     int configs = 0;
     for (size_t i = 0; i < args.size(); ++i) {
         const string& a = args[i];
+        const auto known = startFlags().find(a);
         auto next = [&](const char* flag) -> optional<string> {
-            if (i + 1 >= args.size()) {
+            if (!known->second || i + 1 >= args.size()) {
                 cerr << "anchorbolt agent: " << flag << " needs a value" << endl;
                 return nullopt;
             }
             return args[++i];
         };
+        if (known == startFlags().end() && a != "--") {
+            cerr << "anchorbolt start: unexpected argument '" << a
+                 << "' (use -p <path> for the app, app arguments go after --)" << endl;
+            return false;
+        }
         if      (a == "--cwd")      { auto v = next("--cwd");      if (!v) return false; opt.cwd = *v; }
         else if (a == "--log-dir")  { auto v = next("--log-dir");  if (!v) return false; opt.logDir = *v; }
         else if (a == "--port")     { auto v = next("--port");     if (!v) return false; opt.port = stoi(*v); opt.portExplicit = true; }
@@ -83,15 +112,14 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
             ++i; // Loaded in the pre-pass; report a repeated option only here.
             if (++configs == 2) configWarning(opt, "--config is given twice; the last one counts");
         }
-        else if (a == "-p" || a == "--path") { auto v = next("-p"); if (!v) return false; opt.runPath = *v; }
+        else if (a == "-p" || a == "--path") { auto v = next("-p"); if (!v) return false; opt.runPath = *v; opt.runPathSet = true; }
         else if (a == "--") {
             // Everything after -- goes to the app verbatim.
             opt.appArgs.assign(args.begin() + i + 1, args.end());
             break;
         }
         else {
-            cerr << "anchorbolt start: unexpected argument '" << a
-                 << "' (use -p <path> for the app, app arguments go after --)" << endl;
+            cerr << "anchorbolt start: " << a << " is not handled" << endl;   // only in startFlags()
             return false;
         }
     }
@@ -176,14 +204,18 @@ fs::path resolveApp(fs::path input, vector<string>& tried) {
 // Config file: JSON with comments allowed. Loaded BEFORE flags, so flags win.
 // The token itself is deliberately NOT a config key — configs get committed
 // to git; secrets live in `tokenFile` (a path) or the ANCHORBOLT_TOKEN env.
-bool loadConfig(const fs::path& path, StartOptions& opt) {
+bool loadConfig(const fs::path& given, StartOptions& opt) {
+    // Absolute: relative paths in the file count from its folder.
+    error_code ec;
+    fs::path path = fs::absolute(given, ec);
+    if (ec) path = given;
     string text;
     if (string reason = readConfigFile(path, text); !reason.empty()) {
         cerr << "anchorbolt start: cannot read config " << path.string() << ": " << reason << endl;
         return false;
     }
     auto result = parseConfig(text);
-    const string configName = fs::absolute(path).string();
+    const string configName = path.string();
     if (!result.error.empty()) {
         cerr << "anchorbolt start: " << configName << ": " << result.error << endl;
         return false;
@@ -195,10 +227,40 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         cerr << "anchorbolt start: " << configName << ": " << e.what() << endl;
         return false;
     }
-    opt.configPath = fs::absolute(path).string();
+    opt.configPath = configName;
     opt.configMistakes = std::move(result.mistakes);
-    logNotice("anchorbolt") << "config loaded: " << path.string();
+    logNotice("anchorbolt") << "config loaded: " << configName;
     return true;
+}
+
+// Exactly one file is read: --config, else with -p the anchorbolt.json of that folder and
+// no other, else the one in the current folder.
+bool loadStartConfig(const vector<string>& args, StartOptions& opt) {
+    fs::path config, app;
+    if (!configArgument(args, config) || !pathArgument(args, app)) return false;
+    if (!config.empty()) return loadConfig(config, opt);
+    auto choice = findConfig(app);
+    if (!choice.error.empty()) {
+        cerr << "anchorbolt start: " << choice.error << endl;
+        return false;
+    }
+    opt.configExpected = choice.file.string();
+    return !choice.found || loadConfig(choice.file, opt);
+}
+
+// The "app" of the config in the -p folder, for a folder without an app of its own name.
+// Spelled as `cd <folder> && start` spells it: the spelling names the state folder.
+fs::path configAppInFolder(const StartOptions& opt) {
+    if (!opt.runPathSet || opt.configApp.empty()) return {};
+    error_code ec;
+    fs::path folder = opt.runPath.empty() ? fs::current_path(ec) : fs::absolute(opt.runPath, ec);
+    if (ec || !fs::is_directory(folder, ec)) return {};
+    if (!fs::equivalent(folder, fs::path(opt.configPath).parent_path(), ec) || ec) return {};
+#ifndef _WIN32
+    folder = fs::canonical(folder, ec);   // what getcwd() says there
+    if (ec) return {};
+#endif
+    return folder / opt.configApp;
 }
 
 // Where the paired identity persists: ALWAYS the platform-private state dir
@@ -385,6 +447,7 @@ bool promptOnboard(StartOptions& opt, const string& intro) {
 string configTemplate() {
     return
         "{\n"
+        "  // Relative paths in this file count from the folder it is in.\n"
         "  // The app to supervise: a TrussC project dir, a .app bundle, or a binary.\n"
         "  \"app\": \"./bin/myApp.app/Contents/MacOS/myApp\",\n"
         "  // Working directory, app port, update commands and startup grace (seconds).\n"
@@ -409,7 +472,8 @@ string configTemplate() {
         "  // \"tokenFile\": \"anchorbolt.token\",\n"
         "\n"
         "  // An autostart entry carries only the settings of anchorbolt.json in the folder\n"
-        "  // given to -p (for a binary: the folder it is in), whatever --config this start used.\n"
+        "  // given to -p (for a binary: the folder it is in, or the one above a bin folder),\n"
+        "  // whatever --config this start used.\n"
         "  // Remote control works unless denyCall is true, and only if the app\n"
         "  // registered control tools (mcp::setToolLevel(mcp::ToolLevel::Control)). Remote update\n"
         "  // (git pull + rebuild) is allowed by default for operators; set denyUpdate\n"

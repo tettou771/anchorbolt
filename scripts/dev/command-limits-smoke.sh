@@ -39,6 +39,8 @@
 #      config. MCP refusals take at most 3 s without queueing approvals. Pending
 #      approvals are denied when the venue starts refusing; removing the options
 #      restores commands after the first heartbeat. Adds about 1–2 minutes.
+#      An autostart entry run from another folder has the settings of the
+#      anchorbolt.json in the -p folder, and only those.
 #   6. Refusal records, lost settings, other live apps, edited entries,
 #      updates that change config, and accepted reboots that do not stop start.
 #      Updates stop the app for builds, keep heartbeats and logs flowing, and
@@ -1172,7 +1174,7 @@ PYENTRY
     MISTAKE_AFTER=$(start_event_cursor)
     start_venue "$T/reboot-ok" --deny-call
     check "entry-only config sends a later heartbeat" heartbeats_continue
-    check "entry-only config sends no config mistake note" mistake_notes_equal 0
+    check "entry config read from another folder sends its mistake note once" mistake_notes_equal 1
     check "misspelt entry setting reports missing option once" [ "$(grep -Fc "$information" "$T/start.log")" = 1 ]
     check "misspelt entry setting reports missing option once in log" [ "$(venue_log | grep -Fc "$information")" = "$((LOG_INFORMATION_BEFORE + 1))" ]
     check "misspelt entry config is usable" [ "$(grep -Fc 'could not start this app now' "$T/start.log")" = 0 ]
@@ -1238,6 +1240,92 @@ PYENTRY
         rm -f "$ENTRY_CONFIG"
     done
 
+    log "5h. a start from another folder has the refusals of the -p folder's config"
+    REFUSAL_TOKEN=$TOKEN
+    use_app smoke-entry
+    ENTRY_PROJECT=$T/entry-app
+    ENTRY_HOME=$T/entry-home   # where a desktop that ignores Path= runs the entry
+    mkdir -p "$ENTRY_PROJECT/bin" "$ENTRY_PROJECT/work" "$ENTRY_HOME"
+    cp "$T/app/mcpapp" "$ENTRY_PROJECT/bin/entry-app"
+    jq -n --argjson port "$MCP_PORT" \
+        '{denyCall:true, denyUpdate:true, cwd:"work", port:$port, watchdogTimeout:3}' > "$ENTRY_PROJECT/anchorbolt.json"
+    VENUE_APP=$ENTRY_PROJECT start_venue "$T/reboot-ok"   # the entry has no token: save the identity
+    stop_venue
+    autostart_off
+    "$BIN" autostart on --desktop-file -p "$ENTRY_PROJECT" > "$T/entry-on.log" 2>&1
+    check "5h. autostart on names the settings of the -p folder" grep -Fq \
+        'refusal settings in it now: denyCall, denyUpdate' "$T/entry-on.log"
+    python3 - "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop > "$T/entry-exec" <<'PYEXEC'
+import shlex, sys
+line = next(l for l in open(sys.argv[1]) if l.startswith('Exec='))
+print(*shlex.split(line[len('Exec='):]), sep='\n')
+PYEXEC
+    ENTRY_EXEC=()
+    while IFS= read -r word; do ENTRY_EXEC+=("$word"); done < "$T/entry-exec"
+    check "5h. the entry runs start -p <folder>" [ "${ENTRY_EXEC[*]}" = "$BIN start -p $ENTRY_PROJECT" ]
+    unread_notes() {  # notes about a config that is not read, since $ENTRY_AFTER
+        curl -sf --max-time 2 "$URL/api/alert/$APP_ID?after=$ENTRY_AFTER" |
+            jq -r '.alerts[] | select(.event == "note" and (.text | contains(" is not read "))) | .text'
+    }
+    unread_note_once() { [ "$(unread_notes)" = "$left_out" ]; }
+    start_entry_home() {  # the entry's command, run from $ENTRY_HOME
+        rm -f "$T/app.pid"
+        : > "$T/entry-start.log"
+        (cd "$ENTRY_HOME" && exec "${ENTRY_EXEC[@]}") > "$T/entry-start.log" 2>&1 &
+        START_PID=$!; ab_track_pid "$START_PID"
+        echo "$START_PID" > "$T/start.pid"
+    }
+    entry_home_up() {
+        local pid; pid=$(app_pid)
+        [ -n "$pid" ] && app_state | jq -e --argjson pid "$pid" '.live == true and .health.app.pid == $pid' >/dev/null
+    }
+    entry_home_refuses() {  # $1 = label
+        check "5h. $1: the server sees the app" ab_wait_until 30 entry_home_up
+        check "5h. $1: the config of the -p folder is loaded" \
+            [ "$(grep -Fc "config loaded: $ENTRY_PROJECT/anchorbolt.json" "$T/entry-start.log")" = 1 ]
+        check "5h. $1: its refusals are in effect" grep -Fq \
+            "commands refused here: call (config \"denyCall\": true), update (config \"denyUpdate\": true); config file: $ENTRY_PROJECT/anchorbolt.json" \
+            "$T/entry-start.log"
+        check "5h. $1: caps" caps_match '.call == false and .update == false and .restart == true'
+        check "5h. $1: a call is refused" http_refusal call tc_set --deny-call
+        check "5h. $1: the app runs in the folder next to the config" \
+            [ "$(readlink "/proc/$(app_pid)/cwd")" = "$ENTRY_PROJECT/work" ]
+    }
+    ENTRY_AFTER=$(start_event_cursor)
+    start_entry_home
+    entry_home_refuses "empty folder"
+    check "5h. empty folder: no config is left out" [ "$(grep -Fc 'is not read' "$T/entry-start.log")" = 0 ]
+    check "5h. empty folder: no note about it" eval 'heartbeats_continue && [ -z "$(unread_notes)" ]'
+    stop_venue
+    printf '%s\n' '{"denyReboot":true}' > "$ENTRY_HOME/anchorbolt.json"
+    start_entry_home
+    entry_home_refuses "config in the current folder"
+    check "5h. config in the current folder: reboot is not refused" caps_match '.reboot == true'
+    left_out="$ENTRY_HOME/anchorbolt.json is not read (config: $ENTRY_PROJECT/anchorbolt.json); to use it, pass --config $ENTRY_HOME/anchorbolt.json"
+    check "5h. the config left out is named once" [ "$(grep -Fc 'is not read' "$T/entry-start.log")" = 1 ]
+    check "5h. it is named with the way to use it" grep -Fq "$left_out" "$T/entry-start.log"
+    check "5h. the same line arrives as a note" ab_wait_until 30 unread_note_once
+    check "5h. a later heartbeat" heartbeats_continue
+    check "5h. the note stays one" unread_note_once
+    stop_venue
+    rm -f "$ENTRY_PROJECT/anchorbolt.json"
+    LOSS='this start refuses less than the last one: call is not refused any more (was set by config "denyCall": true)'
+    start_entry_home
+    check "5h. no config in the -p folder: the current folder's is still not read" ab_wait_until 30 grep -Fq \
+        "$ENTRY_HOME/anchorbolt.json is not read (config: none); to use it, pass --config $ENTRY_HOME/anchorbolt.json" "$T/entry-start.log"
+    check "5h. no config in the -p folder: nothing is refused" ab_wait_until 30 grep -Fq \
+        'commands refused here: none; config file: none' "$T/entry-start.log"
+    check "5h. no config in the -p folder: the loss names the file to write" ab_wait_until 30 eval \
+        'grep -F "$LOSS" "$T/entry-start.log" | grep -Fq " in $ENTRY_PROJECT/anchorbolt.json"'
+    stop_venue
+    jq -n --argjson port "$MCP_PORT" '{cwd:"absent", port:$port}' > "$ENTRY_PROJECT/anchorbolt.json"
+    start_entry_home
+    check "5h. a working directory that does not exist is named" ab_wait_until 30 grep -Fq \
+        "the app's working directory $ENTRY_PROJECT/absent does not exist" "$T/entry-start.log"
+    check "5h. the app is still tried" ab_wait_until 30 grep -Fq 'app exited (code 126)' "$T/entry-start.log"
+    stop_venue
+    autostart_off
+    use_app smoke "$REFUSAL_TOKEN"
 fi
 stop_serve
 

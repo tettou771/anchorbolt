@@ -523,7 +523,7 @@ Monitoring alone needs only the HTTP route.
 >
 > An `anchorbolt autostart` entry carries
 > only the file (in the folder given to `autostart on -p`; for a binary, the folder it
-> is in): `start` tells you each time it starts when a setting in effect is not in there, with the key to
+> is in, or the one above a `bin` folder): `start` tells you each time it starts when a setting in effect is not in there, with the key to
 > write. A `start` that refuses less than the one before says so, in its log and
 > in the dashboard's event list. Both are information; nothing is refused because of
 > them.
@@ -621,7 +621,8 @@ direct execution.
 
 For a permanent install, put everything in a config file and let the OS start
 it. `anchorbolt start --generate-config` prints a commented template to start
-from; `anchorbolt start` next to an `anchorbolt.json` picks it up automatically:
+from. Save it as `anchorbolt.json` in the app's folder; `anchorbolt start` in that folder
+and `anchorbolt start -p <folder>` from anywhere read it:
 
 ```jsonc
 {
@@ -636,7 +637,13 @@ from; `anchorbolt start` next to an `anchorbolt.json` picks it up automatically:
 
 There's no `id` or `server` key — the id comes from the token, and the URL given
 once with `--server` is remembered with it. `tokenFile` points at a
-gitignored file holding the `tc-...` token; or pair once (step 8) and omit it.
+gitignored file holding the `tc-...` token; or pair once (step 8) and omit it. Relative
+paths in the file count from the folder it is in.
+
+With `-p`, only the `anchorbolt.json` of that folder counts. One in the directory you run
+`start` from is not read then (a warning names it); to use a file from another place, pass
+`--config <file>`. The line `config loaded: ...` says which one it is
+([Which config file](ARCHITECTURE.md#two-binaries-one-codebase)).
 
 Logs go to the platform-conventional place by default
 (`~/Library/Logs/anchorbolt/<binary>-<hash>/logs/` on macOS,

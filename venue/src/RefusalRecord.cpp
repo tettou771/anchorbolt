@@ -72,8 +72,9 @@ void join(string& out, const string& text, const string& sep = ", ") {
 }
 Json readConfig(const fs::path& file, string& error, bool& exists) {
     error_code ec;
-    exists = fs::exists(file, ec);
-    if (ec || (exists && !fs::is_regular_file(file, ec))) {
+    auto status = fs::symlink_status(file, ec);   // a link that leads nowhere is there, too
+    exists = fs::exists(status);
+    if (!fs::status_known(status) || (exists && !fs::is_regular_file(file, ec))) {
         error = "cannot open file";
         return Json::object();
     }
@@ -201,11 +202,17 @@ string lostRefusals(const RefusalSettings& before, const RefusalSettings& after,
     return "this start refuses less than the last one: " + text + "; to keep it, write " + restore + " in " + refusalText(config.string());
 }
 
+// The file to write a refusal in so that the next start has it: an autostart entry's, if
+// there is one for this app, else this start's.
+fs::path refusalConfigFile(const StartOptions& opt, const vector<AutostartEntry>& entries) {
+    for (const auto& e : entries)
+        if (autostartEntryCoversApp(e.app, opt.runPath)) return findConfig(e.app).file;
+    return opt.configPath.empty() ? opt.configExpected : opt.configPath;
+}
+
 void beginRefusalRecord(const StartOptions& opt, PushSender* push) {
     fs::path own = pairTokenFile(opt.runPath).parent_path();
-    fs::path config = opt.configPath.empty() ? fs::absolute("anchorbolt.json") : fs::path(opt.configPath);
-    for (const auto& e : autostartEntries())
-        if (autostartEntryCoversApp(e.app, opt.runPath)) { config = e.workDir / "anchorbolt.json"; break; }
+    fs::path config = refusalConfigFile(opt, autostartEntries());
     auto records = previousRecords(own.parent_path(), opt.runPath, own);
     for (const auto& [file, read] : records) {
         if (!read.usable()) {
@@ -362,6 +369,13 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         write(file, "{broken");
         expect("broken record", !readRefusalRecord(file).usable());
         error_code ec;
+        fs::create_symlink(temp.path / "nowhere", temp.path / "hanging.json", ec);
+        if (!ec) {
+            string error;
+            bool exists;
+            readConfig(temp.path / "hanging.json", error, exists);
+            expect("plan config link that leads nowhere", exists && error == "cannot open file");
+        } else skip(1, "config links", "no symlinks");
         fs::create_symlink(app, temp.path / "alias", ec);
         if (!ec) expect("same app through symlink", sameApp(app, temp.path / "alias"));
         else skip(2, "record symlinks", "no symlinks");
@@ -393,7 +407,7 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         records = previousRecords(base, app, own);
         expect("unreadable own record retained for reporting", records.size() == 2 && newestRecord(records)->written == 900 &&
             any_of(records.begin(), records.end(), [](const auto& entry) { return !entry.read.usable(); }));
-        vector<AutostartEntry> entries{{app.string(), temp.path, temp.path / "entry.desktop", ""}};
+        vector<AutostartEntry> entries{{app.string(), temp.path / "entry.desktop", ""}};
         constexpr int fifoChecks = 5;
         for (bool fifo : {false, true}) {
 #ifdef _WIN32
@@ -417,6 +431,28 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
             for (const auto& nonregular : {file, config}) fs::remove(nonregular);
         }
         writeRefusalRecord(file, r);
+        {
+            fs::path dir = temp.path / "started";
+            fs::create_directories(dir / "bin");
+            write(dir / "bin/started", "fixture");
+            write(dir / "anchorbolt.json", "{}");
+            StartOptions opt;
+            opt.runPath = (dir / "bin/started").string();
+            expect("lost refusals name the -p folder's config", loadStartConfig({"-p", dir.string()}, opt) &&
+                refusalConfigFile(opt, {}) == dir / "anchorbolt.json");
+            expect("lost refusals name the config an entry reads", refusalConfigFile(StartOptions{opt},
+                {{opt.runPath, dir / "entry.desktop", ""}}) == dir / "anchorbolt.json");
+            fs::remove(dir / "anchorbolt.json");
+            StartOptions none;
+            none.runPath = opt.runPath;
+            expect("lost refusals name the -p folder without a config", loadStartConfig({"-p", dir.string()}, none) &&
+                none.configPath.empty() && refusalConfigFile(none, {}) == dir / "anchorbolt.json");
+            StartOptions binary;
+            binary.runPath = opt.runPath;
+            expect("lost refusals name the project folder for a binary in bin", loadStartConfig({"-p", opt.runPath}, binary) &&
+                refusalConfigFile(binary, {}) == dir / "anchorbolt.json" &&
+                refusalConfigFile(binary, {{opt.runPath, dir / "entry.desktop", ""}}) == dir / "anchorbolt.json");
+        }
         expect("failed record write", !writeRefusalRecord(base / "absent/refusals.json", r));
         auto plan = [&] {
             ostringstream out;

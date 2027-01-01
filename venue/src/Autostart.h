@@ -20,7 +20,6 @@ bool autostartRegistered(const std::string& appPath);
 
 struct AutostartEntry {
     std::string app;
-    std::filesystem::path workDir;
     std::filesystem::path file;
     std::string changed;
 };

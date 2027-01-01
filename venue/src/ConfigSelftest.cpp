@@ -93,6 +93,299 @@ vector<string> spellings(const string& name) {
     }
     return {lower, upper, kebab, snake, title};
 }
+// Which file `start` reads, and what its relative paths count from. Changes the current folder.
+int startConfigSelftest(const fs::path& root, const function<void(const string&, bool)>& expect) {
+    int skipped = 0;
+    auto write = [](const fs::path& path, const string& text) {
+        fs::create_directories(path.parent_path());
+        ofstream out(path, ios::binary);
+        out << text;
+        if (!out) throw runtime_error("cannot write fixture");
+    };
+    struct Run { bool ok; StartOptions opt; string errors; };
+    auto run = [](const vector<string>& args) {
+        ostringstream errors;
+        auto* saved = cerr.rdbuf(errors.rdbuf());
+        Run r;
+        r.ok = loadStartConfig(args, r.opt) && parseArgs(args, r.opt);
+        cerr.rdbuf(saved);
+        r.errors = errors.str();
+        return r;
+    };
+    auto reads = [&](const vector<string>& args, fs::path file) {
+        auto r = run(args);
+        return r.ok && r.opt.configPath == file.make_preferred().string();
+    };
+    const string name = "anchorbolt.json";
+    const fs::path home = root / "home", app = root / "app", other = root / "other", bare = root / "bare";
+    for (const auto& dir : {home, app, other, bare}) fs::create_directories(dir);
+    write(app / name, R"({"denyCall":true})");
+    write(app / "bin/app", "fixture");
+    write(bare / "bin/bare", "fixture");
+    const vector<string> withApp{"-p", app.string()};
+
+    fs::current_path(home);
+    auto r = run(withApp);
+    expect("-p folder config is read from another cwd", r.ok && r.opt.denyCall &&
+        r.opt.configPath == (app / name).string() && unreadConfigWarning(r.opt.runPath, r.opt.configPath).empty());
+    write(home / name, R"({"denyUpdate":true})");
+    r = run(withApp);
+    expect("-p folder config wins over the current folder", r.ok && r.opt.denyCall && !r.opt.denyUpdate);
+    string here;
+    unreadConfigWarning(r.opt.runPath, r.opt.configPath, &here);
+    expect("the line about the current folder's config is given apart", here.find((home / name).string() + " is not read") == 0);
+    here.clear();
+    unreadConfigWarning(app, "", &here);
+    expect("the line about another config is not", here.find((app / name).string()) == string::npos);
+    expect("the losing config is warned about once", unreadConfigWarning(r.opt.runPath, r.opt.configPath) == vector<string>{
+        (home / name).string() + " is not read (config: " + (app / name).string() + "); to use it, pass --config " +
+        (home / name).string()});
+    r = run({"-p", bare.string()});
+    expect("current folder config is not read with -p, also when its folder has none", r.ok &&
+        r.opt.configPath.empty() && !r.opt.denyUpdate && r.opt.configExpected == (bare / name).string());
+    expect("that config is warned about once", unreadConfigWarning(r.opt.runPath, r.opt.configPath) == vector<string>{
+        (home / name).string() + " is not read (config: none); to use it, pass --config " + (home / name).string()});
+    expect("current folder config is read without -p", reads({}, home / name));
+    expect("the last -p counts", reads({"-p", bare.string(), "--path", app.string()}, app / name));
+    expect("-p after the separator is the app's", reads({"--", "-p", app.string()}, home / name));
+    write(other / "x.json", "{}");
+    expect("--config wins over both", reads({"-p", app.string(), "--config", (other / "x.json").string()}, other / "x.json"));
+    fs::current_path(other);
+    expect("relative --config counts from the current folder", reads({"-p", app.string(), "--config", "x.json"}, other / "x.json"));
+    fs::current_path(app);
+    for (const string path : {".", "./", "../app"}) {
+        r = run({"-p", path});
+        expect("-p folder is the current one " + path, r.ok && r.opt.configPath == (app / name).string() &&
+            unreadConfigWarning(r.opt.runPath, r.opt.configPath).empty());
+    }
+
+    fs::current_path(home);
+    const string binary = (app / "bin/app").string();
+    expect("-p binary in bin reads the project folder", reads({"-p", binary}, app / name));
+    write(app / "bin" / name, "{}");
+    r = run({"-p", binary});
+    expect("-p binary reads the folder it is in", r.ok && r.opt.configPath == (app / "bin" / name).string());
+    auto warnings = unreadConfigWarning(r.opt.runPath, r.opt.configPath);
+    expect("the project folder's config loses and is named", warnings.size() == 2 &&
+        warnings[0].find((app / name).string() + " is not read") == 0);
+    fs::current_path(app / "bin");
+    for (const string path : {"app", "./app", "../bin/app"})
+        expect("-p relative binary " + path, reads({"-p", path}, app / "bin" / name));
+    fs::remove(app / "bin" / name);
+    for (const string path : {"app", "./app", "../bin/app"})
+        expect("-p relative binary in bin " + path, reads({"-p", path}, app / name));
+    fs::current_path(home);
+    write(app / "tool/app", "fixture");
+    expect("-p binary elsewhere does not read the folder above", run({"-p", (app / "tool/app").string()}).opt.configPath.empty());
+    fs::create_directories(app / "bundles/x.app/Contents/MacOS");
+    write(app / "bundles" / name, "{}");
+    expect("-p .app bundle reads the folder it is in", reads({"-p", (app / "bundles/x.app").string()}, app / "bundles" / name));
+    fs::create_directories(app / "bin/x.app/Contents/MacOS");
+    expect("-p .app bundle in bin reads the project folder", reads({"-p", (app / "bin/x.app").string()}, app / name));
+
+    // A binary inside a bundle counts as the bundle, whatever is next to it.
+    for (const auto& [bundle, expected] : vector<pair<string, fs::path>>{
+             {"bundles/x.app", app / "bundles" / name}, {"bin/x.app", app / name}}) {
+        const fs::path inner = app / bundle / "Contents/MacOS/x";
+        write(inner, "fixture");
+        write(inner.parent_path() / name, "{}");
+        expect("-p binary inside a bundle reads what -p .app reads: " + bundle, reads({"-p", inner.string()}, expected));
+        fs::current_path(inner.parent_path());
+        expect("-p relative binary inside a bundle: " + bundle, reads({"-p", "./x"}, expected) &&
+            reads({"-p", "../MacOS/x"}, expected));
+        fs::current_path(home);
+    }
+    write(app / "plain/Contents/MacOS/x", "fixture");
+    write(app / "plain/Contents/MacOS" / name, "{}");
+    expect("-p binary in a MacOS folder outside a bundle reads the folder it is in",
+        reads({"-p", (app / "plain/Contents/MacOS/x").string()}, app / "plain/Contents/MacOS" / name));
+    for (const string path : {"bin/bare", "bin/x.app", "bin/x.app/Contents/MacOS/x"}) {
+        r = run({"-p", (bare / path).string()});
+        expect("without a config the project folder is where one would be: " + path, r.ok && r.opt.configPath.empty() &&
+            r.opt.configExpected == (bare / name).string());
+    }
+
+    write(app / name, R"({"cwd":"work","log":{"dir":"logs"}})");
+    r = run(withApp);
+    expect("relative cwd counts from the config folder", r.opt.cwd == (app / "work").string());
+    expect("relative log.dir counts from the config folder", r.opt.logDir == (app / "logs").string());
+    r = run({"--config", "../app/" + name});
+    expect("relative paths count from the folder of a relative --config",
+        fs::path(r.opt.cwd).lexically_normal() == app / "work" && fs::path(r.opt.cwd).is_absolute());
+    write(app / name, Json{{"cwd", other.string()}, {"log", {{"dir", home.string()}}}}.dump());
+    r = run(withApp);
+    expect("absolute cwd and log.dir unchanged", r.opt.cwd == other.string() && r.opt.logDir == home.string());
+    write(app / name, R"({"cwd":"","log":{"dir":""}})");
+    r = run(withApp);
+    expect("empty cwd and log.dir stay not given", r.ok && r.opt.cwd.empty() && r.opt.logDir.empty());
+    r = run({"-p", app.string(), "--cwd", "work", "--log-dir", "logs"});
+    expect("relative --cwd and --log-dir count from the current folder", r.opt.cwd == "work" && r.opt.logDir == "logs");
+    write(app / "notify.url", "https://example.invalid/file\n");
+    write(app / name, R"({"notify":[{"urlFile":"notify.url"}]})");
+    expect("urlFile next to the -p folder's config", run(withApp).opt.sinks.size() == 1);
+    fs::current_path(app);
+    expect("urlFile next to an automatically found config", run({}).opt.sinks.size() == 1);
+
+    // The path of the app names its state folder: the same spelling as `cd <folder> && start`.
+    write(bare / "bin/player", "fixture");
+    write(app / name, R"({"app":"./bin/player"})");
+    write(app / "bin/player", "fixture");
+    write(other / name, R"({"app":"./bin/player"})");
+    write(other / "bin/player", "fixture");
+    vector<string> tried;
+    fs::current_path(other);
+    const string inFolder = installFolderName(resolveApp(run({}).opt.runPath, tried));
+    fs::current_path(home);
+    r = run({"-p", other.string()});
+    expect("config app used when the -p folder has no app", r.ok && resolveApp(r.opt.runPath, tried).empty() &&
+        fs::equivalent(configAppInFolder(r.opt), other / "bin/player"));
+    expect("config app in the -p folder keeps the install folder name",
+        installFolderName(resolveApp(configAppInFolder(r.opt), tried)) == inFolder);
+    r = run(withApp);
+    expect("-p app wins over config app", r.ok && resolveApp(r.opt.runPath, tried) == app / "bin/app");
+    r = run({"-p", bare.string(), "--config", (other / name).string()});
+    expect("config app of another folder is not used for the -p folder", r.ok && configAppInFolder(r.opt).empty());
+    r = run({"--config", (other / name).string()});
+    expect("config app without -p needs no fallback", r.ok && configAppInFolder(r.opt).empty());
+
+    // FNV-1a of the absolute path as spelled, written out: the folder names must not change.
+    auto folderName = [](const string& path) {
+        uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : path) { h ^= c; h *= 1099511628211ull; }
+        char hex[17];
+        snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
+        return fs::path(path).stem().string() + "-" + hex;
+    };
+    auto keeps = [&](const string& what, const vector<string>& args, fs::path spelled) {
+        auto got = run(args);
+        expect("install folder name unchanged " + what, got.ok &&
+            installFolderName(resolveApp(got.opt.runPath, tried)) == folderName(spelled.make_preferred().string()));
+    };
+    fs::current_path(root);
+    keeps("plain", {"-p", "app"}, root / "app/bin/app");
+    keeps("binary inside a bundle", {"-p", "app/bin/x.app/Contents/MacOS/x"}, root / "app/bin/x.app/Contents/MacOS/x");
+#ifndef _WIN32
+    keeps("./", {"-p", "./app"}, root / "./app/bin/app");
+    keeps("..", {"-p", "home/../app"}, root / "home/../app/bin/app");
+    fs::current_path(other);
+    keeps("\"app\": \"./bin/x\"", {}, other / "./bin/player");
+    fs::current_path(root);
+    keeps("--config ./other", {"--config", "./other/" + name}, root / "./other/./bin/player");
+#else
+    skipped += 4;   // fs::absolute takes the "." and ".." out there
+    cout << "SKIP 4 spelled paths of install folders (POSIX only)" << endl;
+#endif
+    for (const string folder : {"bin", "Bin", "BIN"}) {
+        fs::path project = root / ("case-" + folder);
+        write(project / folder / "x", "fixture");
+        write(project / name, "{}");
+        bool above = folder == "bin";
+#ifdef _WIN32
+        above = true;
+#endif
+        r = run({"-p", (project / folder / "x").string()});
+        expect("the folder above " + folder, r.ok && r.opt.configPath == (above ? (project / name).string() : ""));
+    }
+
+    error_code ec;
+    fs::create_symlink(root / "nowhere", root / "probe", ec);
+    if (!ec) {
+        fs::path hanging = root / "hanging", real = root / "real";
+        write(hanging / "bin/hanging", "fixture");
+        fs::create_symlink(root / "nowhere", hanging / name);
+        auto refused = [&](const vector<string>& args, const fs::path& link) {
+            auto got = run(args);
+            return !got.ok && got.errors.find("anchorbolt start: cannot read config " + link.string() + ": ") == 0;
+        };
+        fs::current_path(home);
+        expect("a config link that leads nowhere stops start, -p folder", refused({"-p", hanging.string()}, hanging / name));
+        expect("a config link that leads nowhere stops start, above bin",
+            refused({"-p", (hanging / "bin/hanging").string()}, hanging / name));
+        expect("a config link that leads nowhere stops start, --config",
+            refused({"--config", (hanging / name).string()}, hanging / name));
+        fs::current_path(hanging);
+        expect("a config link that leads nowhere stops start, current folder", refused({}, hanging / name));
+        string here;
+        r = run({"-p", bare.string()});
+        expect("a config link that leads nowhere is named when it is not read", r.ok &&
+            unreadConfigWarning(r.opt.runPath, r.opt.configPath, &here) == vector<string>{(hanging / name).string() +
+                " is not read (config: none); to use it, pass --config " + (hanging / name).string()} && !here.empty());
+        expect("a config link that leads nowhere is named once", unreadConfigWarning(hanging, "").size() == 1);
+        fs::current_path(home);
+        write(real / "bin/real", "fixture");
+        write(real / name, "{}");
+        fs::create_symlink(real / "bin" / "real", bare / "tool");
+        auto found = unreadConfigWarning(bare / "tool", "");
+        expect("the config above the bin of a linked binary is named", any_of(found.begin(), found.end(),
+            [&](const string& w) { return w.find((real / name).string() + " is not read") == 0; }));
+        fs::remove(bare / "tool");
+        fs::remove_all(hanging);
+    } else {
+        skipped += 7;
+        cout << "SKIP 7 config links (no symlinks)" << endl;
+    }
+    ec.clear();
+    fs::current_path(root);
+    fs::create_directory_symlink(root, root / "link", ec);
+    if (!ec) {
+        keeps("through a symlink", {"-p", "link/app"}, root / "link/app/bin/app");
+        expect("-p through a symlink reads its config", reads({"-p", "link/app"}, root / "link/app" / name));
+    } else {
+        skipped += 2;
+        cout << "SKIP 2 install folder through a symlink (no symlinks)" << endl;
+    }
+
+    write(app / name, "{broken");
+    fs::current_path(home);
+    r = run(withApp);
+    expect("broken -p folder config stops start", !r.ok && r.errors.find((app / name).string() + ": config parse error") != string::npos);
+    fs::remove(app / name);
+    fs::create_directory(app / name);
+    expect("unreadable -p folder config stops start", !run(withApp).ok);
+#ifndef _WIN32
+    if (geteuid() != 0) {
+        fs::remove(app / name);
+        write(app / name, "{}");
+        fs::permissions(home, fs::perms::none);
+        r = run(withApp);
+        bool warned = !unreadConfigWarning(r.opt.runPath, r.opt.configPath).empty();
+        auto here = run({});
+        fs::permissions(home, fs::perms::owner_all);
+        expect("current folder that cannot be entered, with -p", r.ok && !warned && r.opt.configPath == (app / name).string());
+        expect("current folder that cannot be entered, without -p", !here.ok &&
+            here.errors.find("anchorbolt start: cannot ") == 0);
+    } else {
+        skipped += 2;
+        cout << "SKIP 2 current folder that cannot be entered (not checked as root)" << endl;
+    }
+    fs::path gone = root / "gone";
+    fs::create_directory(gone);
+    fs::current_path(gone);
+    fs::remove(gone, ec);
+    if (!ec) {
+        write(app / name, "{}");
+        expect("deleted current folder, with -p", reads(withApp, app / name));
+        expect("deleted current folder, without -p", run({}).errors == "anchorbolt start: cannot tell the current directory\n");
+    } else {
+        skipped += 2;
+        cout << "SKIP 2 deleted current folder" << endl;
+    }
+    skipped += 2;
+    cout << "SKIP 2 drive-relative and rooted paths (Windows only)" << endl;
+#else
+    skipped += 4;
+    cout << "SKIP 4 current folder that cannot be entered or was deleted (POSIX only)" << endl;
+    fs::remove(app / name);
+    write(app / name, R"({"cwd":"\\work"})");
+    fs::current_path(app);
+    string drive = app.root_name().string();
+    expect("drive-relative -p", drive.size() != 2 || reads({"-p", drive + "bin\\app"}, app / name));
+    expect("rooted path without a drive in the config",
+        fs::path(run(withApp).opt.cwd) == app.root_name() / "\\work");
+#endif
+    fs::current_path(root);
+    return skipped;
+}
 } // namespace
 
 int cmdConfigSelftest(const vector<string>&) {
@@ -201,10 +494,11 @@ int cmdConfigSelftest(const vector<string>&) {
             StartOptions opt;
             applyConfig(result.json, opt, file);
             auto snapshot = applied(opt);
+            if (key.path == "cwd" || key.path == "log.dir") value = (temp.path / "fixture").string();
             if (snapshot.contains(key.path)) expect(key.path + " applied", snapshot[key.path] == value);
             else if (key.path == "app") expect("app resolved next to config", opt.runPath == (temp.path / "fixture").string());
             else if (key.path == "tokenFile") expect("tokenFile read", opt.token == "fixture-token");
-            else if (key.path == "log") expect("log applied", opt.logDir == "fixture");
+            else if (key.path == "log") expect("log applied", opt.logDir == (temp.path / "fixture").string());
             else if (key.path == "spool") expect("spool applied", opt.spoolMaxMB == 19 && opt.spoolMaxSet);
             else if (key.path == "thumb") expect("thumb applied", opt.thumbIntervalSec == 19);
             else if (key.state != ConfigState::Retired) {
@@ -741,6 +1035,39 @@ int cmdConfigSelftest(const vector<string>&) {
             StartOptions invalid;
             expect("parseArgs rejects " + row.second, !parseArgs(row.first, invalid));
         }
+        // The options read before parseArgs must see the same arguments as parseArgs does:
+        // every option alone, and the forms that decide where an option ends.
+        auto agree = [&](const vector<string>& args) {
+            ostringstream errors;
+            auto* saved = cerr.rdbuf(errors.rdbuf());
+            StartOptions parsed;
+            fs::path path, config;
+            bool early = pathArgument(args, path) && configArgument(args, config), ok = parseArgs(args, parsed);
+            cerr.rdbuf(saved);
+            return early && ok && path == fs::path(parsed.runPath) ? path.string() : "no";
+        };
+        write(temp.path / "1", "fixture-token\n");
+        for (const auto& [flag, value] : startFlags()) {
+            vector<string> args{"-p", "first", flag};
+            if (value) args.push_back(flag == "--token-file" ? (temp.path / "1").string() : "1");
+            args.insert(args.end(), {"-p", "last"});
+            expect("arguments are read alike after " + flag, agree(args) == "last");
+        }
+        expect("arguments are read alike, --path", agree({"-p", "one", "--path", "two"}) == "two");
+        expect("arguments are read alike, separator", agree({"-p", "one", "--", "-p", "two", "-p"}) == "one");
+        expect("arguments are read alike, no -p", agree({"--no-server", "--", "-p", "two"}).empty());
+        expect("arguments are read alike, -p as a value", agree({"-p", "one", "--cwd", "-p"}) == "one" &&
+            agree({"--config", "-p", "-p", "two"}) == "two" && agree({"-p", "--config", "--no-server"}) == "--config");
+        for (const string flag : {"-p", "--path"}) {
+            write(file, "{broken");
+            ostringstream errors;
+            auto* saved = cerr.rdbuf(errors.rdbuf());
+            StartOptions unread, parsed;
+            bool loads = loadStartConfig({"--config", file.string(), flag}, unread), parses = parseArgs({flag}, parsed);
+            cerr.rdbuf(saved);
+            expect(flag + " without a value reads no config", !loads && !parses &&
+                errors.str().find("anchorbolt start: " + flag + " needs a value\n") == 0);
+        }
         StartOptions timeout;
         expect("update timeout default", timeout.updateTimeoutSec == 0);
         for (int seconds : {45, 1800, 0, -1})
@@ -822,6 +1149,9 @@ int cmdConfigSelftest(const vector<string>&) {
         expect("relative loaded path", unreadConfigWarning({}, "anchorbolt.json").empty());
         expect("loaded app config leaves current warning", unreadConfigWarning(appDir, (appDir / "anchorbolt.json").string()).size() == 1);
         expect("loaded current config leaves app warning", unreadConfigWarning(appDir, "anchorbolt.json").size() == 1);
+        expect("warning says how to use the file", unreadConfigWarning(current, "") == vector<string>{
+            (current / "anchorbolt.json").string() + " is not read (config: none); to use it, pass --config " +
+            (current / "anchorbolt.json").string()});
         write(appDir / "app", "fixture");
         expect("binary folder", unreadConfigWarning(appDir / "app", "") == unreadConfigWarning(appDir, ""));
         constexpr int symlinkChecks = 2;
@@ -833,6 +1163,7 @@ int cmdConfigSelftest(const vector<string>&) {
             expect("symlink loaded file", unreadConfigWarning({}, (temp.path / "alias/anchorbolt.json").string()).empty());
             if (checks - before != symlinkChecks) expect("symlink check count", false);
         } else skip(symlinkChecks, "config symlinks", "no symlinks");
+        skipped += startConfigSelftest(temp.path / "start", expect);
         fs::current_path(temp.path);
         write(temp.path / "app", "fixture");
         constexpr int entryChecks = 4;
@@ -840,7 +1171,7 @@ int cmdConfigSelftest(const vector<string>&) {
         int entryBefore = checks;
         write(file, R"({"deny-call":true})");
         RefusalSettings settings{{"denyCall", {true, false}}};
-        vector<AutostartEntry> entries{{(temp.path / "app").string(), temp.path, temp.path / "entry.desktop", ""}};
+        vector<AutostartEntry> entries{{(temp.path / "app").string(), temp.path / "entry.desktop", ""}};
         auto missing = autostartMissingOptions(settings, (temp.path / "app").string(), entries);
         expect("autostart near miss is missing setting", missing.size() == 1 && missing[0].invalidReason.empty() &&
             missing[0].options.size() == 1 && missing[0].options[0].flag == "--deny-call");

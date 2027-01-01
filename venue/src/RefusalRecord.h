@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Autostart.h"
 #include <TrussC.h>
 #include <filesystem>
 #include <functional>
@@ -36,6 +37,7 @@ RecordRead readRefusalRecord(const std::filesystem::path& file);
 bool writeRefusalRecord(const std::filesystem::path& file, const RefusalRecord& record);
 std::string lostRefusals(const RefusalSettings& before, const RefusalSettings& after,
                          const std::filesystem::path& config);
+std::filesystem::path refusalConfigFile(const StartOptions& opt, const std::vector<AutostartEntry>& entries);
 void beginRefusalRecord(const StartOptions& opt, PushSender* push);
 void printRefusalPlan(std::ostream& out, const std::filesystem::path& app,
                       const std::filesystem::path& config);

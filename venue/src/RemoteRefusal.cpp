@@ -111,13 +111,14 @@ vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings
     if (app.empty() || refusalConfig(settings).empty()) return missing;
     for (const auto& entry : entries) {
         if (!autostartEntryCoversApp(entry.app, app)) continue;
-        fs::path path = entry.workDir / "anchorbolt.json";
+        auto choice = findConfig(entry.app);
+        fs::path path = choice.file;
         Json config;
         string invalidReason;
         try {
             error_code ec;
             if (!fs::is_regular_file(path, ec)) {
-                if (fs::exists(path, ec) || ec) invalidReason = "cannot open file";
+                if (choice.found || !choice.error.empty()) invalidReason = "cannot open file";
             } else {
                 string text;
                 invalidReason = readConfigFile(path, text);
@@ -1178,7 +1179,7 @@ int cmdDenySelftest(const vector<string>&) {
         auto entries = autostartEntries();
         expect("entry count ignores backups and wrong extensions", entries.size() == 4 && autostartApps().size() == 4);
         for (const auto& entry : entries)
-            expect("entry working directory " + entry.file.filename().string(), entry.workDir == appDir);
+            expect("entry config " + entry.file.filename().string(), findConfig(entry.app).file == appDir / "anchorbolt.json");
         fs::path project = temp.path / "project";
         fs::create_directories(project / "bin");
         write(project / "bin/project", "fixture");
