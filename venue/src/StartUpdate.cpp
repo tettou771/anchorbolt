@@ -602,8 +602,13 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                         this_thread::sleep_for(chrono::milliseconds(10));
                     if (endUpdate() != EndUpdate::No) { stopped(cmd, step.left); return; }
                     eventLog("[update] update FAILED (exit " + to_string(step.code) + "): " + cmd +
-                             (appStopped ? " - the previous binary is used" : " - the app keeps running"));
-                    alert("update failed at step " + to_string(i + 1) + " (exit " + to_string(step.code) + ")", failed());
+                             (appStopped ? "" : " - the app keeps running"));
+                    const auto state = failed();   // it logs when it puts the binary back, or cannot
+                    if (state == PutBack::Unchanged)
+                        eventLog("[update] the binary is still the one from before the update");
+                    if (state == PutBack::NoBackup)
+                        eventLog("[update] there is no previous binary to put back");
+                    alert("update failed at step " + to_string(i + 1) + " (exit " + to_string(step.code) + ")", state);
                     return;
                 }
                 // Smart skip, DEFAULT pipeline only (there step 1 IS the pull; a
