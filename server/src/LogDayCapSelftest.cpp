@@ -277,7 +277,7 @@ int cmdSelftest(const vector<string>& args) {
                        {"pos", {{"file", "venue.jsonl"}, {"end", 1000}, {"lines", 1}, {"n", midnight.files.gen + 1}}}};
         c.expect(fileutil::appendDurable(midnightDir / "log-2027-01-02.jsonl", dumpSafeRow(newRow)),
                  "append first batch after midnight");
-        midnight.cap = move(midnightPlan.next);
+        midnight.cap = std::move(midnightPlan.next);
         {
             lock_guard<mutex> appsLock(g_appsMutex);
             auto& app = g_apps.at("midnight-selftest");
