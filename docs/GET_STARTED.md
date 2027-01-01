@@ -1143,9 +1143,8 @@ shows what is registered for the app — the file, the command line, the working
 directory, the config that `start` will read, whether it runs — and then asks what to
 do: register, remove, show the file, or quit. To register, it asks how the app should
 start and shows the whole file it is going to write; only after the last `[y/n]` does
-it write anything. That question and the first one have no default: Enter alone asks
-again. The question about the method has one where it can be told which
-fits, and says why.
+it write anything. No question has a default: Enter alone asks again. At the question
+about the method it names the one it recommends here, and why.
 
 What it registers is `anchorbolt start -p <app>` when this user logs in to the
 desktop; the server URL and token come from the identity saved when you paired
@@ -1157,14 +1156,15 @@ entry does not stop a `start` that runs; the command prints how to stop it.
 On Linux there are two methods, neither needs root. Other operating systems are not
 supported yet.
 
-| method | file | when it is the default |
+| method | file | when it is recommended |
 |---|---|---|
 | systemd user unit | `~/.config/systemd/user/` | the desktop has reached `graphical-session.target` |
 | desktop autostart entry | `~/.config/autostart/` | this is a desktop session and that target is not active (the unit would never start there), or `systemctl --user` does not answer |
 
-An app that is registered already keeps its method by default. From an SSH login
-without a desktop there is no default, because it cannot be told whether the desktop
-will reach that target.
+For an app that is registered already, the method in use is recommended, unless it is a
+unit that would not start on this desktop. From an SSH login without a desktop nothing is
+recommended, because it cannot be told whether the desktop will reach that target. Where
+only one method is possible, it is not asked.
 
 The unit starts with the graphical session and restarts AnchorBolt if it exits with an
 error — for example while the app binary is missing during an update. It
@@ -1177,7 +1177,9 @@ retries every 30 s instead. A desktop autostart entry is started once per login 
 again after an error.
 
 If an entry was edited by hand, or points at an `anchorbolt` in another place, the
-command shows each line that differs, as it is now and as it would be written. Only
+command shows each line that differs, as it is now and as it would be written. If only the
+`PATH` in the unit differs (it is the one of the shell that registered it), that is shown
+when you register again, before the last question, and not in the state. Only
 entries it wrote itself are looked at: another way to start the app that you set up
 yourself is neither found nor changed. What follows `--token` or `--pair`, and the
 values of `Environment=` other than `PATH`, appear as `***`; only *show the file* prints
