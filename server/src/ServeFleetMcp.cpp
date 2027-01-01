@@ -32,6 +32,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -97,14 +98,14 @@ Json fleetToolsList() {
         "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and the latest fps, uptime, memory and version from health.app, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit from health.venue (fields left out when absent). log.full means today's lines after log.since are not stored. hours says whether the app is inside its scheduled hours (in / out / unset, with nextFrom, the next start, when out); an offline app whose hours are out is expected to be off.",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
-        "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
+        "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock. Lines tagged [server] instead of [app] or [sup] are this server's own, about its daily log limit.",
         Json{{"app", appArg["app"]},
              {"query", {{"type", "string"}, {"description", "Substring to match (case-insensitive). Empty matches everything."}}},
              {"days", {{"type", "integer"}, {"description", "How many recent days of files to scan (default 7)"}}},
              {"limit", {{"type", "integer"}, {"description", "Max matching lines returned (default 100)"}}}},
         Json::array({"app"})));
     tools.push_back(tool("tail_logs",
-        "The last N stored log lines for an app (app log + supervisor events interleaved as received). Lines start with the time this server got them; a time inside the text is the venue's own clock.",
+        "The last N stored log lines for an app (app log + supervisor events interleaved as received). Lines start with the time this server got them; a time inside the text is the venue's own clock. Lines tagged [server] instead of [app] or [sup] are this server's own, about its daily log limit.",
         Json{{"app", appArg["app"]},
              {"lines", {{"type", "integer"}, {"description", "Line count (default 50)"}}}},
         Json::array({"app"})));
@@ -158,6 +159,15 @@ Json fleetToolsList() {
              {"args", {{"type", "object"}, {"description", "Tool arguments (optional)"}}}},
         Json::array({"app", "tool"})));
     return Json{{"tools", tools}};
+}
+
+// A stored log text with its line breaks (a venue's file has none inside a
+// line) as spaces, so that it cannot look like several rows of the output.
+static string onOneLine(string text) {
+    for (const char* brk : {"\n", "\r", "\v", "\f", "\xc2\x85", "\xe2\x80\xa8", "\xe2\x80\xa9"})
+        for (size_t at = 0; (at = text.find(brk, at)) != string::npos; ++at)
+            text.replace(at, strlen(brk), " ");
+    return text;
 }
 
 bool fleetToolKnown(const string& name) {
@@ -320,7 +330,14 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
                     transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
                     if (lower.find(query) == string::npos) continue;
                 }
-                lines.push_back(withUtcOffset(date + " " + j.value("at", "")) + " [" + j.value("src", "app") + "] " + text);
+                // A daily cap marker row (only the server writes "cap") is
+                // tagged [server]; a venue's row is always [app] or [sup].
+                string src = j.value("src", "app");
+                if (j.contains("cap")) {
+                    src = "server";
+                    if (text.rfind("[server] ", 0) == 0) text.erase(0, 9);
+                }
+                lines.push_back(withUtcOffset(date + " " + j.value("at", "")) + " [" + src + "] " + onOneLine(text));
             }
             for (auto it = lines.rbegin(); it != lines.rend() && (int)hits.size() < limit; ++it) {
                 hits.push_back(*it);

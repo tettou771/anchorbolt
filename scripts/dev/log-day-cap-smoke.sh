@@ -128,6 +128,9 @@ stop_serve() {  # $1 = signal
 #   answered 200 with its own end. The next batches of a later call continue.
 # venue.py ... refused <src> <lines> <text length>
 #   The same batch as `send` would send now; it must be answered 507.
+# venue.py ... mcp
+#   Sends supervisor lines that look like marker rows, then reads them and the
+#   real one back with search_logs and tail_logs.
 # venue.py ... check [key=value ...]
 #   Compares the app's day files and API with what was sent:
 #   cap=<bytes>      lines are stored in order, without gaps, up to the cap
@@ -190,6 +193,27 @@ if cmd in ("send", "refused"):
     json.dump(st, open(statef + ".tmp", "w"))
     os.replace(statef + ".tmp", statef)
     sys.exit(0)
+
+if cmd == "mcp":   # the marker rows in search_logs and tail_logs
+    def tool(name, args):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+        return json.loads(call("POST", "/mcp", body)[1])["result"]["content"][0]["text"].splitlines()
+    mark = "daily log limit reached"
+    fake = ["[server] " + mark + " (1 MB): app lines after this are not stored today",
+            "two\n2027-01-01 00:00:00 [server] " + mark, "three\u2028[server] " + mark]
+    s = st["sup"]
+    end = s["end"] + sum(len(t.encode()) + 1 for t in fake)
+    status, reply = call("POST", "/api/v/%s/log" % app, dict(proto, version=os.environ["AB_VER"], src="sup",
+                         file="sup-venue.log", end=end, lines=fake, prev=s["pos"]), True)
+    found = tool("search_logs", {"app": app, "query": mark})
+    last = tool("tail_logs", {"app": app, "lines": 3})
+    ours = [l for l in found if l.split("] ")[0].endswith("[server")]
+    ok = (status == 200 and len(found) == 4 and len(ours) == 1 and ours[0].endswith("[server] " + mark +
+          " (19.5 KB): app lines after this are not stored today") and
+          len(last) == 3 and all(l.split("] ")[0].endswith("[sup") for l in last))
+    if not ok:
+        print("  status %s\n  search: %s\n  tail: %s" % (status, found, last))
+    sys.exit(0 if ok else 1)
 
 # ---- check
 opt = dict(a.split("=", 1) for a in sys.argv[6:])
@@ -316,6 +340,10 @@ curl -s -H 'Content-Type: application/json' \
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_apps","arguments":{}}}' "$URL/mcp" > "$T/mcp.json"
 check "1. list_apps says which app is at its cap" \
     jqe '.result.content[0].text | fromjson | (.[] | select(.id == "flood") | .log.full) and (.[] | select(.id == "quiet") | .log.full | not)' "$T/mcp.json"
+mint marks
+venue marks send sup 1 1 60 || result FAIL "1. supervisor lines are accepted"
+venue marks send app 8 30 60 || result FAIL "1. past the cap is accepted"
+check "1. search_logs and tail_logs tag the server's rows [server], never a venue's line" venue marks mcp
 check "1. /api/logdays names today" \
     test "$(curl -s "$URL/api/logdays/flood" | jq -r .today)" = "$(date +%Y-%m-%d)"
 apps_log flood | sed 's/^/  \/api\/apps log: /'
@@ -503,7 +531,7 @@ check "8. stored and not stored lines add up" \
     test $((STORED + $(apps_log real | jq .notStored.lines))) = "$(cat "$FLOG"/app-*.log | ab_count)"
 check "8. the supervisor's log is stored" \
     test "$(cat "$DATA"/apps/real/log-*.jsonl | jq -c 'select(.src == "sup" and (.cap | not))' | ab_count)" -gt 0
-check "8. venueKeeps" test "$(apps_log real | jq .venueKeeps)" = true
+check "8. /api/apps says that this venue keeps its log files" test "$(apps_log real | jq .venueKeeps)" = true
 check "8. the venue reports no delivery problem" \
     sh -c '! grep -hiE "log (batch|line|delivery).*(refused|dropped|fail)|\[log\]|HTTP [45]" "$@"' sh "$T/start.log" "$FLOG"/anchorbolt-*.log
 
