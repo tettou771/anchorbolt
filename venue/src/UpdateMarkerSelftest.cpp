@@ -298,13 +298,8 @@ int updateMarkerSelftest(const fs::path& root, const function<void(const string&
                 !fs::exists(binary.string() + ".prev.new") && g_updateFailed &&
                 eventIs(result.empty() ? noBackupText : restoredText));
         }
-        // No binary there, and one cannot be put back. Windows moves a directory at
-        // its path aside, so the name of the temporary copy is occupied there.
-#ifdef _WIN32
-        fs::path blocked = binary.string() + ".rollback";
-#else
+        // A directory at the binary's path prevents putting the binary back.
         fs::path blocked = binary;
-#endif
         auto block = [&]() {
             fs::remove(binary);
             fs::create_directory(blocked);

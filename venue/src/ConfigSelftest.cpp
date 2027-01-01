@@ -124,10 +124,34 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     write(bare / "bin/bare", "fixture");
     const vector<string> withApp{"-p", app.string()};
 
+    for (const auto& [given, wanted] : vector<pair<string, string>>{
+             {"a/", "a"}, {"a//", "a"}, {"a", "a"}, {"./", "."}, {"", ""}, {"/", "/"}}) {
+        fs::path input = given, expected = wanted;
+        expect("trim trailing separators: " + given,
+            withoutTrailingSeparator(input.make_preferred()).string() == expected.make_preferred().string());
+    }
     fs::current_path(home);
+    write(home / name, "{broken");
+    for (const string flag : {"-p", "--path"}) {
+        auto empty = run({flag, ""});
+        expect("empty " + flag + " stops before reading config", !empty.ok &&
+            empty.errors == "anchorbolt start: " + flag + " needs a value\n");
+        empty = run({flag, "", "-p", app.string()});
+        expect("empty " + flag + " before another -p stops before reading config", !empty.ok &&
+            empty.errors == "anchorbolt start: " + flag + " needs a value\n");
+    }
+    fs::remove(home / name);
     auto r = run(withApp);
     expect("-p folder config is read from another cwd", r.ok && r.opt.denyCall &&
         r.opt.configPath == (app / name).string() && unreadConfigWarning(r.opt.runPath, r.opt.configPath).empty());
+    fs::path appSlash = app / "";
+    expect("-p folder with a trailing separator reads the same config", reads({"-p", appSlash.string()}, app / name));
+    vector<string> trimmedTried;
+    const fs::path trimmedBinary = resolveApp(withoutTrailingSeparator(appSlash), trimmedTried);
+    expect("trimmed -p folder keeps its install folder name", !trimmedBinary.empty() &&
+        installFolderName(trimmedBinary) == installFolderName(resolveApp(app, trimmedTried)));
+    expect("trimmed -p binary finds the same binary",
+        resolveApp(withoutTrailingSeparator(app / "bin/app/"), trimmedTried) == app / "bin/app");
     write(home / name, R"({"denyUpdate":true})");
     r = run(withApp);
     expect("-p folder config wins over the current folder", r.ok && r.opt.denyCall && !r.opt.denyUpdate);
@@ -145,9 +169,41 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
         r.opt.configPath.empty() && !r.opt.denyUpdate && r.opt.configExpected == (bare / name).string());
     expect("that config is warned about once", unreadConfigWarning(r.opt.runPath, r.opt.configPath) == vector<string>{
         (home / name).string() + " is not read (config: none); to use it, pass --config " + (home / name).string()});
+#ifndef _WIN32
+    fs::path odd = root / "odd\n\xff" "name";
+    error_code oddError;
+    fs::create_directory(odd, oddError);
+    if (oddError) {
+        odd = root / "odd\nname";
+        fs::create_directory(odd, oddError);
+    }
+    if (!oddError) {
+        write(odd / name, "{}");
+        fs::current_path(odd);
+        r = run(withApp);
+        string note, raw = (odd / name).string(), clean = (root / "oddname" / name).string();
+        auto warnings = unreadConfigWarning(r.opt.runPath, r.opt.configPath, &note);
+        expect("current config paths are cleaned only in the note", r.ok &&
+            note == clean + " is not read (config: " + (app / name).string() + "); to use it, pass --config " + clean &&
+            note.find('\xff') == string::npos && warnings == vector<string>{raw + " is not read (config: " +
+                (app / name).string() + "); to use it, pass --config " + raw});
+        fs::current_path(home);
+        fs::remove_all(odd);
+    } else {
+        ++skipped;
+        cout << "SKIP 1 current config note (folder name refused)" << endl;
+    }
+#else
+    ++skipped;
+    cout << "SKIP 1 current config note (POSIX only)" << endl;
+#endif
     expect("current folder config is read without -p", reads({}, home / name));
     expect("the last -p counts", reads({"-p", bare.string(), "--path", app.string()}, app / name));
     expect("-p after the separator is the app's", reads({"--", "-p", app.string()}, home / name));
+    r = run({"--", "-p", ""});
+    expect("empty -p after the separator is the app's", r.ok && r.opt.configPath == (home / name).string() &&
+        r.opt.appArgs == vector<string>{"-p", ""});
+    expect("empty --config still counts as not given", reads({"--config", ""}, home / name));
     write(other / "x.json", "{}");
     expect("--config wins over both", reads({"-p", app.string(), "--config", (other / "x.json").string()}, other / "x.json"));
     fs::current_path(other);
@@ -180,8 +236,12 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     fs::create_directories(app / "bundles/x.app/Contents/MacOS");
     write(app / "bundles" / name, "{}");
     expect("-p .app bundle reads the folder it is in", reads({"-p", (app / "bundles/x.app").string()}, app / "bundles" / name));
+    expect("-p .app bundle with a trailing separator reads the folder it is in",
+        reads({"-p", (app / "bundles/x.app/").make_preferred().string()}, app / "bundles" / name));
     fs::create_directories(app / "bin/x.app/Contents/MacOS");
     expect("-p .app bundle in bin reads the project folder", reads({"-p", (app / "bin/x.app").string()}, app / name));
+    expect("-p .app bundle in bin with a trailing separator reads the project folder",
+        reads({"-p", (app / "bin/x.app/").make_preferred().string()}, app / name));
 
     // A binary inside a bundle counts as the bundle, whatever is next to it.
     for (const auto& [bundle, expected] : vector<pair<string, fs::path>>{
@@ -241,8 +301,26 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
         fs::equivalent(configAppInFolder(r.opt), other / "bin/player"));
     expect("config app in the -p folder keeps the install folder name",
         installFolderName(resolveApp(configAppInFolder(r.opt), tried)) == inFolder);
+    r = run({"-p", (other / "").string()});
+    expect("config app with a trailing separator keeps the install folder name", r.ok &&
+        resolveApp(r.opt.runPath, tried).empty() && resolveApp(withoutTrailingSeparator(r.opt.runPath), tried).empty() &&
+        installFolderName(resolveApp(configAppInFolder(r.opt), tried)) == inFolder);
     r = run(withApp);
     expect("-p app wins over config app", r.ok && resolveApp(r.opt.runPath, tried) == app / "bin/app");
+    const fs::path both = root / "both";
+    write(both / name, R"({"app":"./bin/player"})");
+    write(both / "bin/player", "fixture");
+    write(both / "bin/both", "fixture");
+    r = run({"-p", (both / "").string()});
+    expect("-p folder with a trailing separator has an app of its own besides the config's", r.ok &&
+        !configAppInFolder(r.opt).empty() && resolveApp(r.opt.runPath, tried).empty() &&
+        resolveApp(withoutTrailingSeparator(r.opt.runPath), tried) == both / "bin/both");
+    // As start -p does: as spelled, without the separator at its end, the config's app.
+    for (const auto& folder : {both, both / ""})
+        expect("own app before the config's: " + folder.string(), startResolveApp(folder, tried) == both / "bin/both");
+    for (const auto& folder : {other, other / ""})
+        expect("config's app without an own one: " + folder.string(),
+            installFolderName(startResolveApp(folder, tried)) == inFolder);
     r = run({"-p", bare.string(), "--config", (other / name).string()});
     expect("config app of another folder is not used for the -p folder", r.ok && configAppInFolder(r.opt).empty());
     r = run({"--config", (other / name).string()});
@@ -259,10 +337,36 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     auto keeps = [&](const string& what, const vector<string>& args, fs::path spelled) {
         auto got = run(args);
         expect("install folder name unchanged " + what, got.ok &&
-            installFolderName(resolveApp(got.opt.runPath, tried)) == folderName(spelled.make_preferred().string()));
+            installFolderName(resolveApp(got.opt.runPath, tried)) == folderName(spelled.make_preferred().string()) &&
+            (!got.opt.runPathSet || startResolveApp(got.opt.runPath, tried) == resolveApp(got.opt.runPath, tried)));
     };
     fs::current_path(root);
     keeps("plain", {"-p", "app"}, root / "app/bin/app");
+    // With a separator at the end an app is found by the name in the build cache or as the
+    // only .app in bin, not by the folder name. Two separators stay in the spelling.
+    const string cache = "build-linux/CMakeCache.txt", bundle = "bin/N.app/Contents/MacOS/N";
+    write(root / "cached" / cache, "TC_APP_OUTPUT_NAME:INTERNAL=player\n");
+    write(root / "cached/bin/player", "fixture");
+    write(root / "only" / bundle, "fixture");
+    write(root / "mixed/bin/mixed", "fixture");
+    write(root / "mixed" / bundle, "fixture");
+    write(root / "stale" / cache, "TC_APP_OUTPUT_NAME:INTERNAL=gone\n");
+    write(root / "stale/bin/stale", "fixture");
+    write(root / "stale" / bundle, "fixture");
+    for (const auto& [folder, plain, slash] : vector<array<string, 3>>{
+             {"cached", "bin/player", "bin/player"}, {"only", bundle, bundle},
+             {"mixed", "bin/mixed", bundle}, {"stale", "bin/stale", bundle}}) {
+        keeps(folder, {"-p", folder}, root / folder / plain);
+        fs::path spelled = folder + "/";
+        keeps(folder + "/", {"-p", spelled.make_preferred().string()}, root / folder / slash);
+#ifndef _WIN32
+        keeps(folder + "//", {"-p", folder + "//"}, root / (folder + "//") / slash);
+#endif
+    }
+#ifdef _WIN32
+    skipped += 4;
+    cout << "SKIP 4 install folders of a path with two separators at its end (POSIX only)" << endl;
+#endif
     keeps("binary inside a bundle", {"-p", "app/bin/x.app/Contents/MacOS/x"}, root / "app/bin/x.app/Contents/MacOS/x");
 #ifndef _WIN32
     keeps("./", {"-p", "./app"}, root / "./app/bin/app");
@@ -293,10 +397,19 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
         fs::path hanging = root / "hanging", real = root / "real";
         write(hanging / "bin/hanging", "fixture");
         fs::create_symlink(root / "nowhere", hanging / name);
-        auto refused = [&](const vector<string>& args, const fs::path& link) {
+        auto refused = [&](const vector<string>& args, const fs::path& link,
+                           const string& reason = "is a link whose target does not exist") {
             auto got = run(args);
-            return !got.ok && got.errors.find("anchorbolt start: cannot read config " + link.string() + ": ") == 0;
+            return !got.ok && got.errors == "anchorbolt start: cannot read config " + link.string() + ": " + reason + "\n";
         };
+        string text = "old contents";
+        expect("read a config link that leads nowhere", readConfigFile(hanging / name, text) ==
+            "is a link whose target does not exist" && text.empty());
+        fs::path loop = root / "config-loop";
+        fs::create_symlink(loop.filename(), loop);
+        expect("a config link to itself keeps the read error", readConfigFile(loop, text) == "cannot read file" &&
+            text.empty() && refused({"--config", loop.string()}, loop, "cannot read file"));
+        fs::remove(loop);
         fs::current_path(home);
         expect("a config link that leads nowhere stops start, -p folder", refused({"-p", hanging.string()}, hanging / name));
         expect("a config link that leads nowhere stops start, above bin",
@@ -321,8 +434,8 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
         fs::remove(bare / "tool");
         fs::remove_all(hanging);
     } else {
-        skipped += 7;
-        cout << "SKIP 7 config links (no symlinks)" << endl;
+        skipped += 9;
+        cout << "SKIP 9 config links (no symlinks)" << endl;
     }
     ec.clear();
     fs::current_path(root);

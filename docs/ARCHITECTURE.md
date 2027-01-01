@@ -83,12 +83,13 @@ neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
    Without a file there, no config is read;
 3. else, without `-p`, the `anchorbolt.json` in the current directory.
 
-So `start -p <folder>` has the same settings from wherever it is run. An `anchorbolt.json`
-in the current directory is not read when `-p` is given; `--config` is the way to use it.
-The line `config loaded: ...` names the file, and a file that is there but is not read
-is named in a warning; with `-p`, the line about the one in the current directory is also
-sent as a `note` event, once per start. The current directory of `start` itself stays as
-it is.
+So `start -p <folder>` has the same settings from wherever it is run. When no app is
+found with a path that ends in a separator (`<folder>/`, `X.app/`), `start` looks again
+without it, before it uses the `app` of the config. An `anchorbolt.json` in the current
+directory is not read when `-p` is given; `--config` is the way to use it. The line
+`config loaded: ...` names the file, and a file that is there but is not read is named
+in a warning; with `-p`, the line about the one in the current directory is also sent as
+a `note` event, once per start. The current directory of `start` itself stays as it is.
 
 Relative paths in the file (`app`, `cwd`, `log.dir`, `tokenFile`, `urlFile`) count from
 the folder of the file; those on the command line (`--cwd` and `--log-dir` too) from the
@@ -127,9 +128,10 @@ that line after changing one of the refusal settings.
 read or is not JSON with an object at the top, when a setting whose value it needs has
 one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read. The
 same when the config `contains a NUL byte`, when `--config` is given without a
-value (`--config needs a value`), when the file is a link that leads nowhere, and when
-the folder to look in cannot be entered. It never goes on as if the file it should read
-were not there. A current directory that cannot be entered or was deleted does not matter
+value (`--config needs a value`), when `-p` is given without a value or with an empty one
+(`-p needs a value`), when the file is a link that leads nowhere (`is a link whose target
+does not exist`), and when the folder to look in cannot be entered. It never goes on as
+if the file it should read were not there. A current directory that cannot be entered or was deleted does not matter
 with `--config` or `-p` and an absolute path; with a relative one, or without them,
 `start` ends with a message and exit status 1.
 
@@ -1259,8 +1261,9 @@ copy then becomes `<binary>.prev`. If that fails, the build does not run, an `al
 says why, the app is started again, and the next Update builds that commit. Roll back
 copies `<binary>.prev` into place, so it can be used again. On Windows a program that runs
 cannot be replaced: Roll back renames it to `<binary>.old`, which is removed when a binary is
-put back the next time, if it is still there. A copy keeps the time of its original, so a build tool
-that compares times links again after a binary was put back.
+put back the next time, if it is still there. When a directory is at the binary's path, nothing is
+put back on any system, and the reason says so (`the path leads to a directory`). A copy keeps the
+time of its original, so a build tool that compares times links again after a binary was put back.
 
 The new binary has to pass the first-run check: a healthy reply, or surviving the boot
 grace without one. If it exits before that, or cannot be started at all, the

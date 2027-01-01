@@ -153,6 +153,11 @@ bool restorePreviousBinary(const fs::path& binary, string& reason, const fs::pat
     error_code ec;
 #ifdef _WIN32
     fs::path target = binary;
+    // The same refusal as below, also before the temp name is touched.
+    if (!target.has_filename() || fs::is_directory(target, ec)) {
+        reason = "resolve " + binary.string() + ": the path leads to a directory";
+        return false;
+    }
 #else
     // Keep the app's symlink (and the backup at the configured path), as the
     // update pipeline does. Stage next to the resolved target for one rename.
