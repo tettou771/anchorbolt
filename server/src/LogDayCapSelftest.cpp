@@ -434,6 +434,8 @@ int cmdSelftest(const vector<string>& args) {
         {"PST", "-0800", "PST"}, {"+09", "+0900", "UTC+09:00"}, {"-03", "-0300", "UTC-03:00"},
         {"", "+0530", "UTC+05:30"}, {"", "-0330", "UTC-03:30"},
         {"Tokyo Standard Time", "+0900", "UTC+09:00"}, {"JST", "+09:00", "server time"},
+        {"UTC", "+0900", "UTC+09:00"}, {"GMT", "-0300", "UTC-03:00"},   // TZ=UTC-9, TZ=GMT+3
+        {"UT", "+0900", "UTC+09:00"}, {"Z", "+0900", "UTC+09:00"},
         {"GMT", "-0000", "UTC"}, {"ABCDE", "+0100", "ABCDE"}, {"ABCDEF", "+0100", "UTC+01:00"},
         {"Jst", "+0900", "UTC+09:00"}, {"JST", "x0900", "server time"},
         {"JST", "+09x0", "server time"}, {"JST", "", "server time"}

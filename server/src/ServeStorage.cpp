@@ -470,7 +470,9 @@ LogClear clearTodaysLog(const fs::path& dataDir, const string& id, const string&
         return fail("could not checkpoint log positions before clearing");
     // A crash leaves the positions and open cap checkpointed. Before replacement,
     // remaining plain rows may close the cap again; after it, replaying the clear
-    // row changes neither. A packed part moved aside stays hidden until retention.
+    // row changes neither. A packed part moved aside is hidden from readers, and a
+    // leftover goes with the stale temp files of packDailyFiles, which finds it by
+    // the ".jsonl.lz4.tmp" in its name: keep that part of the name.
     fs::path packed = path.string() + ".lz4", aside = packed.string() + ".tmpclear";
     bool hasPacked = fs::exists(packed, ec);
     if (ec) return fail("could not check today's packed log");

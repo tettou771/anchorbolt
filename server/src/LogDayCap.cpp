@@ -109,7 +109,8 @@ string zoneText(const string& abbreviation, const string& offset) {
         !all_of(offset.begin() + 1, offset.end(), [](char c) { return c >= '0' && c <= '9'; }))
         return "server time";
     if (offset.substr(1) == "0000") return "UTC";
-    if (abbreviation.size() >= 3 && abbreviation.size() <= 5 &&
+    // TZ=UTC-9 names a zone "UTC" that is nine hours ahead of it.
+    if (abbreviation != "UTC" && abbreviation != "GMT" && abbreviation.size() >= 3 && abbreviation.size() <= 5 &&
         all_of(abbreviation.begin(), abbreviation.end(), [](char c) { return c >= 'A' && c <= 'Z'; }))
         return abbreviation;
     return "UTC" + offset.substr(0, 3) + ":" + offset.substr(3);

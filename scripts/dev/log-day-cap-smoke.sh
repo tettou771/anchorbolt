@@ -583,7 +583,7 @@ check "7. logpos.json has the keys it always had" \
 stop_serve TERM
 
 # TZ strings of POSIX: the sign is the other way round; a name in <> is no word.
-for z in "UTC0 UTC" "<+0530>-5:30 UTC+05:30" "<-03>3 UTC-03:00" "XST-9 XST"; do
+for z in "UTC0 UTC" "<+0530>-5:30 UTC+05:30" "<-03>3 UTC-03:00" "XST-9 XST" "UTC-9 UTC+09:00"; do
     DATA=$T/data-zone-${z##* } SERVE_TZ=${z% *}
     start_serve "$SBIN" "$CAP"
     mint zone
