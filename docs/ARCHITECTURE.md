@@ -86,7 +86,9 @@ neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
 So `start -p <folder>` has the same settings from wherever it is run. An `anchorbolt.json`
 in the current directory is not read when `-p` is given; `--config` is the way to use it.
 The line `config loaded: ...` names the file, and a file that is there but is not read
-is named in a warning. The current directory of `start` itself stays as it is.
+is named in a warning; with `-p`, the line about the one in the current directory is also
+sent as a `note` event, once per start. The current directory of `start` itself stays as
+it is.
 
 Relative paths in the file (`app`, `cwd`, `log.dir`, `tokenFile`, `urlFile`) count from
 the folder of the file; those on the command line (`--cwd` and `--log-dir` too) from the
@@ -125,8 +127,11 @@ that line after changing one of the refusal settings.
 read or is not JSON with an object at the top, when a setting whose value it needs has
 one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read. The
 same when the config `contains a NUL byte`, when `--config` is given without a
-value (`--config needs a value`), and when the folder to look in cannot be entered. It
-never goes on as if the file it should read were not there.
+value (`--config needs a value`), when the file is a link that leads nowhere, and when
+the folder to look in cannot be entered. It never goes on as if the file it should read
+were not there. A current directory that cannot be entered or was deleted does not matter
+with `--config` or `-p` and an absolute path; with a relative one, or without them,
+`start` ends with a message and exit status 1.
 
 ---
 
@@ -1073,7 +1078,9 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
     across reboots, write its key in `anchorbolt.json`.
   - A key in `anchorbolt.json` holds only as far as the people who can change that
     file leave it there. When the file is in the app's repository, that is everyone
-    who can push to it: a remote `update` brings their version.
+    who can push to it: a remote `update` brings their version. The file of the `-p`
+    folder also brings the `update` steps, the `notify` targets and `tokenFile`, so it is
+    trusted like the app's own source.
   - A venue that should not be rebooted remotely sets `--deny-reboot` (`denyReboot`).
     It counts for the `start` it was given to. With several apps on one machine, a
     reboot can still arrive through the `start` of another app, which may even belong
