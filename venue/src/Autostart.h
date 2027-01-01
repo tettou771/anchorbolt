@@ -44,5 +44,9 @@ int autostartRegister(const std::string& appPath, bool showPlan = true);
 // Print every autostart entry anchorbolt has written (for `anchorbolt where`).
 void autostartListForWhere(std::ostream& out);
 
+// A value of an entry as the screen shows it: what follows --token and --pair and, in
+// a unit, every Environment= value but PATH is ***. `key` is the name before the '='.
+std::string autostartShown(const std::string& key, const std::string& value, bool unit);
+
 AutostartEntry readAutostartEntry(const std::filesystem::path& file, bool unit);
 std::string autostartContent(const std::filesystem::path& app, const std::filesystem::path& program, bool unit);

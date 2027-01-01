@@ -5,10 +5,12 @@
 #   1. status and a run without a terminal: state only, nothing written.
 #   2. Registering: Enter asks again at the questions without a default, the
 #      default method follows the desktop session, the last [y/n] decides.
-#   3. An entry changed by hand, one written by an older version, both entries at
-#      once, a file of the same name that is not ours, a failing systemctl.
+#   3. An entry changed by hand (a token in it is not shown), links and drop-ins,
+#      an entry written by an older version, both entries at once, a file of the same
+#      name that is not ours, a failing systemctl.
 #   4. Removing; an app found only through "app" in the config of its folder.
-#   5. The old name `autostart` only names the new one; deploy --autostart registers
+#   5. systemd-analyze verifies units for app paths with special characters.
+#   6. The old name `autostart` only names the new one; deploy --autostart registers
 #      without questions.
 #
 # Nothing of this user is touched: HOME and XDG_* are in a temp dir, and systemctl
@@ -36,7 +38,8 @@ done
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-autostart.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
-trap 'if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "${T:?}"; fi' EXIT
+RUN=
+trap '[ -z "$RUN" ] || rm -rf "${RUN:?}"; if [ "${KEEP:-0}" = 1 ]; then echo "kept $T"; else rm -rf "${T:?}"; fi' EXIT
 export XDG_STATE_HOME=$T/state XDG_CONFIG_HOME=$T/config HOME=$T/home
 export ANCHORBOLT_TEST_RD_ROOT=$T/no-rdesk
 unset SSH_CONNECTION DISPLAY WAYLAND_DISPLAY
@@ -69,7 +72,8 @@ case "\$2 \$3" in
     is-enabled*) if [ -e "\$d/enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
     enable*)
         if [ -e "\$d/enable-fails" ]; then echo "fake enable error" >&2; exit 1; fi
-        touch "\$d/enabled" ;;
+        touch "\$d/enabled"
+        if [ -e "\$d/enable-fails-late" ]; then echo "fake enable error" >&2; exit 1; fi ;;
     disable*) rm -f "\$d/enabled" ;;
     start*|restart*|stop*) echo "\$*" >> "$T/started" ;;
 esac
@@ -78,7 +82,7 @@ FAKE
 chmod +x "$T/tools/systemctl"
 export PATH=$T/tools:$PATH
 
-session() {  # words: up target running enabled enable-fails
+session() {  # words: up target running enabled enable-fails enable-fails-late
     rm -f "$T"/fake/*
     local w; for w in "$@"; do touch "$T/fake/$w"; done
 }
@@ -212,9 +216,19 @@ cp "$UNIT" "$T/before"
 check '3. enable fails: exit 1' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
 check '3. enable fails: the error' has 'fake enable error'
 check '3. enable fails: the file from before is back' same_file "$UNIT" "$T/before"
+check '3. enable fails: it says so' has 'is put back as it was.'
+check '3. enable fails: it was enabled and stays so' test -e "$T/fake/enabled"
 forget
 check '3. enable fails: new file' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
 check '3. enable fails: no file is left' missing "$UNIT"
+check '3. enable fails: it says so' has 'is removed again.'
+session up target enable-fails-late
+check '3. enable fails after making its link: new file' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. neither file nor link is left' eval 'missing "$UNIT" && missing "$T/fake/enabled" && has "is removed again."'
+mkdir -p "$(dirname "$UNIT")"
+cp "$T/before" "$UNIT"
+check '3. enable fails after making its link: replaced file' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. put back, and not enabled' eval 'same_file "$UNIT" "$T/before" && missing "$T/fake/enabled" && has "is put back as it was."'
 forget
 session up target
 mkdir -p "$(dirname "$UNIT")"
@@ -226,6 +240,71 @@ check '3. not ours: the other method' asks 0 "$MENU" r '[y/n]' y
 check '3. not ours: left alone' eval 'same_file "$UNIT" "$T/foreign" && [ -f "$DESK" ]'
 check '3. not ours: only ours is removed' asks 0 "$MENU" d '[y/n]' y
 check '3. not ours: still there' eval 'same_file "$UNIT" "$T/foreign" && missing "$DESK"'
+
+# In a desktop without the target, only the unit possible: still said that it would not start.
+session up
+mkdir -p "$(dirname "$DESK")"
+rm "${UNIT:?}"
+printf '[Desktop Entry]\nExec=/bin/true\n' > "$DESK"
+export DISPLAY=:99
+check '3. desktop file not ours, target not active' asks 0 "$MENU" r 'Write this file? [y/n]' n
+check '3. only the unit is possible' has 'Only one is possible, so it is not asked.'
+check '3. and it would not start here' has 'would not start on this desktop: graphical-session.target is not active'
+unset DISPLAY
+forget
+
+session up target enabled
+SECRET=tc-0123456789abcdef
+mkdir -p "$(dirname "$UNIT")"
+sed "s/^ExecStart=.*/& --token $SECRET --pair $SECRET/; s/^Type=.*/&\nEnvironment=\"API_KEY=$SECRET x\" B=$SECRET\nExecStartPre=\/bin\/x \\\\\n  --token \\\\\n  $SECRET/" "$T/unit" > "$UNIT"
+check '3. the fixture has the token' [ "$(grep -Fc "$SECRET" "$UNIT")" = 3 ]
+check '3. token: status' runs 0 setup-autostart status -p "$APP"
+check '3. token: not in status' eval 'hasnt "$SECRET" && has "$EXEC --token *** --pair ***"'
+check '3. token: nor in the values of the environment' has 'now  "API_KEY=***" B=***'
+check '3. token: no terminal' runs 1 setup-autostart -p "$APP"
+check '3. token: not there either' hasnt "$SECRET"
+check '3. token: registering again' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' n
+check '3. token: not in the plan' eval 'hasnt "$SECRET" && has "drops     --token *** --pair ***"'
+check '3. token: show the file' asks 0 "$MENU" s "$MENU" q
+check '3. token: shown as it is, and announced' eval 'has "$SECRET" && has "a token in it is not hidden here"'
+forget
+
+mkdir -p "$UNIT.d"; printf '[Service]\n' > "$UNIT.d/more.conf"
+check '3. drop-ins left from before: n' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' n
+check '3. drop-ins left from before: in the plan' has "leaves    $UNIT.d  (its drop-in files still apply)"
+forget
+
+mkdir -p "$(dirname "$UNIT")"
+cp "$T/before" "$T/elsewhere.service"
+ln -s "$T/elsewhere.service" "$UNIT"
+session up target enabled
+check '3. link: status' runs 0 setup-autostart status -p "$APP"
+check '3. link: said' has "a link to $T/elsewhere.service"
+session up target enabled enable-fails
+check '3. link: enable fails' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. link: in the plan' has 'the link is replaced, that file stays'
+check '3. link: put back as a link' [ "$(readlink "$UNIT")" = "$T/elsewhere.service" ]
+session up target enabled
+check '3. link: y' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. link: replaced, its file stays' eval '[ ! -L "$UNIT" ] && same_file "$UNIT" "$T/unit" && same_file "$T/elsewhere.service" "$T/before"'
+rm "${UNIT:?}"
+ln -s "$T/gone" "$UNIT"
+session up target
+check '3. dead link: status' runs 0 setup-autostart status -p "$APP"
+check '3. dead link: said' eval 'has "systemd user unit, but the file leads nowhere" && has "a link to $T/gone, which is not there" && hasnt "registered   no"'
+check '3. dead link: n' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' n
+check '3. dead link: kept, and in the plan' eval '[ -L "$UNIT" ] && [ "$(grep -Fc "a link to $T/gone" "$T/out")" = 2 ]'
+session up target enable-fails
+check '3. dead link: enable fails' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. dead link: put back' [ "$(readlink "$UNIT")" = "$T/gone" ]
+session up target
+check '3. dead link: y' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. dead link: replaced' eval '[ ! -L "$UNIT" ] && same_file "$UNIT" "$T/unit" && missing "$T/gone"'
+forget
+mkdir -p "$(dirname "$DESK")"
+ln -s "$T/gone" "$DESK"
+check '3. dead link: removed' asks 0 "$MENU" d '[y/n]' y
+check '3. dead link: no link is left' [ ! -L "$DESK" ]
 
 echo '--- 4. removing, and an app from the config'
 forget
@@ -246,16 +325,49 @@ check '4. app named by the config' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
 check '4. the entry names the folder' grep -Fxq "ExecStart=$EXEC" "$UNIT"
 forget
 
-echo '--- 5. the old name, and deploy'
+echo '--- 5. systemd reads the units'
+# No running user manager is asked: HOME, XDG_* and the runtime dir are empty ones.
+ANALYZE=$(command -v systemd-analyze)
+RUN=$(mktemp -d /tmp/ab-XXXXXX) || exit 2   # short: systemd puts a socket in it
+verify() {
+    env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$RUN" "$ANALYZE" --user verify "$1" > "$T/verify" 2>&1 &&
+        [ ! -s "$T/verify" ]
+}
+printf '[Service]\nExecStart=/bin/true\n' > "$T/plain.service"
+printf '[Service]\nExecStart=/bin/true "open\n' > "$T/broken.service"
+if [ -z "$ANALYZE" ]; then
+    echo 'SKIP 5. units read by systemd (no systemd-analyze here)'
+elif ! verify "$T/plain.service"; then
+    echo "SKIP 5. units read by systemd (systemd-analyze does not verify a plain unit here: $(head -1 "$T/verify"))"
+else
+    check '5. a broken unit is not accepted' eval '! verify "$T/broken.service"'
+    MAIN_APP=$APP
+    session up target
+    for name in 'a space' 'per%cent' 'dol$lar' 'quo"te' 'back\slash' 'all % $ " \ of them'; do
+        APP="$T/apps/$name"
+        mkdir -p "$APP"
+        cp "$MAIN_APP/bin/player" "$APP/app"
+        APP=$APP/app
+        check "5. $name: register" asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+        unit=$(grep -Flx "X-AnchorBolt-App=$APP" "$XDG_CONFIG_HOME"/systemd/user/*.service)
+        check "5. $name: systemd accepts the unit" verify "$unit"
+        check "5. $name: status reads it back" runs 0 setup-autostart status -p "$APP"
+        check "5. $name: not changed by hand, no difference" eval 'has "yes, systemd user unit" && hasnt "by hand" && hasnt "differs"'
+    done
+    APP=$MAIN_APP
+fi
+forget
+
+echo '--- 6. the old name, and deploy'
 for a in '' on off status --help 'on --desktop-file'; do
     # shellcheck disable=SC2086
-    check "5. autostart $a: exit 1" runs 1 autostart $a
-    check "5. autostart $a: the new name" has "'autostart' is now 'setup-autostart'. Nothing was done."
+    check "6. autostart $a: exit 1" runs 1 autostart $a
+    check "6. autostart $a: the new name" has "'autostart' is now 'setup-autostart'. Nothing was done."
 done
 for a in on off --desktop-file; do
-    check "5. setup-autostart $a: exit 1" runs 1 setup-autostart "$a" -p "$APP"
+    check "6. setup-autostart $a: exit 1" runs 1 setup-autostart "$a" -p "$APP"
 done
-check '5. nothing written' missing "$XDG_CONFIG_HOME"
+check '6. nothing written' missing "$XDG_CONFIG_HOME"
 cat > "$T/tools/trusscli" <<'FAKE'
 #!/bin/sh
 [ "$*" = "build --help" ] && echo "  --yes"
@@ -271,14 +383,25 @@ git init -q "$T/src/show"
 echo v0.9.1 > "$T/src/show/.trussc-version"
 git -C "$T/src/show" add .trussc-version
 git -C "$T/src/show" -c user.name=smoke -c user.email=smoke@example.invalid commit -q -m app
-check '5. deploy without a flag or a terminal' runs 0 deploy --no-kiosk "file://$T/src/show" "$T/apps/show"
-check '5. it names the command' eval 'has "anchorbolt setup-autostart -p" && missing "$XDG_CONFIG_HOME"'
-check '5. deploy --autostart asks nothing' runs 0 deploy --no-kiosk --autostart "file://$T/src/show" "$T/apps/show"
-check '5. registered' eval 'has "Written and enabled." && ls "$XDG_CONFIG_HOME"/systemd/user/anchorbolt-show-*.service > /dev/null'
-check '5. it names the command to change it' has "anchorbolt setup-autostart -p '$T/apps/show'"
-check '5. deploy again: already registered' runs 0 deploy --no-kiosk --autostart "file://$T/src/show" "$T/apps/show"
-check '5. it names status' has "anchorbolt setup-autostart status -p '$T/apps/show'"
-check '5. nothing was started in the whole run' eval 'missing "$T/started" && missing "$T/app-ran"'
+check '6. deploy without a flag or a terminal' runs 0 deploy --no-kiosk "file://$T/src/show" "$T/apps/show"
+check '6. it names the command' eval 'has "anchorbolt setup-autostart -p" && missing "$XDG_CONFIG_HOME"'
+mkdir -p "$XDG_CONFIG_HOME/systemd/user"
+SHOW=$(python3 -I -c '
+import sys
+h = 1469598103934665603
+for b in sys.argv[1].encode(): h = (h ^ b) * 1099511628211 % 2**64
+print("anchorbolt-show-%08x.service" % (h % 2**32))' "$T/apps/show")
+ln -s "$T/gone" "$XDG_CONFIG_HOME/systemd/user/$SHOW"
+mkdir "$XDG_CONFIG_HOME/systemd/user/$SHOW.d"
+printf '[Service]\n' > "$XDG_CONFIG_HOME/systemd/user/$SHOW.d/more.conf"
+check '6. deploy --autostart asks nothing' runs 0 deploy --no-kiosk --autostart "file://$T/src/show" "$T/apps/show"
+check '6. registered' eval 'has "Written and enabled." && ls "$XDG_CONFIG_HOME"/systemd/user/anchorbolt-show-*.service > /dev/null'
+check '6. the plan names the dead link it replaces' has "replaces what is there now: a link to $T/gone, which is not there"
+check '6. the plan names the drop-ins' has "$SHOW.d  (its drop-in files still apply)"
+check '6. it names the command to change it' has "anchorbolt setup-autostart -p '$T/apps/show'"
+check '6. deploy again: already registered' runs 0 deploy --no-kiosk --autostart "file://$T/src/show" "$T/apps/show"
+check '6. it names status' has "anchorbolt setup-autostart status -p '$T/apps/show'"
+check '6. nothing was started in the whole run' eval 'missing "$T/started" && missing "$T/app-ran"'
 
 echo "$CHECKS checks, $FAILS failed"
 [ "$FAILS" -eq 0 ]

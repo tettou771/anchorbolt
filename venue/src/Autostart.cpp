@@ -114,6 +114,70 @@ vector<string> execWords(string value, bool unit, bool& ok) {
     return words;
 }
 
+// One word of a line of an entry, and where each of its characters is in the
+// line as written.
+struct RawWord {
+    string text;
+    vector<size_t> at;
+    size_t begin = 0, end = 0;
+};
+
+// Split like execWords, and never fail: false when a quote is left open.
+bool rawWords(const string& line, bool unit, vector<RawWord>& words) {
+    // A desktop entry escapes the whole value once more (see execQuote).
+    string value;
+    vector<size_t> at;
+    for (size_t i = 0; i < line.size(); ++i) {
+        at.push_back(i);
+        if (!unit && line[i] == '\\' && i + 1 < line.size()) ++i;
+        value += line[i];
+    }
+    at.push_back(line.size());
+    RawWord word;
+    char quote = 0;
+    bool started = false;
+    for (size_t i = 0; i < value.size(); ++i) {
+        char c = value[i];
+        if (!quote && (c == ' ' || c == '\t')) {
+            if (started) { word.end = at[i]; words.push_back(word); word = {}; started = false; }
+            continue;
+        }
+        if (!started) { started = true; word.begin = at[i]; }
+        size_t from = at[i];
+        if (c == '\\' && i + 1 < value.size()) c = value[++i];
+        else if (c == '"' || (unit && c == '\'')) {
+            if (!quote) { quote = c; continue; }
+            if (quote == c) { quote = 0; continue; }
+        }
+        word.text += c;
+        word.at.push_back(from);
+    }
+    if (started) { word.end = line.size(); words.push_back(word); }
+    return !quote;
+}
+
+const char* const kHidden = "***";
+
+// From which character on each word is not shown (npos: all of it is). The values
+// of --token and --pair, also inside a word (sh -c "..."), and ANCHORBOLT_TOKEN.
+vector<size_t> secretFrom(const vector<string>& words) {
+    vector<size_t> out(words.size(), string::npos);
+    for (size_t i = 0; i < words.size(); ++i) {
+        const string& w = words[i];
+        if (i && (words[i - 1] == "--token" || words[i - 1] == "--pair")) { out[i] = 0; continue; }
+        for (const string name : {"--token", "--pair", "ANCHORBOLT_TOKEN="}) {
+            for (size_t p = w.find(name); p != string::npos; p = w.find(name, p + 1)) {
+                size_t after = p + name.size();
+                if (name.back() == '=') { out[i] = min(out[i], after); break; }
+                if (after == w.size() || w[after] == '-' || isalnum((unsigned char)w[after])) continue;
+                out[i] = min(out[i], after + 1);   // the '=' or the blank stays
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 #ifdef __linux__
 
 struct Target {
@@ -304,9 +368,34 @@ string appOf(const fs::path& entry) {
 
 bool ours(const fs::path& entry) { return !appOf(entry).empty(); }
 
+// A link that leads nowhere, at the name of our entry.
+bool deadLink(const fs::path& entry) {
+    error_code ec;
+    return fs::is_symlink(fs::symlink_status(entry, ec)) && fs::status(entry, ec).type() == fs::file_type::not_found;
+}
+
+// What can be replaced and removed.
+bool entryThere(const fs::path& entry) { return ours(entry) || deadLink(entry); }
+
+// "a link to <target>" ("" for a file that is not a link).
+string linkNote(const fs::path& entry) {
+    error_code ec;
+    const fs::path to = fs::read_symlink(entry, ec);
+    if (ec) return "";
+    return "a link to " + to.string() + (deadLink(entry) ? ", which is not there" : "");
+}
+
+// Drop-in files that systemd adds to a unit of this name, whoever wrote it.
+bool dropInsFor(const fs::path& unit) {
+    error_code ec;
+    for (fs::directory_iterator it(unit.string() + ".d", ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().extension() == ".conf") return true;
+    return false;
+}
+
 void removeUnit(const Target& t) {
     error_code ec;
-    if (!ours(unitFile(t))) return;
+    if (!entryThere(unitFile(t))) return;
     if (haveTool("systemctl")) runQuiet("systemctl --user disable " + quoteArg(unitName(t)));
     fs::remove(unitFile(t), ec);
     if (haveTool("systemctl")) runQuiet("systemctl --user daemon-reload");
@@ -406,6 +495,7 @@ void printPlanSettings(const Target& t, const Plan& p) {
 
 void printPlan(const Target& t, const Plan& p) {
     cout << "Autostart for " << t.path.string() << ":\n";
+    const string link = linkNote(p.file);
     if (p.systemd) {
         cout << "  writes   " << p.file.string() << "  (systemd user unit)\n"
              << "           " << lineOf(p.content, "ExecStart=") << "\n"
@@ -413,6 +503,8 @@ void printPlan(const Target& t, const Plan& p) {
              << restartPlanLines()
              << "  enables  it for graphical-session.target: it starts when this user logs in\n"
              << "           to the desktop. Nothing is started now.\n";
+        if (dropInsFor(p.file))
+            cout << "  leaves   " << p.file.string() << ".d  (its drop-in files still apply)\n";
     } else {
         cout << "  writes   " << p.file.string() << "  (desktop autostart entry; no systemd user session reachable)\n"
              << "           " << lineOf(p.content, "Exec=") << "\n"
@@ -420,6 +512,9 @@ void printPlan(const Target& t, const Plan& p) {
              << "  starts   when this user logs in to the desktop (the desktop runs it).\n"
              << "           Nothing is started now.\n";
     }
+    if (!link.empty()) cout << "  replaces what is there now: " << link << "\n";
+    const fs::path other = p.systemd ? desktopFile(t) : unitFile(t);
+    if (deadLink(other)) cout << "  removes  " << other.string() << "  (" << linkNote(other) << ")\n";
     printPlanSettings(t, p);
 }
 
@@ -430,6 +525,8 @@ const char* const kDropIns = "it has drop-in files";
 
 struct Entry {
     bool systemd = false;
+    bool dead = false;   // a link that leads nowhere: nothing to read
+    string link;
     AutostartEntry read;
     string content, command, dir;
 };
@@ -440,9 +537,12 @@ vector<Entry> ownEntries(const Target& t) {
     vector<Entry> out;
     for (bool systemd : {true, false}) {
         const fs::path file = systemd ? unitFile(t) : desktopFile(t);
-        if (!ours(file)) continue;
+        if (!entryThere(file)) continue;
         Entry e;
         e.systemd = systemd;
+        e.dead = deadLink(file);
+        e.link = linkNote(file);
+        if (e.dead) { e.read.file = file; out.push_back(std::move(e)); continue; }
         e.read = readAutostartEntry(file, systemd);
         e.content = readAll(file);
         const string exec = systemd ? "ExecStart=" : "Exec=", dir = systemd ? "WorkingDirectory=" : "Path=";
@@ -461,7 +561,7 @@ const Entry* entryOf(const vector<Entry>& entries, bool systemd) {
 // A file with the name of our entry but without our line.
 bool taken(const fs::path& file) {
     error_code ec;
-    return fs::exists(fs::symlink_status(file, ec)) && !ours(file);
+    return fs::exists(fs::symlink_status(file, ec)) && !entryThere(file);
 }
 
 string systemctlWord(const string& verb, const string& unit) {
@@ -485,23 +585,28 @@ Session currentSession() {
     return s;
 }
 
-// The lines that count: no comments, no blank lines.
-vector<pair<string, string>> settingsIn(const string& content) {
+// The lines that count: no comments, no blank lines. In a unit a line that ends
+// with a backslash goes on in the next one.
+vector<pair<string, string>> settingsIn(const string& content, bool unit) {
     vector<pair<string, string>> out;
     istringstream in(content);
-    string l;
+    string l, joined;
     while (getline(in, l)) {
         l = trimWs(l);
         if (l.empty() || l[0] == '#' || l[0] == ';') continue;
+        if (unit && l.back() == '\\') { joined += l.substr(0, l.size() - 1) + " "; continue; }
+        l = joined + l;
+        joined.clear();
         size_t eq = l[0] == '[' ? string::npos : l.find('=');
         if (eq == string::npos) out.push_back({l, ""});
         else out.push_back({l.substr(0, eq), l.substr(eq + 1)});
     }
+    if (!joined.empty()) out.push_back({trimWs(joined), ""});
     return out;
 }
 
-void printDifferences(const string& now, const string& next) {
-    const auto a = settingsIn(now), b = settingsIn(next);
+void printDifferences(const string& now, const string& next, bool unit) {
+    const auto a = settingsIn(now, unit), b = settingsIn(next, unit);
     auto values = [](const vector<pair<string, string>>& from, const string& key) {
         vector<string> out;
         for (const auto& [k, v] : from) if (k == key) out.push_back(v);
@@ -516,10 +621,10 @@ void printDifferences(const string& now, const string& next) {
             auto before = values(a, key), after = values(b, key);
             if (before == after) continue;
             any = true;
-            cout << "  " << key << "\n";
-            auto print = [](const char* label, const vector<string>& list) {
+            cout << "  " << autostartShown("", key, unit) << "\n";
+            auto print = [&](const char* label, const vector<string>& list) {
                 if (list.empty()) cout << "    " << label << "  (not there)\n";
-                for (const auto& v : list) cout << "    " << label << "  " << v << "\n";
+                for (const auto& v : list) cout << "    " << label << "  " << autostartShown(key, v, unit) << "\n";
             };
             print("now", before);
             print("new", after);
@@ -550,10 +655,17 @@ void printState(const Target& t, const vector<Entry>& entries, const Session& se
              << "  looked for   " << unitFile(t).string() << "\n"
              << "               " << desktopFile(t).string() << "\n";
     for (const auto& e : entries) {
+        if (e.dead) {
+            cout << "  registered   " << methodName(e.systemd) << ", but the file leads nowhere\n"
+                 << "  file         " << e.read.file.string() << "\n"
+                 << "               " << e.link << "\n";
+            continue;
+        }
         cout << "  registered   yes, " << methodName(e.systemd);
         if (!e.read.changed.empty()) cout << ", changed by hand (" << e.read.changed << ")";
-        cout << "\n  file         " << e.read.file.string() << "\n"
-             << "  command      " << e.command << "\n"
+        cout << "\n  file         " << e.read.file.string() << "\n";
+        if (!e.link.empty()) cout << "               " << e.link << "\n";
+        cout << "  command      " << autostartShown("", e.command, e.systemd) << "\n"
              << "  directory    " << e.dir << "\n";
         printConfigLine(e);
         if (!e.systemd) continue;
@@ -568,11 +680,12 @@ void printState(const Target& t, const vector<Entry>& entries, const Session& se
         cout << "  logs         journalctl --user -u " << unitName(t) << "\n";
         if (active == "active") cout << "  stop         systemctl --user stop " << unitName(t) << "\n";
     }
-    if (entries.size() > 1)
+    if (entries.size() > 1 && !entries[0].dead && !entries[1].dead)
         cout << "  Both start the app at login; the second one refuses to run.\n";
     for (const auto& file : {unitFile(t), desktopFile(t)})
         if (taken(file))
             cout << "  not ours     " << file.string() << "\n"
+                 << (linkNote(file).empty() ? "" : "               " + linkNote(file) + "\n") <<
                     "               has no X-AnchorBolt-App= line, so it is left alone\n";
     if (runPath.empty()) {
         cout << "  no app found here now. Looked for:\n";
@@ -584,9 +697,9 @@ void printState(const Target& t, const vector<Entry>& entries, const Session& se
         startimpl::printRefusalPlan(cout, runPath, startimpl::findConfig(t.path).file);
     for (const auto& e : entries) {
         Plan p;
-        if (!makePlan(t, e.systemd, p) || settingsIn(e.content) == settingsIn(p.content)) continue;
+        if (e.dead || !makePlan(t, e.systemd, p) || settingsIn(e.content, e.systemd) == settingsIn(p.content, e.systemd)) continue;
         cout << "This entry differs from what would be written now (" << p.file.filename().string() << "):\n";
-        printDifferences(e.content, p.content);
+        printDifferences(e.content, p.content, e.systemd);
     }
 }
 
@@ -605,6 +718,8 @@ int writePlan(const Target& t, const Plan& p) {
     const bool existed = fs::exists(p.file, ec);
     const string before = existed ? readAll(p.file) : "";
     const bool same = existed && before == p.content;
+    const fs::path link = fs::read_symlink(p.file, ec);   // empty: not a link
+    const bool wasEnabled = p.systemd && systemctlWord("is-enabled", unitName(t)) == "enabled";
     fs::create_directories(p.file.parent_path(), ec);
     if (!same && !fileutil::writeAtomic(p.file, p.content)) {
         cerr << "anchorbolt setup-autostart: cannot write " << p.file.string() << endl;
@@ -615,17 +730,30 @@ int writePlan(const Target& t, const Plan& p) {
         runCapture("systemctl --user daemon-reload", out);
         if (!runCapture("systemctl --user enable " + quoteArg(unitName(t)), out)) {
             cerr << "anchorbolt setup-autostart: systemctl --user enable failed:\n" << out;
-            if (!existed) fs::remove(p.file, ec);
-            else if (!same && !fileutil::writeAtomic(p.file, before))
-                cerr << "anchorbolt setup-autostart: cannot put the previous " << p.file.string() << " back" << endl;
+            // It can fail after it made its link in graphical-session.target.wants.
+            if (!wasEnabled) runQuiet("systemctl --user disable " + quoteArg(unitName(t)));
+            bool back = true;
+            if (!link.empty() && !same) {
+                fs::remove(p.file, ec);
+                fs::create_symlink(link, p.file, ec);
+                back = !ec;
+            } else if (!existed) {
+                fs::remove(p.file, ec);
+                back = !ec;
+            } else if (!same) back = fileutil::writeAtomic(p.file, before);
+            const bool added = !existed && link.empty();
+            if (!back) cerr << "anchorbolt setup-autostart: cannot " << (added ? "remove " : "put back the previous ")
+                            << p.file.string() << endl;
+            else cerr << p.file.string() << (added ? "\n  is removed again.\n" : same ? "\n  is as it was.\n"
+                                                                                  : "\n  is put back as it was.\n") << flush;
             runQuiet("systemctl --user daemon-reload");
             return 1;
         }
-        if (ours(desktopFile(t))) fs::remove(desktopFile(t), ec);   // one mechanism per app, never both
+        if (entryThere(desktopFile(t))) fs::remove(desktopFile(t), ec);   // one mechanism per app, never both
     } else {
         removeUnit(t);
     }
-    if (ours(p.systemd ? desktopFile(t) : unitFile(t))) {
+    if (entryThere(p.systemd ? desktopFile(t) : unitFile(t))) {
         cerr << "anchorbolt setup-autostart: cannot remove "
              << (p.systemd ? desktopFile(t) : unitFile(t)).string() << endl;
         return 1;
@@ -668,8 +796,10 @@ int chooseMethod(const Target& t, const vector<Entry>& entries, const Session& s
 
     int preset = -1;   // as the result
     string why;
-    if (entries.size() == 1) { preset = entries[0].systemd; why = "it is used now"; }
-    else if (entries.size() > 1) why = "both are registered now; the one not chosen is removed";
+    vector<const Entry*> used;
+    for (const auto& e : entries) if (!e.dead) used.push_back(&e);
+    if (used.size() == 1) { preset = used[0]->systemd; why = "it is used now"; }
+    else if (used.size() > 1) why = "both are registered now; the one not chosen is removed";
     else if (session.target) { preset = 1; why = "graphical-session.target is active, so this desktop starts the unit"; }
     else if (session.desktop) { preset = 0; why = "this desktop has not reached graphical-session.target, which the unit waits for"; }
     else why = "no desktop session is seen from this terminal, so it cannot be told\n"
@@ -685,8 +815,9 @@ int chooseMethod(const Target& t, const vector<Entry>& entries, const Session& s
             continue;
         }
         possible.push_back(m);
+        const Entry* now = entryOf(entries, m.systemd);
         cout << "  " << possible.size() << ". " << methodName(m.systemd)
-             << (entryOf(entries, m.systemd) ? "  (used now)" : "") << "\n       "
+             << (!now ? "" : now->dead ? "  (the file leads nowhere now)" : "  (used now)") << "\n       "
              << (m.systemd ? unitFile(t) : desktopFile(t)).string() << "\n       " << m.note << "\n";
     }
     if (possible.empty()) return -1;
@@ -703,8 +834,11 @@ int chooseMethod(const Target& t, const vector<Entry>& entries, const Session& s
 // Options someone added to the command of an entry, which a new one does not have.
 void printDropped(const Entry& e, const fs::path& config) {
     bool ok = true;
-    const auto words = execWords(e.command, e.systemd, ok);
+    auto words = execWords(e.command, e.systemd, ok);
     if (!ok || words.size() < 2 || words[1] != "start") return;
+    const auto secret = secretFrom(words);
+    for (size_t i = 0; i < words.size(); ++i)
+        if (secret[i] < words[i].size()) words[i] = words[i].substr(0, secret[i]) + kHidden;
     startimpl::RefusalSettings refusals;
     string others;
     for (size_t i = 2; i < words.size(); ++i) {
@@ -744,7 +878,7 @@ int doRegister(const Target& t, const vector<Entry>& entries, const Session& ses
     if (!makePlan(t, method == 1, p)) return 1;
     const Entry* current = entryOf(entries, p.systemd);
     const Entry* other = entryOf(entries, !p.systemd);
-    const bool same = current && settingsIn(current->content) == settingsIn(p.content);
+    const bool same = current && settingsIn(current->content, p.systemd) == settingsIn(p.content, p.systemd);
     const bool enabled = !p.systemd || (current && systemctlWord("is-enabled", unitName(t)) == "enabled");
     if (same && enabled && !other) { cout << "Already registered; nothing to change." << endl; return 0; }
 
@@ -753,21 +887,23 @@ int doRegister(const Target& t, const vector<Entry>& entries, const Session& ses
         p.content = current->content;   // comments of an older version stay
         cout << "  keeps     " << p.file.string() << "  (as it is)\n";
     } else {
-        cout << (current ? "  replaces  " : "  writes    ") << p.file.string() << (current ? "\n" : "  (new file)\n");
+        cout << (current ? "  replaces  " : "  writes    ") << p.file.string()
+             << (!current ? "  (new file)" : current->link.empty() ? "" : "\n            " + current->link +
+                 (current->dead ? "" : "; the link is replaced, that file stays")) << "\n";
         printIndented(p.content);
-        if (current) {
+        if (current && !current->dead) {
             cout << "  changes\n";
-            printDifferences(current->content, p.content);
+            printDifferences(current->content, p.content, p.systemd);
         }
     }
     const fs::path config = startimpl::findConfig(t.path).file;
     if (p.systemd) cout << "  enables   " << unitName(t) << " for graphical-session.target\n";
-    if (other) cout << "  removes   " << other->read.file.string() << "  (" << methodName(other->systemd) << ")\n";
+    if (other) cout << "  removes   " << other->read.file.string() << "  (" << methodName(other->systemd)
+                    << (other->link.empty() ? "" : "; " + other->link) << ")\n";
     for (const Entry* e : {current, other})
         if (e && (e == other || !same)) printDropped(*e, config);
-    error_code ec;
-    if (current && fs::is_directory(current->read.file.string() + ".d", ec))
-        cout << "  leaves    " << current->read.file.string() << ".d  (its drop-in files still apply)\n";
+    if (p.systemd && dropInsFor(p.file))
+        cout << "  leaves    " << p.file.string() << ".d  (its drop-in files still apply)\n";
     string server = identityServer(p.runPath);
     cout << "  server    " << (server.empty() ? "none yet: local-only until the app is paired"
                                               : server + "  (identity saved when it was paired)") << "\n";
@@ -794,6 +930,7 @@ int doRemove(const Target& t, const vector<Entry>& entries, const Session& sessi
             active = session.systemd && systemctlWord("is-active", unitName(t)) == "active";
         }
         cout << "  deletes   " << e.read.file.string() << "\n";
+        if (!e.link.empty()) cout << "            " << e.link << (e.dead ? "" : "; that file stays") << "\n";
         error_code ec;
         if (e.systemd && fs::is_directory(e.read.file.string() + ".d", ec))
             cout << "  leaves    " << e.read.file.string() << ".d  (not written by this command)\n";
@@ -807,7 +944,7 @@ int doRemove(const Target& t, const vector<Entry>& entries, const Session& sessi
         error_code ec;
         if (e.systemd) removeUnit(t);
         else fs::remove(e.read.file, ec);
-        if (!ours(e.read.file)) continue;
+        if (!entryThere(e.read.file)) continue;
         cerr << "anchorbolt setup-autostart: cannot remove " << e.read.file.string() << endl;
         ++failed;
     }
@@ -817,6 +954,7 @@ int doRemove(const Target& t, const vector<Entry>& entries, const Session& sessi
 }
 
 void showFiles(const vector<Entry>& entries) {
+    cout << "\nAs written in the file: a token in it is not hidden here.\n";
     for (const auto& e : entries) {
         vector<fs::path> files = {e.read.file};
         error_code ec;
@@ -825,6 +963,7 @@ void showFiles(const vector<Entry>& entries) {
                 if (d.path().extension() == ".conf") files.push_back(d.path());
         for (const auto& file : files) {
             cout << "\n" << file.string() << "\n";
+            if (string link = linkNote(file); !link.empty()) cout << "  " << link << "\n";
             printIndented(readAll(file));
         }
     }
@@ -915,6 +1054,32 @@ int autostartRegister(const string& appPath, bool showPlan) {
     cerr << "anchorbolt setup-autostart: not supported on this OS yet" << endl;
     return 1;
 #endif
+}
+
+string autostartShown(const string& key, const string& value, bool unit) {
+    vector<RawWord> raw;
+    if (!rawWords(value, unit, raw)) return string(kHidden) + " (a quote is not closed)";
+    vector<string> words;
+    for (const auto& w : raw) words.push_back(w.text);
+    auto from = secretFrom(words);
+    if (unit && trimWs(key) == "Environment")
+        for (size_t i = 0; i < words.size(); ++i) {
+            size_t eq = words[i].find('=');
+            from[i] = eq == string::npos ? 0 : words[i].compare(0, eq, "PATH") == 0 ? string::npos : eq + 1;
+        }
+    string out;
+    size_t done = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (from[i] == string::npos || (from[i] && from[i] >= raw[i].at.size())) continue;
+        const size_t cut = from[i] ? raw[i].at[from[i]] : raw[i].begin;
+        out += value.substr(done, cut - done) + kHidden;
+        // A quote opened before the cut is closed after it.
+        const char last = value[raw[i].end - 1];
+        if (from[i] && (last == '"' || last == '\'') &&
+            (value[raw[i].begin] == last || value[cut - 1] == last)) out += last;
+        done = raw[i].end;
+    }
+    return out + value.substr(done);
 }
 
 string autostartContent(const fs::path& app, const fs::path& program, bool unit) {
