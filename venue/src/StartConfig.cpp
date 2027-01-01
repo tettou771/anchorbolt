@@ -23,7 +23,7 @@ const map<string, bool>& startFlags() {
     return flags;
 }
 
-// The last value of an option that is needed before parseArgs (empty = not given).
+// The last value of an option needed before parseArgs (empty --config = not given).
 static bool earlyArgument(const vector<string>& args, const vector<string>& names, fs::path& path) {
     path.clear();
     for (size_t i = 0; i < args.size(); ++i) {
@@ -31,7 +31,7 @@ static bool earlyArgument(const vector<string>& args, const vector<string>& name
         auto flag = startFlags().find(args[i]);
         if (flag == startFlags().end() || !flag->second) continue;
         bool wanted = find(names.begin(), names.end(), args[i]) != names.end();
-        if (i + 1 == args.size()) {
+        if (i + 1 == args.size() || (wanted && args[i] != "--config" && args[i + 1].empty())) {
             if (!wanted) break;
             cerr << "anchorbolt start: " << args[i] << " needs a value" << endl;
             return false;
@@ -171,7 +171,8 @@ fs::path resolveApp(fs::path input, vector<string>& tried) {
             }
         }
         string folder = input.filename().string();
-        if (find(names.begin(), names.end(), folder) == names.end()) names.push_back(folder);
+        if (!folder.empty() && find(names.begin(), names.end(), folder) == names.end()) names.push_back(folder);
+        if (names.empty()) tried.push_back((input / "bin").string());
 
         for (const string& name : names) {
             if (fs::path p = bundleBinary(input / "bin" / (name + ".app")); !p.empty()) return p;
@@ -553,6 +554,11 @@ using namespace startimpl;
 
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {
     return resolveApp(input, tried);
+}
+
+fs::path withoutTrailingSeparator(fs::path path) {
+    while (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
+    return path;
 }
 
 fs::path startIdentityFile(const fs::path& runPath) {

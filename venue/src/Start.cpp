@@ -383,6 +383,10 @@ static int runStart(const vector<string>& args) {
                                     << fs::path(opt.configPath).parent_path().string()
                                     << " has no app of its own name)";
     }
+    if (runPath.empty()) {   // last: what was found as spelled stays the same app
+        fs::path trimmed = withoutTrailingSeparator(opt.runPath);
+        if (trimmed.string() != opt.runPath) runPath = resolve(trimmed);
+    }
     if (runPath.empty()) {
         cerr << "anchorbolt start: no app found. Looked for:" << endl;
         for (auto& t : tried) cerr << "  " << t << endl;
