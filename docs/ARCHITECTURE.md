@@ -69,11 +69,30 @@ page says how the two sides use it.
 
 Precedence for every setting: **flags > `ANCHORBOLT_TOKEN` env > config file >
 defaults.** The config is JSON with comments allowed (a UTF-8 byte order mark
-too); `anchorbolt start` next to an `anchorbolt.json` loads it automatically. An empty
-`ANCHORBOLT_TOKEN` counts as not set.
+too). An empty `ANCHORBOLT_TOKEN` counts as not set.
 `start` takes `ANCHORBOLT_TOKEN` and `TRUSSC_MCP_TOKEN` out of its environment when it
 has read them: the programs it runs (the steps of an update, the reboot command) get
 neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
+
+**Which config file.** `start` reads exactly one:
+
+1. the file given with `--config`;
+2. else, with `-p`, the `anchorbolt.json` in that folder. When `-p` names a binary or a
+   `.app`, that is the folder it is in and then, if that one is called `bin`, the folder
+   above it. Without a file there, no config is read;
+3. else, without `-p`, the `anchorbolt.json` in the current directory.
+
+So `start -p <folder>` has the same settings from wherever it is run. An `anchorbolt.json`
+in the current directory is not read when `-p` is given; `--config` is the way to use it.
+The line `config loaded: ...` names the file, and a file that is there but is not read
+is named in a warning. The current directory of `start` itself stays as it is.
+
+Relative paths in the file (`app`, `cwd`, `log.dir`, `tokenFile`, `urlFile`) count from
+the folder of the file; those on the command line (`--cwd` and `--log-dir` too) from the
+current directory. `-p` wins over `app`. When `-p` names a folder that has no app of its
+own name, the `app` of the config in that folder is used. A working directory for the app
+(`--cwd`, `cwd`) that does not exist is named in the log at the start; the app is still
+tried.
 
 **Keys `start` does not know** never end it. Each one is named once in a warning, on
 the console and in the supervisor log, with the setting it resembles (`"deny-call"`:
@@ -89,8 +108,8 @@ is given for
 - `noServer`: it is only an option, `--no-server`;
 - an empty `events` of a `notify` entry, which means every event, and `events` with
   the preset `uptime-kuma`, which ignores it;
-- an `anchorbolt.json` in the app's folder or in the current one that this `start`
-  does not read.
+- an `anchorbolt.json` in the folder of `-p` or of the app, or in the current one, that
+  this `start` does not read: `<file> is not read (config: <the one read, or none>)`.
 
 When such a mistake touches a key that refuses commands or images (one that resembles
 it, stands in the wrong place or is given twice with different values, or any other
@@ -104,8 +123,9 @@ that line after changing one of the refusal settings.
 `start` ends with exit status 1, before the app is started, when the config cannot be
 read or is not JSON with an object at the top, when a setting whose value it needs has
 one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read. The
-same when the config `contains a NUL byte`, and when `--config` is given without a
-value (`--config needs a value`).
+same when the config `contains a NUL byte`, when `--config` is given without a
+value (`--config needs a value`), and when the folder to look in cannot be entered. It
+never goes on as if the file it should read were not there.
 
 ---
 
@@ -470,7 +490,8 @@ server it is started with:
 
 With `--log-dir <dir>` (config `log.dir`) the `logs*` folders are in
 `<dir>/<binary>-<hash>/`; the rest stays in the state directory. So several apps can
-share one `--log-dir`.
+share one `--log-dir`. A relative `log.dir` counts from the config's folder, a relative
+`--log-dir` from the current directory.
 
 Once the server confirms which app the current token belongs to, `start` also sends
 what older `logs*` folders of the same binary still hold:
@@ -1060,7 +1081,7 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
     reboot away from the user in the operating system.
 
   An autostart entry runs `start -p <path>` and nothing else, so it carries the
-  settings of `anchorbolt.json` in its working directory, not those of a command
+  settings of the `anchorbolt.json` that `-p` leads to, not those of a command
   line. When an entry for the app exists and that file lacks a refusal in effect (or
   `noScreenshots`), every `start` says so when it starts: which settings, and the key and
   file that keep them. The same for an entry changed by hand, and for one whose file

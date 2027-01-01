@@ -278,7 +278,7 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 >
 > 1台のマシンに複数のアプリがある時は、全部のアプリに設定してください。1つのアプリで断っても、別のアプリの `start`（別のフリートサーバーにつながっている事もあります）を通してリブートが届き、全部のアプリが一緒に再起動します。または、OS の側でそのユーザーから再起動の権限を外してください。
 >
-> `anchorbolt autostart` のエントリが引き継ぐのはファイルの設定だけです（`autostart on -p` に渡したフォルダの物。バイナリを渡したなら、それがあるフォルダの物）。今効いている設定がそこに無ければ、`start` が起動するたびに、書くキーを添えて知らせます。前回より断る物が減った `start` は、それをログとダッシュボードのイベント一覧で知らせます。どちらも知らせるだけで、これを理由に何かを断る事はありません。
+> `anchorbolt autostart` のエントリが引き継ぐのはファイルの設定だけです（`autostart on -p` に渡したフォルダの物。バイナリを渡したなら、それがあるフォルダか、それが `bin` なら1つ上のフォルダの物）。今効いている設定がそこに無ければ、`start` が起動するたびに、書くキーを添えて知らせます。前回より断る物が減った `start` は、それをログとダッシュボードのイベント一覧で知らせます。どちらも知らせるだけで、これを理由に何かを断る事はありません。
 >
 > ヘルス、ログ、グラフ、サムネイル、ライブの画像はそのまま動きます（画像は `--no-screenshots`、ステップ2）。ダッシュボードは venue が断る操作のボタンを出しません。`start` は、何を断るかと、それを決めているオプションやキーをログに書きます。
 >
@@ -333,7 +333,7 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
 
 ## 10. サービスとして常駐させる
 
-恒久的なインストールでは、すべてを設定ファイルにまとめ、OS に起動させます。`anchorbolt start --generate-config` でコメント付きのテンプレートを出力できます。`anchorbolt.json` の隣で `anchorbolt start` を実行すると、自動でそれを読み込みます：
+恒久的なインストールでは、すべてを設定ファイルにまとめ、OS に起動させます。`anchorbolt start --generate-config` でコメント付きのテンプレートを出力できます。それをアプリのフォルダに `anchorbolt.json` として保存すると、そのフォルダでの `anchorbolt start` も、どこで実行した `anchorbolt start -p <folder>` も、それを読み込みます：
 
 ```jsonc
 {
@@ -346,7 +346,9 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
 }
 ```
 
-`id` と `server` のキーはありません——id はトークンから決まり、URL は一度 `--server` で渡せばトークンと一緒に保存されます。`tokenFile` は `tc-...` トークンを収めた gitignore 済みファイルを指します。あるいは一度ペアリング（ステップ8）すれば省略できます。
+`id` と `server` のキーはありません——id はトークンから決まり、URL は一度 `--server` で渡せばトークンと一緒に保存されます。`tokenFile` は `tc-...` トークンを収めた gitignore 済みファイルを指します。あるいは一度ペアリング（ステップ8）すれば省略できます。ファイルの中の相対パスは、そのファイルのフォルダから数えます。
+
+`-p` がある時は、そのフォルダの `anchorbolt.json` だけを見ます。`start` を実行したディレクトリにある物は読みません（警告に名前が出ます）。別の場所のファイルを使うには `--config <file>` で渡してください。どれを読んだかは `config loaded: ...` の行に出ます（[どの設定ファイルを読むか](ARCHITECTURE.ja.md#2つのバイナリ1つのコードベース)）。
 
 ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<binary>-<hash>/logs/`、Linux では `$XDG_STATE_HOME/anchorbolt/<binary>-<hash>/logs/`、Windows では `%LOCALAPPDATA%\anchorbolt\<binary>-<hash>\logs\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`--log-dir <dir>`（設定では `"log": {"dir": "..."}`）を渡すと `<dir>/<binary>-<hash>/logs/` に出力されるので、1つのディレクトリを複数のアプリで使えます。別の token か server で起動すると folder は `logs-2/`、フリートサーバーを使わない時は `logs-local/` で、起動のたびに `supervising …` の行に path が出ます（[log folder](ARCHITECTURE.ja.md#log-folders)）。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt autostart on` がそのユニットを書いてくれます（ステップ11）。
 
