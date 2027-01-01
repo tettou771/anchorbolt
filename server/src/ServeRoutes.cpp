@@ -2270,8 +2270,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 if (ln.empty()) continue;
                 try {
                     Json j = jsafe::parseOrThrow(ln, jsafe::kMaxStoredNesting);
-                    logtxt += date + " " + j.value("at", "") + " [" + j.value("src", "app") +
-                              "] " + j.value("text", "") + "\n";
+                    logtxt += date + " " + j.value("at", "") + " " + logRowText(j) + "\n";
                 } catch (...) {}
             }
         }

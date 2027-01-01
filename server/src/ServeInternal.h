@@ -887,6 +887,7 @@ Json logCapJson(const AppState& st, chrono::system_clock::time_point now);
 void finishLogDay(const fs::path& appDir, const string& id, LogIngest& ing, const string& date);
 void pruneLogCap(const fs::path& appDir);
 void appendLogRing(AppState& st, const vector<Json>& rows);
+string logRowText(const Json& row);
 void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st);
 int64_t nowUnixMs();
 string localStampMs(int64_t ms, const char* fmt);

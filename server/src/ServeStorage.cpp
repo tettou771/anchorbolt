@@ -345,6 +345,32 @@ bool saveLogPos(const fs::path& appDir, LogIngest& ing, PosSync sync) {
     return savePosCopies(appDir, "logpos", j, ing.files, sync);
 }
 
+// A stored log row as text: one line (line breaks and control characters but the
+// tab become spaces), tagged [server] for the server's own rows (only they have
+// "cap"); a venue's row is always [app] or [sup].
+string logRowText(const Json& row) {
+    string text = jsafe::str(row, "text");
+    string src = jsafe::str(row, "src", "app");
+    if (row.contains("cap")) {
+        src = "server";
+        if (text.rfind("[server] ", 0) == 0) text.erase(0, 9);
+    }
+    string input = "[" + src + "] " + text, out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size();) {
+        unsigned char ch = (unsigned char)input[i];
+        size_t control = 0;
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7f) control = 1;
+        else if (ch == 0xc2 && i + 1 < input.size() &&
+                 (unsigned char)input[i + 1] >= 0x80 && (unsigned char)input[i + 1] <= 0x9f) control = 2;
+        else if (ch == 0xe2 && i + 2 < input.size() && (unsigned char)input[i + 1] == 0x80 &&
+                 ((unsigned char)input[i + 2] == 0xa8 || (unsigned char)input[i + 2] == 0xa9)) control = 3;
+        if (control) { out += ' '; i += control; }
+        else out += input[i++];
+    }
+    return out;
+}
+
 // After a serve restart the in-memory log ring is empty, but the agent keeps its
 // own cursor and won't re-ship history — so the detail panel would show nothing
 // until fresh lines arrive. On an app's first contact this session, seed the ring

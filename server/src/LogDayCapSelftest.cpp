@@ -173,6 +173,23 @@ int cmdSelftest(const vector<string>& args) {
              "total time and range");
     reopened.limit = 0;
     c.expect(again(reopened, at)["text"].get<string>().find("(no limit now)") != string::npos, "unlimited again text");
+    {
+        using serveimpl::logRowText;
+        c.expect(logRowText({{"src", "app"}, {"text", "hello"}}) == "[app] hello", "app text tag");
+        c.expect(logRowText({{"src", "sup"}, {"text", "hello"}}) == "[sup] hello", "supervisor text tag");
+        c.expect(logRowText({{"src", "sup"}, {"text", "[server] hello"}, {"cap", Json::object()}}) ==
+                 "[server] hello", "server tag removes leading prefix");
+        c.expect(logRowText({{"src", "app"}, {"text", "[server] hello"}}) == "[app] [server] hello",
+                 "venue text cannot supply the server tag");
+        string controls, expected = "[app] ";
+        for (int ch = 0; ch < 32; ++ch) { controls += (char)ch; expected += ch == 9 ? '\t' : ' '; }
+        controls += '\x7f'; expected += ' ';
+        for (int ch = 0x80; ch <= 0x9f; ++ch) { controls += '\xc2'; controls += (char)ch; expected += ' '; }
+        controls += "\xe2\x80\xa8\xe2\x80\xa9"; expected += "  ";
+        string kept = "\xc3\xa9\xc2\xa0\xe6\x97\xa5";
+        c.expect(logRowText({{"src", "app"}, {"text", controls + kept}}) == expected + kept,
+                 "all C0 except tab, DEL, C1 and Unicode separators become one space; other UTF-8 stays");
+    }
     try {
         using namespace serveimpl;
         TempDir dir;
