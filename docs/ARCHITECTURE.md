@@ -86,8 +86,15 @@ neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
 So `start -p <folder>` has the same settings from wherever it is run. When no app is
 found with a path that ends in a separator (`<folder>/`, `X.app/`), `start` looks again
 without it, before it uses the `app` of the config. The path is tried as given first: where a
-single `.app` is in `bin`, `<folder>/` can therefore still find another app than `<folder>` does. An `anchorbolt.json` in the current
-directory is not read when `-p` is given; `--config` is the way to use it. The line
+single `.app` is in `bin`, `<folder>/` can therefore still find another app than `<folder>` does.
+
+`-p .` means the current directory: when no app is found with the path as given, `start` uses
+the app it uses there without `-p`, with the same state directory. On Linux and macOS an app found
+with `-p .` by the name in the build cache, or as the only `.app` in `bin`, has a state directory
+(and so an id and a token) of its own, not the one it has without `-p`.
+
+When `-p` names another folder, an `anchorbolt.json` in the current directory is not read;
+`--config` is the way to use it. The line
 `config loaded: ...` names the file, and a file that is there but is not read is named
 in a warning; with `-p`, the line about the one in the current directory is also sent as
 a `note` event, once per start. The current directory of `start` itself stays as it is.
@@ -130,7 +137,10 @@ read or is not JSON with an object at the top, when a setting whose value it nee
 one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read. The
 same when the config `contains a NUL byte`, when `--config` is given without a
 value (`--config needs a value`), when `-p` is given without a value or with an empty one
-(`-p needs a value`, or `--path needs a value` as it was spelled), when the file is a link that leads nowhere (`is a link whose target
+(`-p needs a value`, or `--path needs a value` as it was spelled; `send-message` and
+`setup-autostart` refuse an empty `-p` in the same way; Windows PowerShell 5.1 drops an empty
+argument `""`, so with `start -p "" --no-server` there the next word becomes the value of
+`-p`), when the file is a link that leads nowhere (`is a link whose target
 does not exist`), and when the folder to look in cannot be entered. It never goes on as
 if the file it should read were not there. A current directory that cannot be entered or was deleted does not matter
 with `--config` or `-p` and an absolute path; with a relative one, or without them,
