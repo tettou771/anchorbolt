@@ -91,7 +91,11 @@ single `.app` is in `bin`, `<folder>/` can therefore still find another app than
 `-p .` means the current directory: when no app is found with the path as given, `start` uses
 the app it uses there without `-p`, with the same state directory. On Linux and macOS an app found
 with `-p .` by the name in the build cache, or as the only `.app` in `bin`, has a state directory
-(and so an id and a token) of its own, not the one it has without `-p`.
+(and so an id and a token) of its own, not the one it has without `-p`. It can also be another
+app than without `-p`, when the folder has more than one: with an app of the folder's name and
+another, single `.app` in `bin`, `-p .` runs the `.app`; with an app found in one of these two
+ways and an `app` in the config, `-p .` runs the one it found and not the config's. To get what
+`start` runs without `-p`, leave `-p` out.
 
 When `-p` names another folder, an `anchorbolt.json` in the current directory is not read;
 `--config` is the way to use it. The line
