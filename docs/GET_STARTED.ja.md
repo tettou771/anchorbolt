@@ -657,7 +657,7 @@ Windows では、古い AnchorBolt が作ったクローンで、`git status` �
 **最後に2つの質問。** ビルドの後、`deploy` は次の2つを聞きます：
 
 1. `Set up this Ubuntu machine for exhibition use? [y/n]` — GNOME の Ubuntu の場合のみ。yes なら `anchorbolt kiosk`（後述）を実行します。
-2. `Start this app automatically at login? [y/n]` — その直前に、yes で書き込まれる内容（ユニットファイルのパス、その `ExecStart` と `WorkingDirectory` の行）が表示されます。yes なら登録します。後から見る・変える・削除するのは `anchorbolt setup-autostart`（後述）です。
+2. `Start this app automatically at login? [y/n]` — その直前に、yes で書き込まれる内容（2つのファイルのパスと、その `Exec`、`ExecStart`、`WorkingDirectory` の行）が表示されます。yes なら登録します。後から見る・変える・削除するのは `anchorbolt setup-autostart`（後述）です。
 
 どちらにもデフォルトはありません：Enter だけでは同じ質問がもう一度出ます。`--kiosk` / `--no-kiosk`（`--kiosk` は自動ログイン以外の全項目を聞かずに適用）と `--autostart` / `--no-autostart` で先に答えておくこともできます。ターミナルが無く、これらのフラグも無い場合、`deploy` は何も聞かず、何も変えず、後で実行するコマンドを表示します。どちらのコマンドも、いつでも単独で使えます。
 
@@ -685,33 +685,67 @@ anchorbolt setup-autostart -p myApp          # 状態を表示して、何をす
 anchorbolt setup-autostart status -p myApp   # 状態を表示するだけ
 ```
 
-`-p` は `start -p` と同じものを受け付けます（デフォルトはカレントディレクトリ）。まず、このアプリの登録——ファイル、コマンドライン、作業ディレクトリ、`start` が読む config、動いているか——を表示し、何をするかを聞きます：登録、削除、ファイルの表示、終了。登録なら起動の方法を聞き、書き込むファイルの中身を全部表示します。最後の `[y/n]` に答えるまで、何も書き込みません。どの質問にもデフォルトは無く、Enter だけでは同じ質問がもう一度出ます。方法の質問では、この環境で勧める方法とその理由を表示します。
+`-p` は `start -p` と同じものを受け付けます（デフォルトはカレントディレクトリ）。まず、このアプリの登録——ファイル、コマンドライン、作業ディレクトリ、`PATH`、`start` が読む config、動いているか——を表示し、何をするかを聞きます：登録、削除、ファイルの表示、終了。登録なら、書き込む内容を全部表示して、それでよいかを1回だけ聞きます。その `[y/n]` に yes と答えるまで、何も書き込みません。どの質問にもデフォルトは無く、Enter だけでは同じ質問がもう一度出ます。
 
-登録するのは、このユーザーがデスクトップにログインしたときの `anchorbolt start -p <app>` です。サーバーの URL とトークンは手動でペアリングしたときに保存された ID から取られるので、先にペアリングしておきます。その場では**何も起動しません**：今回は手で起動してください。同じアプリに対する2つ目の `anchorbolt start` は起動を拒否する（終了ステータス 3）ので、ログイン時のエントリが手で起動したものと二重になることはありません。エントリを削除しても、動いている `start` は止まりません。止めるコマンドを表示します。
+登録するのは、このユーザーがデスクトップにログインしたときの `anchorbolt start -p <app>` です。サーバーの URL とトークンは手動でペアリングしたときに保存された ID から取られるので、先にペアリングしておきます。その場では**何も起動しません**：今回は手で起動してください。同じアプリに対する2つ目の `anchorbolt start` は起動を拒否する（終了ステータス 3）ので、ログイン時のエントリが手で起動したものと二重になることはありません。登録を削除しても、動いている `start` は止まりません。止めるコマンドを表示します。
 
-Linux での方法は2つで、どちらも root は不要です。他の OS にはまだ対応していません。
+他の OS にはまだ対応していません。Linux では、どのデスクトップでも同じ、2つで1組のファイルを書きます。root は不要です：
 
-| 方法 | ファイル | 勧める時 |
-|---|---|---|
-| systemd のユーザーユニット | `~/.config/systemd/user/` | デスクトップが `graphical-session.target` に達している |
-| デスクトップの自動起動エントリ | `~/.config/autostart/` | デスクトップのセッションの中なのにその target が active でない（ユニットを書いても起動されない）、または `systemctl --user` が応答しない |
+| ファイル | 役割 |
+|---|---|
+| `~/.config/autostart/<name>.desktop` | ログイン時にデスクトップが実行する。このログインのディスプレイの環境変数を systemd のユーザーマネージャーに渡し、ユニットを起動する |
+| `~/.config/systemd/user/<name>.service` | systemd のユーザーユニット。`anchorbolt start -p <app>` を動かし、エラーで終了したら起動し直す |
 
-すでに登録してあるアプリでは、今の方法を勧めます。ただし、このデスクトップでは起動しないユニットなら勧めません。デスクトップの無い SSH のログインからは、デスクトップがその target に達するかを判断できないので、どちらも勧めません。可能な方法が1つだけの時は、方法を聞きません。
-
-ユニットはグラフィカルセッションと一緒に起動し、AnchorBolt がエラーで終了すれば再起動します——たとえばアップデート中でアプリのバイナリが無いとき。最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。デスクトップの自動起動エントリはログインごとに1回起動するだけで、エラーの後の再起動はありません。
-
-エントリが手で編集されていたり、別の場所の `anchorbolt` を指していたりする時は、違う行ごとに、今の内容と新しく書く内容を並べて表示します。ユニットの `PATH`（登録した時のシェルの値）だけが違う時は、状態には出さず、登録し直す時に最後の質問の前で表示します。見るのはこのコマンドが書いたエントリだけです：自分で用意した別の起動方法は、探しも変えもしません。`--token` と `--pair` の後の値と、`PATH` 以外の `Environment=` の値は `***` と表示します。ファイルをそのまま表示するのは「ファイルの表示」だけです。ユニットと、それに効いている drop-in のファイルを全部まとめて見るには `systemctl --user cat <unit>` を実行します。
-
-ターミナルが無い時は、状態を表示し、何も書き込まずに終了ステータス 1 で終わります。質問なしで登録するには `anchorbolt deploy <repo-url> --autostart` でデプロイします：ユニットを、`systemctl --user` が応答しない所ではデスクトップのエントリを書きます。削除は必ず確認するので、ターミナルが必要です。スクリプトから削除するには、`setup-autostart status` が表示するファイル名で、このコマンドと同じ事をします：
+ユニットはどの target にも enable しません。`systemctl --user is-enabled` は `static` と答えますが、起動するのはデスクトップのエントリなので、それで正しい状態です。2つのうち片方が無いと、`setup-autostart` は *half registered* と表示します。もう一度登録すればそろいます。
 
 ```bash
-# systemd のユーザーユニット
-systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
+systemctl --user status anchorbolt-myApp-1a2b3c4d.service       # 動いているか
+journalctl --user -u anchorbolt-myApp-1a2b3c4d.service          # start の出力
+systemctl --user stop anchorbolt-myApp-1a2b3c4d.service         # 次のログインまで止める
+```
+
+エラーで終了した後——たとえばアップデート中でアプリのバイナリが無いとき——ユニットは最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。
+
+**ログアウトと、2つ目のログイン。** ログアウトすると `start` は終わり、アプリも一緒に終わります。`graphical-session.target` を止めるデスクトップ（GNOME、KDE Plasma）ではすぐに、それ以外では約 10 秒後、ユーザーマネージャーが終わる時です。後者では、そのユーザーの別のログイン（SSH）が残っているか、lingering が有効（`loginctl show-user $USER -p Linger`）だと、ログアウトの後も動き続けます。その間、アプリはディスプレイが無いまま何度も起動し直され、そのたびに `restart` イベントが出ます。次にデスクトップにログインするか、ユニットを止めるまで続きます。デスクトップにログインするたびに、エントリはユニットを *restart* します。残っていた `start` は、新しいログインのディスプレイで起動し直されます。
+
+同じユーザーが2つ目のデスクトップにログインした時も、アプリは再起動してそちらに移ります。**2つ目のセッションが終わっても、ひとりでには戻りません**：次にデスクトップにログインするか再起動するまで、`start` は無くなったディスプレイでアプリを起動しようとし続けます。ユーザーのために別のセッションを作るリモートデスクトップ（xrdp、x2go、仮想ディスプレイを使う一部の製品）も、このログインに当たります。今ある画面を映すだけの物は当たりません。戻すには、そのマシンでログインし直すか、次を実行します：
+
+```bash
+# アプリを出したいセッションのターミナルで
+V="DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP"
+systemctl --user unset-environment $V; systemctl --user import-environment $V
+systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
+```
+
+この restart は、ビルド中のリモートアップデートも終わらせます。ビルドがバイナリに触っていれば、次の `start` が前のバイナリに戻します。アップデートはもう一度送る必要があります。
+
+**1行足す必要があるデスクトップ。** このエントリが動くのは、デスクトップが `~/.config/autostart` のファイルを実行する所です：GNOME、KDE Plasma、Xfce、LXDE、Raspberry Pi OS は実行します。コンポジターだけの環境——sway と、Raspberry Pi OS 以外の labwc——は読みません。ふつうに登録してから、コンポジター自身の設定に起動の行を足します。ユニットの名前は `setup-autostart status` が表示します：
+
+```bash
+# sway：~/.config/sway/config（1行）
+exec systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP && systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
+
+# labwc：~/.config/labwc/autostart（1行）
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP; systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
+```
+
+デスクトップが `~/.config/autostart` を読む所（自分でそう設定した sway や labwc も）では、この行を足さないでください。ログインのたびに、アプリが1回よけいに再起動します。
+
+**systemd が無い時。** systemd で動いていない Linux では、デスクトップのエントリだけを書き、それが `anchorbolt start` を直接動かします。起動はログインごとに1回で、エラーの後に起動し直すものはありません。コマンドの画面にもそう出ます。
+
+**以前のバージョンで登録した物。** 0.19.0 までは、次のどちらかを書いていました：`graphical-session.target` が起動するユニット（Raspberry Pi OS など、この target に達しないデスクトップがあります）か、`start` を直接動かすデスクトップのエントリ（エラーの後に起動し直されません）。どちらも今まで通りに動きます。`setup-autostart status` は *registered the old way* と表示し、このデスクトップで起動するかも、分かる時は表示します。`setup-autostart` は新しい形への置き換えを、書く物・disable する物・削除する物を見せてから聞きます。そこで yes と答えない限り置き換えません。`deploy --autostart` も置き換えません。
+
+ファイルが手で編集されていたり、別の場所の `anchorbolt` を指していたりする時は、違う行ごとに、今の内容と新しく書く内容を並べて表示します。ユニットの `PATH`（登録した時のシェルの値）だけが違う時は、状態には違いとして出さず、登録し直す時に質問の前で表示します。見るのはこのコマンドが書いた物だけです：自分で用意した別の起動方法は、探しも変えもしません。`--token` と `--pair` の後の値と、`PATH` 以外の `Environment=` の値は `***` と表示します。ファイルをそのまま表示するのは「ファイルの表示」だけです。ユニットと、それに効いている drop-in のファイルを全部まとめて見るには `systemctl --user cat <unit>` を実行します。
+
+ターミナルが無い時は、状態を表示し、何も書き込まずに終了ステータス 1 で終わります。質問なしで登録するには `anchorbolt deploy <repo-url> --autostart` でデプロイします：同じファイルを書きます。`systemctl --user` に問い合わせられなかったと表示された時は、そのユーザーのログインで `systemctl --user daemon-reload` を実行するか、再起動してください。すでに動いているユーザーマネージャーには、古いユニットが読み込まれたままの事があります。削除は必ず確認するので、ターミナルが必要です。スクリプトから削除するには、`setup-autostart status` が表示するファイル名で、このコマンドと同じ事をします：
+
+```bash
+rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
 rm ~/.config/systemd/user/anchorbolt-myApp-1a2b3c4d.service
 systemctl --user daemon-reload
 
-# デスクトップの自動起動エントリ
-rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
+# 以前のバージョンで登録したユニットは、rm の前に
+systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
 ```
 
 以前のバージョンでは `anchorbolt autostart on|off|status` でした。その名前は今は新しい名前を案内して終了ステータス 1 で終わるだけなので、`autostart off` を実行するスクリプトではエントリが残ります。それで書いたエントリはそのまま使えます。

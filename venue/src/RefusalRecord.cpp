@@ -496,7 +496,7 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
             const string got = autostartShown(s.key, s.value, s.unit);
             expect("shown value of " + s.key + "= " + s.value, got == s.shown);
         }
-        constexpr int entryChecks = 24;
+        constexpr int entryChecks = 29;
 #ifdef __linux__
         int entryBefore = checks + skipped;
         fs::path dir = temp.path / "app % $ space ' quote\" slash\\dir";
@@ -546,6 +546,24 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         auto missing = autostartMissingOptions(call, binary.string(), {entry});
         expect("changed entry reported", missing.size() == 1 && missing[0].changed == "it has drop-in files");
         expect("changed entry without refusals", autostartMissingOptions({}, binary.string(), {entry}).empty());
+        string trigger = autostartTriggerContent(binary);
+        size_t unitAt = trigger.find("restart ") + 8;
+        string triggerBase = trigger.substr(unitAt, trigger.find(".service", unitAt) - unitAt);
+        fs::path triggerFile = temp.path / (triggerBase + ".desktop");
+        write(triggerFile, trigger);
+        auto parsedTrigger = readAutostartEntry(triggerFile, false);
+        expect("exact trigger unchanged", parsedTrigger.trigger && parsedTrigger.changed.empty());
+        string changedTrigger = trigger;
+        changedTrigger.insert(unitAt, "other-");
+        write(triggerFile, changedTrigger);
+        expect("trigger other unit", readAutostartEntry(triggerFile, false).changed == "the command line differs");
+        changedTrigger = trigger;
+        changedTrigger.insert(changedTrigger.find('\n', changedTrigger.find("Exec=")), " extra");
+        write(triggerFile, changedTrigger);
+        expect("trigger extra words", readAutostartEntry(triggerFile, false).changed == "the command line differs");
+        string unitContent = autostartContent(binary, "/fixture/anchorbolt", true);
+        expect("unit has no install section", unitContent.find("[Install]") == string::npos && unitContent.find("WantedBy=") == string::npos);
+        expect("trigger has no directory or skip", trigger.find("Path=") == string::npos && trigger.find("X-systemd-skip") == string::npos);
         if (checks + skipped - entryBefore != entryChecks) expect("written entry check count", false);
 #else
         skip(entryChecks, "entries written by setup-autostart", "Linux only");
