@@ -200,6 +200,17 @@ check '1. it names both files' eval 'has "$UNIT" && has "$DESK"'
 check '1. nothing written by status' missing "$XDG_CONFIG_HOME"
 check '1. no terminal: exit 1' runs 1 setup-autostart -p "$APP"
 check '1. no terminal: the command to run' has "anchorbolt setup-autostart -p '$APP'"
+for empty in '-p' '--path' 'status -p' 'status --path'; do
+    # shellcheck disable=SC2086
+    check "1. empty $empty: exit 1" runs 1 setup-autostart $empty ''
+    check "1. empty $empty: needs a value" [ "$(cat "$T/out")" = "anchorbolt setup-autostart: ${empty#status } needs a value" ]
+done
+runs 0 setup-autostart status -p "$APP"
+cp "$T/out" "$T/status-folder"
+for dot in . ./ ''; do
+    (cd "$APP" && runs 0 setup-autostart status ${dot:+-p "$dot"})
+    check "1. status in the app's folder, -p ${dot:-not given}: as -p with the whole path" same_file "$T/out" "$T/status-folder"
+done
 check '1. nothing was written' missing "$XDG_CONFIG_HOME"
 
 echo '--- 2. registering'
