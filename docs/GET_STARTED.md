@@ -1192,12 +1192,12 @@ it there, **and it does not come back by itself** when that second session ends:
 on trying the app on the display that is gone until the next desktop login or a reboot. Remote desktop
 software that makes a session of its own for the user (xrdp, x2go, some products with a
 virtual display) is such a login; software that shows the existing screen is not. To bring
-the app back, log in at the machine again, or:
+the app back, log in at the machine again, or run this in a terminal of the session the app
+belongs to:
 
 ```bash
-# in a terminal of the session the app belongs to
-V="DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP"
-systemctl --user unset-environment $V; systemctl --user import-environment $V
+systemctl --user unset-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP
 systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
 ```
 

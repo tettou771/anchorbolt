@@ -319,6 +319,24 @@ log "temp dir $T, serve port $PORT"
 send x; RC=$?
 [ "$RC" -eq 2 ] && result PASS '1b. app before first start exits 2' || result FAIL "1b. unpaired app exits $RC, expected 2"
 
+"$BIN" send-message -p '' x > "$T/empty.out" 2> "$T/empty.err"; RC=$?
+if [ "$RC" -eq 1 ] && [ "$(cat "$T/empty.err")" = 'anchorbolt send-message: -p needs a value' ]; then
+    result PASS '1c. empty -p exits 1'
+else
+    result FAIL "1c. empty -p exits $RC, expected 1, or another message"
+fi
+mkdir -p "$T/dot/bin" && cp "$T/app/smokeapp" "$T/dot/bin/dot" || fatal '1d. cannot create the app folder'
+(cd "$T/dot" && "$BIN" send-message x > /dev/null 2> "$T/dot-none.err"); RC=$?
+for dot in . ./; do
+    (cd "$T/dot" && "$BIN" send-message -p "$dot" x > /dev/null 2> "$T/dot.err"); DOT_RC=$?
+    if [ "$DOT_RC" -eq 2 ] && [ "$RC" -eq 2 ] && grep -q 'no anchorbolt identity for .*/dot/bin/dot;' "$T/dot.err" &&
+       cmp -s "$T/dot.err" "$T/dot-none.err"; then
+        result PASS "1d. -p $dot finds the app that is found without -p"
+    else
+        result FAIL "1d. -p $dot finds another app than no -p (exit $DOT_RC and $RC)"
+    fi
+done
+
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || fatal 'setup: token minting failed'
 printf '[{"url":"http://127.0.0.1:%s/hook"}]\n' "$HOOK_PORT" > "$DATA/config/notify.json"

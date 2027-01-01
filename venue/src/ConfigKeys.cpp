@@ -93,6 +93,14 @@ bool binFolder(const fs::path& folder) {
 #endif
     return name == "bin";
 }
+bool isLink(const fs::path& path) {
+    error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+#ifdef _WIN32
+    if (status.type() == fs::file_type::junction) return true;   // is_symlink() is false for it
+#endif
+    return fs::is_symlink(status);
+}
 // A link that leads nowhere is there, too: it cannot be read.
 bool isThere(const fs::path& file, error_code& ec) {
     auto status = fs::symlink_status(file, ec);
@@ -203,7 +211,7 @@ string readConfigFile(const fs::path& path, string& text) {
     text.clear();
     try {
         error_code ec;
-        if (fs::is_symlink(path, ec) && fs::status(path, ec).type() == fs::file_type::not_found)
+        if (isLink(path) && fs::status(path, ec).type() == fs::file_type::not_found)
             return "is a link whose target does not exist";
         if (fs::is_directory(path, ec)) return "is a directory";
         if (ec) return "cannot read file";
@@ -580,6 +588,7 @@ vector<string> unreadConfigWarning(const fs::path& app, const string& loaded, st
     if (binary.empty()) {
         fs::path trimmed = withoutTrailingSeparator(app);
         if (trimmed.string() != app.string()) binary = resolveApp(trimmed, tried);
+        if (binary.empty() && isCurrentFolder(app)) binary = resolveApp({}, tried);
     }
     vector<fs::path> folders;
     if (!app.empty()) folders = configFolders(app);

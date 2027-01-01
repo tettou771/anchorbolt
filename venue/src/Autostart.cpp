@@ -1485,7 +1485,7 @@ int cmdSetupAutostart(const vector<string>& args) {
         const string& a = args[i];
         if (a == "-h" || a == "--help") { printAutostartHelp(); return 0; }
         else if (a == "-p" || a == "--path") {
-            if (i + 1 >= args.size()) { cerr << "anchorbolt setup-autostart: -p needs a value" << endl; return 1; }
+            if (i + 1 >= args.size() || args[i + 1].empty()) { cerr << "anchorbolt setup-autostart: " << a << " needs a value" << endl; return 1; }
             path = args[++i];
         }
         else if (!a.empty() && a[0] == '-') { cerr << "anchorbolt setup-autostart: unknown option '" << a << "'" << endl; return 1; }
