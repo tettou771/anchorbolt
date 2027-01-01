@@ -393,20 +393,26 @@ stop_serve TERM
 
 log "6. midnight"
 # A zone whose clock shows 23:59:40 now; POSIX takes offsets up to 24 h.
+# The times in it come from python3, which uses the C library's zones as serve
+# does; not every date(1) takes such a TZ.
+zdate() {  # strftime format
+    TZ=$SERVE_TZ python3 -I -c 'import sys, time; print(time.strftime(sys.argv[1]))' "$1"
+}
 cat > "$T/zone.py" <<'EOF'
-import subprocess, sys, time
+import os, sys, time
 ahead = int(sys.argv[1])
 off = (int(time.time()) - (86400 - ahead)) % 86400   # local = UTC - off
 zone = "ABT%02d:%02d:%02d" % (off // 3600, off // 60 % 60, off % 60)
-shown = subprocess.check_output(["date", "+%H"], env={"TZ": zone, "PATH": "/usr/bin:/bin"}).decode().strip()
-print(zone if shown == "23" else "")
+os.environ["TZ"] = zone
+time.tzset()
+print(zone if time.strftime("%H:%M") == "23:59" else "")
 EOF
 SERVE_TZ=$(python3 -I "$T/zone.py" 20)
 if [ -z "$SERVE_TZ" ]; then
     result SKIP "6. midnight: the C library does not take a TZ offset in seconds"
 else
     DATA=$T/data-midnight
-    DAY1=$(TZ=$SERVE_TZ date +%Y-%m-%d)
+    DAY1=$(zdate %Y-%m-%d)
     start_serve "$SBIN" "$CAP"
     mint night idle
     check "6. before midnight: past the cap" venue night send app 12 30 60
@@ -414,11 +420,11 @@ else
     check "6. ...closed" venue night check cap=$CAP markers=reached full=1
     LOST=$(apps_log night | jq .notStored.lines)
     RESET=$(apps_log night | jq .resetsAt)
-    check "6. still $DAY1" test "$(TZ=$SERVE_TZ date +%Y-%m-%d)" = "$DAY1"
-    while [ "$(TZ=$SERVE_TZ date +%Y-%m-%d)" = "$DAY1" ]; do sleep 0.2; done
-    MIDNIGHT=$(( $(date +%s) - $(TZ=$SERVE_TZ date +%S | sed 's/^0//') ))
+    check "6. still $DAY1" test "$(zdate %Y-%m-%d)" = "$DAY1"
+    while [ "$(zdate %Y-%m-%d)" = "$DAY1" ]; do sleep 0.2; done
+    MIDNIGHT=$(TZ=$SERVE_TZ python3 -I -c 'import time; t = int(time.time()); n = time.localtime(t); print(t - n.tm_hour * 3600 - n.tm_min * 60 - n.tm_sec)')
     check "6. resetsAt was this midnight" test "$RESET" = "$MIDNIGHT"
-    DAY2=$(TZ=$SERVE_TZ date +%Y-%m-%d)
+    DAY2=$(zdate %Y-%m-%d)
     check "6. after midnight, before any line: $DAY2 is empty and open" \
         test "$(apps_log night | jq -c '[.day, .bytes, .full, has("notStored")]')" = "[\"$DAY2\",0,false,false]"
     check "6. ...and $DAY1 still shows what was not stored" \
