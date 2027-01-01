@@ -17,6 +17,9 @@ constexpr const char* kAnyDesk    = "anydesk";
 constexpr const char* kTeamViewer = "teamviewer";
 constexpr const char* kChromeRd   = "chrome-remote-desktop";
 
+// Tool name as people know it.
+std::string toolName(const std::string& tool);
+
 // Strict ID patterns. Anything else is "installed, ID unknown" (no link).
 //   numeric ID (RustDesk, AnyDesk, TeamViewer): ^[0-9]{6,12}$
 //   RustDesk custom ID:                         ^[A-Za-z][A-Za-z0-9_-]{5,15}$

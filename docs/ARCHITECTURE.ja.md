@@ -919,7 +919,7 @@ void tcApp::setup() {
 
 venue のマシンに remote desktop の tool がすでに入っていれば、アプリの詳細ビューにその ID を copy の button と、operator の手元の client を開く link つきで出します。AnchorBolt は remote desktop の server を持たず、自分では何にも接続しません。**検知して link を出すだけ**です。全部のプランで使えます。
 
-**検知（`start`）。** server が求めたときだけ動きます：serve は link を出している間（`--remote-desktop-links on`）、control の返事に `"want": {"remoteDesktop": true}` を入れます。link を off にした serve は求めないので、ID を受け取る事はなく、venue でも何も実行しません。`--no-disk` でも動きません（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。求められている間、専用の thread がすぐと10分ごとに調べます。監視のループや live view とは別で、main thread で取った環境変数の写しを使い、start の終了時に join します（実行中の tool は kill）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します（Windows は job object、POSIX は専用の process group に入れるので、timeout で tool が起こした物も終わる）。timeout は5秒、出力は16 KB までしか読まず、それ以上書く tool は詰まって timeout で kill されます。start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`、大文字小文字を問わない）は環境変数から外して渡します。
+**検知（`start`）。** server が求めたときだけ動きます：serve は link を出している間（`--remote-desktop-links on`）、control の返事に `"want": {"remoteDesktop": true}` を入れます。link を off にした serve は求めないので、ID を受け取る事はなく、venue でも何も実行しません。`--no-disk` でも動きません（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。求められている間、専用の thread がすぐと10分ごとに調べます。監視のループや live view とは別で、main thread で取った環境変数の写しを使い、start の終了時に join します（実行中の tool は kill）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します（Windows は job object、POSIX は専用の process group に入れるので、timeout で tool が起こした物も終わる）。timeout は5秒、出力は16 KB までしか読みません（いっぱいの pipe で止まった tool は timeout で kill）。start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`、大文字小文字を問わない）は環境変数から外して渡します。
 
 | tool | 入っているかの判断 | ID の読み方 | 一緒に読む物 |
 |---|---|---|---|
@@ -930,7 +930,15 @@ venue のマシンに remote desktop の tool がすでに入っていれば、�
 
 TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は非公式の道です。読めなければ「入っているが ID は不明」になります。
 
-**しない事。** tool の設定を書かない・変えない。`--get-id`、`--get-alias`、`--version`、`info` 以外の引数で tool を実行しない。秘密の入った file（RustDesk の `RustDesk.toml`（password、key pair）、AnyDesk の `service.conf` / `system.conf`、TeamViewer の `global.conf`、Chrome Remote Desktop の host の設定）は開かない。`RustDesk2.toml` からは上の2つの key だけを取り、他の行は捨てます。server は、これらの tool の password、key、token を受け取らず、持ちません。
+`start` は scan で分かった事を console に1行で出します。scan のたびではなく、内容が変わったときだけです：
+
+```
+remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
+```
+
+理由は command の exit status、`timed out`、`no output`、`no valid ID in its output`、`more output than expected`（16 KB を超えた）、`not executable by this user` などです。ID、tool の出力、path は書きません。出るのは console だけで（systemd の user unit が `start` を動かしているなら journal）、supervisor log には書かないので、server には送りません。ID が別の ID に変わっただけなら行は増えません（serve が event に残します。下の「ID が出る場所」）。答えの読み取りは `anchorbolt remote-desktop-selftest`（help には出ない）で確かめます。
+
+**しない事。** `start` 自身は tool の設定を変えません。tool 自身の command で ID と version を聞くだけで、`--get-id`、`--get-alias`、`--version`、`info` 以外の引数で tool を実行しない。聞かれた tool が自分の file に書くかどうかは tool の動作です：RustDesk の `--get-id` は、実行した user の `RustDesk.toml`（ID、salt、password、key pair の入った file）に書く事があり、RustDesk を使った事のない user（`start` だけを動かす専用の user など）ならその file を作ります。秘密の入った file（RustDesk の `RustDesk.toml`、AnyDesk の `service.conf` / `system.conf`、TeamViewer の `global.conf`、Chrome Remote Desktop の host の設定）を `start` が開く事はない。`RustDesk2.toml` からは上の2つの key だけを取り、他の行は捨てます。server は、これらの tool の password、key、token を受け取らず、持ちません。
 
 **報告。** 結果が変わったとき、server が求め始めたとき、1時間ごとに、kind が `remote-desktop` の別の記録で `[{tool, id?, alias?, version?, config?, server?, apiServer?}]` を送ります。ID は tool ごとの形に合うときだけ送ります：
 
@@ -942,7 +950,7 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 
 それ以外（`123;rm`、`1 2`、`x://y`、とても長い、空）は「入っているが ID は不明」で、ID も link も出しません。`serve` は報告を同じ code でもう一度検査し（venue の報告は信用しない）、どの履歴の file にも書きません。link が off なら捨てます。dashboard も link を作る前にもう一度検査します。
 
-**ID が出る場所**はこれだけです：serve の memory と `state/apps-health.json`（app の registry。restart 後も panel を出すため。変化の event 用に tool ごとの最後の正しい ID も）、link が on の間の `GET /api/apps`（`remoteDesktop`）、dashboard の remote desktop の panel。heartbeat の履歴（`heartbeat-*.jsonl`、`/api/history`、fleet MCP の `get_health_history`）、`health`（`list_apps`）、event の本文、log、通知には出ません。tool の ID が最後に見た正しい ID と違えば、serve は ID を書かない `remote-desktop` event（`RustDesk ID changed; see the app's remote desktop panel …`）を残します（同じ disk image から作ったマシンでは RustDesk の ID が変わるため）。
+**ID が出る場所**はこれだけです：serve の memory と `state/apps-health.json`（app の registry。restart 後も panel を出すため。変化の event 用に tool ごとの最後の正しい ID も）、link が on の間の `GET /api/apps`（`remoteDesktop`）、dashboard の remote desktop の panel。heartbeat の履歴（`heartbeat-*.jsonl`、`/api/history`、fleet MCP の `get_health_history`）、`health`（`list_apps`）、event の本文、log、通知には出ません。tool の ID が最後に見た正しい ID と違えば、serve は ID を書かない `remote-desktop` event（`RustDesk ID changed; see the app's remote desktop panel …`。先頭はその tool の名前）を残します（同じ disk image から作ったマシンでは RustDesk の ID が変わるため）。
 
 **link。** link に入れるのは ID だけで、host、key、password は入れません：RustDesk は `rustdesk://<ID>`、AnyDesk は `anydesk:<ID か alias>`、TeamViewer は公式の URI scheme が無いので ID と `TeamViewer -i <ID>` の command の copy、Chrome Remote Desktop は `https://remotedesktop.google.com/access`。RustDesk の繋ぎ先が public server（`custom-rendezvous-server` が空か `*.rustdesk.com`）なら「public server」と出し、自前の server で `api-server` が空か `http://` なら注意を出します。自前の server は、link ではなく operator の手元の client に設定します。詳細ビューには「いつもと違って password を聞かれたら、繋がずに venue の人と ID を確かめる」と出します。
 

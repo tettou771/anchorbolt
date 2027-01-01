@@ -42,21 +42,11 @@ namespace fs = std::filesystem;
 
 namespace rdesk {
 
-// Character classes for parsing tool output (the ID patterns themselves are
-// in common/RemoteDesktopIds.cpp).
-namespace {
-
-bool isDigit(char c) { return c >= '0' && c <= '9'; }
-bool isAlpha(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-
-} // namespace
-
 // --- running a tool -------------------------------------------------------------
 
 namespace {
 
 constexpr int kRunTimeoutMs = 5000;        // per command
-constexpr size_t kRunOutputCap = 16 * 1024; // bytes kept from stdout
 
 // The environment snapshot of the scan running on this thread (set by scan()).
 thread_local const Env* t_env = nullptr;
@@ -137,27 +127,6 @@ fs::path findTool(const vector<fs::path>& known, const string& name) {
     return {};
 }
 
-string trim(string s) {
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-        s.pop_back();
-    size_t b = 0;
-    while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
-    return s.substr(b);
-}
-
-// The first line with something on it.
-string firstLine(const string& out) {
-    size_t b = 0;
-    while (b < out.size()) {
-        size_t e = out.find('\n', b);
-        if (e == string::npos) e = out.size();
-        string line = trim(out.substr(b, e - b));
-        if (!line.empty()) return line;
-        b = e + 1;
-    }
-    return "";
-}
-
 // Environment variables a tool never gets: the supervisor's own secrets.
 // Case-insensitive (Windows names are; on POSIX this only drops more).
 template <class Str>
@@ -178,21 +147,25 @@ bool secretEnvEntry(const Str& nameEq) {
 #ifdef _WIN32
 
 // Run `exe` with fixed arguments, no shell, no window; stdout into `out`
-// (capped). False on launch failure, timeout or a non-zero exit.
-bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
+// (capped). Keep the exit status or the reason it could not run.
+RunResult runTool(const fs::path& exe, const vector<string>& args, string& out) {
     out.clear();
-    if (t_workDir.empty()) return false;
+    if (t_workDir.empty()) return {RunResult::NoWorkDir, 0};
     const wstring cwdW = t_workDir.wstring();
     wstring cl = L"\"" + exe.wstring() + L"\"";
     for (auto& a : args) cl += L" " + fs::path(a).wstring();   // fixed ASCII literals
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return {RunResult::NotStarted, (long)GetLastError()};
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              &sa, OPEN_EXISTING, 0, nullptr);
-    if (nul == INVALID_HANDLE_VALUE) { CloseHandle(rd); CloseHandle(wr); return false; }
+    if (nul == INVALID_HANDLE_VALUE) {
+        long error = (long)GetLastError();
+        CloseHandle(rd); CloseHandle(wr);
+        return {RunResult::NotStarted, error};
+    }
 
     // Only these two handles are inherited, not whatever else this process
     // holds open (the app's pipes, sockets).
@@ -204,6 +177,8 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     bool attrOk = InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                             inherit, sizeof(inherit), nullptr, nullptr);
+
+    long attrError = attrOk ? 0 : (long)GetLastError();
 
     // The environment without the supervisor's secrets (from the snapshot).
     wstring envBlock = t_env ? t_env->block : wstring();
@@ -233,10 +208,14 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
                                            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
                                        envBlock.data(), cwdW.c_str(), &si.StartupInfo, &pi);
+    long error = ok ? 0 : (attrOk ? (long)GetLastError() : attrError);
     if (attrOk) DeleteProcThreadAttributeList(attrs);
     CloseHandle(wr);
     CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); if (job) CloseHandle(job); return false; }
+    if (!ok) {
+        CloseHandle(rd); if (job) CloseHandle(job);
+        return {attrOk && error == ERROR_ACCESS_DENIED ? RunResult::NotExecutable : RunResult::NotStarted, error};
+    }
     // In the job before it runs a single instruction, then let it go.
     if (job && !AssignProcessToJobObject(job, pi.hProcess)) { CloseHandle(job); job = nullptr; }
     ResumeThread(pi.hThread);
@@ -274,14 +253,14 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(rd);
-    return exited && code == 0;
+    return {exited ? RunResult::Exited : RunResult::TimedOut, exited ? (long)code : 0};
 }
 
 #else
 
-bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
+RunResult runTool(const fs::path& exe, const vector<string>& args, string& out) {
     out.clear();
-    if (t_workDir.empty()) return false;
+    if (t_workDir.empty()) return {RunResult::NoWorkDir, 0};
     // Everything the child needs is built before fork (only async-signal-
     // safe calls between fork and exec).
     string exeS = exe.string();
@@ -299,15 +278,19 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
     // forking on another thread meanwhile never inherits the pipe.
     int pfd[2] = {-1, -1};
 #if defined(__linux__)
-    if (::pipe2(pfd, O_CLOEXEC) != 0) return false;
+    if (::pipe2(pfd, O_CLOEXEC) != 0) return {RunResult::NotStarted, errno};
 #else
-    if (::pipe(pfd) != 0) return false;
+    if (::pipe(pfd) != 0) return {RunResult::NotStarted, errno};
     fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
 #endif
     fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
     int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
-    if (devnull < 0) { ::close(pfd[0]); ::close(pfd[1]); return false; }
+    if (devnull < 0) {
+        int error = errno;
+        ::close(pfd[0]); ::close(pfd[1]);
+        return {RunResult::NotStarted, error};
+    }
 
     pid_t pid = fork();
     if (pid == 0) {
@@ -324,9 +307,10 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
         execve(exeS.c_str(), argv.data(), envp.data());
         _exit(127);
     }
+    int error = pid < 0 ? errno : 0;
     ::close(pfd[1]);
     ::close(devnull);
-    if (pid < 0) { ::close(pfd[0]); return false; }
+    if (pid < 0) { ::close(pfd[0]); return {RunResult::NotStarted, error}; }
 
     auto deadline = chrono::steady_clock::now() + chrono::milliseconds(kRunTimeoutMs);
     // Reads what is there, up to the cap and never past the deadline; false
@@ -363,30 +347,24 @@ bool runTool(const fs::path& exe, const vector<string>& args, string& out) {
         waitpid(pid, &status, 0);
     }
     ::close(pfd[0]);
-    return exited && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (!exited) return {RunResult::TimedOut, 0};
+    if (WIFSIGNALED(status)) return {RunResult::Signaled, WTERMSIG(status)};
+    if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) == 127 && access(exeS.c_str(), X_OK) != 0)
+            return {RunResult::NotExecutable, errno};
+        return {RunResult::Exited, WEXITSTATUS(status)};
+    }
+    return {};
 }
 
 #endif
 
 // Run and return the first non-empty output line ("" on any failure).
-string runLine(const fs::path& exe, const vector<string>& args) {
+string runLine(const fs::path& exe, const vector<string>& args, string* reason = nullptr) {
     string out;
-    if (!runTool(exe, args, out)) return "";
-    return firstLine(out);
-}
-
-// Drop ANSI colour sequences (ESC [ ... letter), which `teamviewer info` uses.
-[[maybe_unused]] string stripAnsi(const string& s) {
-    string o;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
-            i += 2;
-            while (i < s.size() && !isAlpha(s[i])) ++i;
-            continue;
-        }
-        o += s[i];
-    }
-    return o;
+    RunResult result = runTool(exe, args, out);
+    if (reason) *reason = noIdReason(result, out);
+    return answerLine(result, out);
 }
 
 // --- RustDesk ---
@@ -449,7 +427,7 @@ RustDeskConfig readRustDeskConfig() {
     return c;
 }
 
-Json scanRustDesk() {
+Json scanRustDesk(string& reason) {
     vector<fs::path> known;
 #ifdef _WIN32
     for (auto* pf : {"ProgramFiles", "ProgramW6432"})
@@ -466,7 +444,7 @@ Json scanRustDesk() {
 #endif
     if (exe.empty()) return nullptr;
     Json e = {{"tool", kRustDesk}};
-    e["id"] = runLine(exe, {"--get-id"});
+    e["id"] = runLine(exe, {"--get-id"}, &reason);
     e["version"] = runLine(exe, {"--version"});
     RustDeskConfig c = readRustDeskConfig();
     if (c.read) {
@@ -479,7 +457,7 @@ Json scanRustDesk() {
 
 // --- AnyDesk ---
 
-Json scanAnyDesk() {
+Json scanAnyDesk(string& reason) {
     vector<fs::path> known;
 #ifdef _WIN32
     for (auto* pf : {"ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"})
@@ -494,7 +472,7 @@ Json scanAnyDesk() {
     fs::path exe = findTool(known, "anydesk");
     if (exe.empty()) return nullptr;
     Json e = {{"tool", kAnyDesk}};
-    e["id"] = runLine(exe, {"--get-id"});
+    e["id"] = runLine(exe, {"--get-id"}, &reason);
     e["alias"] = runLine(exe, {"--get-alias"});
     e["version"] = runLine(exe, {"--version"});
     return e;
@@ -507,18 +485,20 @@ Json scanAnyDesk() {
 // (DWORD) and Version (string). Read-only key access. A view whose key opens
 // without a ClientID does not end the search. False when the key is absent
 // in both views.
-bool teamViewerRegistry(string& id, string& version) {
-    bool found = false;
+bool teamViewerRegistry(string& id, string& version, string& reason) {
+    bool found = false, denied = false;
     for (REGSAM view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
         HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TeamViewer", 0,
-                          KEY_QUERY_VALUE | view, &key) != ERROR_SUCCESS)
-            continue;
+        LSTATUS opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TeamViewer", 0,
+                                        KEY_QUERY_VALUE | view, &key);
+        if (opened == ERROR_ACCESS_DENIED) denied = true;
+        if (opened != ERROR_SUCCESS) continue;
         found = true;
         DWORD v = 0, size = sizeof(v), type = 0;
-        if (RegQueryValueExW(key, L"ClientID", nullptr, &type, reinterpret_cast<BYTE*>(&v),
-                             &size) == ERROR_SUCCESS && type == REG_DWORD && v != 0)
-            id = to_string(v);
+        LSTATUS read = RegQueryValueExW(key, L"ClientID", nullptr, &type,
+                                        reinterpret_cast<BYTE*>(&v), &size);
+        if (read == ERROR_ACCESS_DENIED) denied = true;
+        if (read == ERROR_SUCCESS) id = teamViewerRegistryId(type, v);
         wchar_t buf[64] = {};
         DWORD bsize = sizeof(buf) - sizeof(wchar_t);
         string ver;
@@ -531,15 +511,18 @@ bool teamViewerRegistry(string& id, string& version) {
         if (version.empty() || !id.empty()) version = ver.empty() ? version : ver;
         if (!id.empty()) break;
     }
+    if (!validNumericId(id))
+        reason = denied ? "not readable by this user"
+               : found ? "no usable ClientID in the registry" : "no registry key";
     return found;
 }
 #endif
 
-Json scanTeamViewer() {
+Json scanTeamViewer(string& reason) {
     Json e = {{"tool", kTeamViewer}};
 #ifdef _WIN32
     string id, version;
-    bool reg = teamViewerRegistry(id, version);
+    bool reg = teamViewerRegistry(id, version, reason);
     vector<fs::path> known;
     for (auto* pf : {"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"})
         if (!envDir(pf).empty()) known.push_back(envDir(pf) / "TeamViewer" / "TeamViewer.exe");
@@ -554,8 +537,13 @@ Json scanTeamViewer() {
     // plutil -extract ... raw -o - prints one value to stdout and writes nothing.
     fs::path plutil = rooted("/usr/bin/plutil");
     fs::path prefs = rooted("/Library/Preferences/com.teamviewer.teamviewer.preferences.plist");
-    if (isFile(plutil) && isFile(prefs))
-        e["id"] = runLine(plutil, {"-extract", "ClientID", "raw", "-o", "-", prefs.string()});
+    if (!isFile(plutil)) reason = "plutil not found";
+    else if (!isFile(prefs)) reason = "no preferences file";
+    else {
+        bool readable = access(prefs.c_str(), R_OK) == 0;
+        e["id"] = runLine(plutil, {"-extract", "ClientID", "raw", "-o", "-", prefs.string()}, &reason);
+        if (!readable) reason = "not readable by this user";
+    }
     fs::path info = app / "Contents" / "Info.plist";
     if (isFile(plutil) && isFile(info))
         e["version"] = runLine(plutil, {"-extract", "CFBundleShortVersionString", "raw", "-o", "-",
@@ -565,41 +553,18 @@ Json scanTeamViewer() {
                             "teamviewer");
     if (exe.empty()) return nullptr;
     string out;
-    runTool(exe, {"info"}, out);
-    // "TeamViewer ID:  123456789" (without root the ID can be missing), and a
-    // "TeamViewer  15.x.y" line for the version.
-    size_t b = 0;
-    out = stripAnsi(out);
-    while (b < out.size()) {
-        size_t nl = out.find('\n', b);
-        if (nl == string::npos) nl = out.size();
-        string line = trim(out.substr(b, nl - b));
-        b = nl + 1;
-        if (line.rfind("TeamViewer ID:", 0) == 0) {
-            e["id"] = trim(line.substr(14));
-        } else if (line.rfind("TeamViewer", 0) == 0 && !e.contains("version")) {
-            // first token that looks like a version number
-            size_t i = 10;
-            while (i < line.size()) {
-                while (i < line.size() && line[i] == ' ') ++i;
-                size_t j = line.find(' ', i);
-                if (j == string::npos) j = line.size();
-                string tok = line.substr(i, j - i);
-                if (!tok.empty() && isDigit(tok[0]) && tok.find('.') != string::npos) {
-                    e["version"] = tok;
-                    break;
-                }
-                i = j;
-            }
-        }
-    }
+    RunResult result = runTool(exe, {"info"}, out);
+    TeamViewerInfo info = parseTeamViewerInfo(out);
+    e["id"] = info.id;
+    e["version"] = info.version;
+    reason = noIdReason(result, out);
 #endif
     return e;
 }
 
 // --- Chrome Remote Desktop (no ID: the host belongs to a Google account) ---
 
-Json scanChromeRd() {
+Json scanChromeRd(string&) {
     bool found = false;
 #ifdef _WIN32
     for (auto* pf : {"ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"})
@@ -646,7 +611,7 @@ Env snapshotEnv() {
     return env;
 }
 
-Json scan(const Env& env) {
+Json scan(const Env& env, vector<Finding>* findings) {
     t_env = &env;
     // A fresh, private cwd for the tools; what they leave there (logs) goes
     // with it at the end. Without one, tools are found but not run.
@@ -663,16 +628,31 @@ Json scan(const Env& env) {
             t_workDir = env.workDir;
         }
     }
+    vector<Finding> found = {
+        {kRustDesk, false, false, ""}, {kAnyDesk, false, false, ""},
+        {kTeamViewer, false, false, ""}, {kChromeRd, false, false, ""}
+    };
     Json raw = Json::array();
+    size_t i = 0;
     for (auto f : {scanRustDesk, scanAnyDesk, scanTeamViewer, scanChromeRd}) {
         if (stopRequested()) break;
-        Json e = f();
+        Json e = f(found[i].reason);
+        found[i++].found = e.is_object();
         if (e.is_object()) raw.push_back(e);
     }
     if (!t_workDir.empty()) fs::remove_all(t_workDir, ec);
     t_workDir.clear();
     t_env = nullptr;
-    return sanitize(raw);
+    Json report = sanitize(raw);
+    if (findings) {
+        for (auto& f : found) {
+            for (const auto& e : report)
+                if (e["tool"] == f.tool) f.hasId = e.contains("id");
+            if (!f.found || f.hasId || f.tool == kChromeRd) f.reason.clear();
+        }
+        *findings = std::move(found);
+    }
+    return report;
 }
 
 } // namespace rdesk
