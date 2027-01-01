@@ -353,7 +353,7 @@ Json approvalJson(const string& id, const Approval& a) {
 constexpr size_t kApprovalArgsShowBytes = 16 * 1024;
 Json approvalJsonForDecider(const string& id, const Approval& a) {
     Json e = approvalJson(id, a);
-    if (a.action != "call" || a.args.is_null()) return e;
+    if ((a.action != "call" && a.action != "clear-log") || a.args.is_null()) return e;
     size_t bytes = dumpSafeS(a.args).size();
     if (bytes > kApprovalArgsShowBytes) e["argsBytes"] = bytes;
     else e["args"] = a.args;
