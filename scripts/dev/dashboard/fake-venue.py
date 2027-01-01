@@ -7,9 +7,10 @@
 # an app built with a TrussC that reports no CPU time. It also has memory
 # figures (the process's rssBytes, the machine's memAvailBytes) unless
 # --no-memory is given. --monitor-only advertises
-# refused commands while keeping images available. Runs until killed.
+# refused commands while keeping images available. --remote-desktop reports
+# four installed tools. Runs until killed.
 #
-#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version> [--no-cpu] [--no-memory] [--monitor-only]
+#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version> [--no-cpu] [--no-memory] [--monitor-only] [--remote-desktop]
 import base64
 import json
 import math
@@ -26,6 +27,7 @@ URL, APP, TOKEN, VER = sys.argv[1:5]
 CPU = "--no-cpu" not in sys.argv[5:]
 MEMORY = "--no-memory" not in sys.argv[5:]
 MONITOR_ONLY = "--monitor-only" in sys.argv[5:]
+REMOTE_DESKTOP = "--remote-desktop" in sys.argv[5:]
 PROTO = proto_fields()
 FRAMES = "application/vnd.anchorbolt.frames"
 # A 64x36 JPEG, one colour.
@@ -107,6 +109,13 @@ while True:
                                   ("image", {"name": "cam"}, JPEG)):
             seq += 1
             items.append((dict({"seq": seq, "at": ms(), "kind": kind}, **extra), body))
+        if REMOTE_DESKTOP:
+            seq += 1
+            report = [{"tool": "rustdesk", "id": "123456789"},
+                      {"tool": "anydesk", "id": "987654321", "alias": "studio-pc@ad"},
+                      {"tool": "teamviewer", "id": "1122334455"},
+                      {"tool": "chrome-remote-desktop"}]
+            items.append(({"seq": seq, "at": ms(), "kind": "remote-desktop"}, json.dumps(report).encode()))
         header = {**PROTO, "version": VER, "spool": RUN, "from": seq - len(items) + 1, "sentAt": ms()}
         post("/records", frame([(header, b"")] + items), FRAMES)
         next_records = now + 1.5

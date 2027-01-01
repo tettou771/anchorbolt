@@ -21,7 +21,8 @@
 #      view), refused command controls hidden while Live/Screenshot stay usable,
 #      no tool list or call sent to the refusing app, missing caps still allowed,
 #      approvals and every
-#      settings tab, own-name re-creation across refresh, the webhook guide, logout
+#      settings tab, own-name re-creation across refresh, the webhook guide,
+#      remote desktop IDs, links and OS commands for admin, tool names only for viewer; logout
 #      (including sessions.lock held with Python flock, then released for retry), revoke
 #      failures and share list failures (shares.lock held, then released for retry); a thumbnail
 #      opened on its own. Zero CSP or Trusted Types violations, console
@@ -143,7 +144,7 @@ while [ "$SECONDS" -lt "$DEADLINE" ]; do
     sleep 0.1
 done
 ours || { echo "serve did not start within 30 s, or another server answers on $PORT; see $T/serve.log:" >&2; tail -5 "$T/serve.log" >&2; exit 1; }
-python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" > "$T/venue.log" 2>&1 &
+python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP" "$ATOKEN" "$VER" --remote-desktop > "$T/venue.log" 2>&1 &
 VENUE_PID=$!; ab_track_pid "$VENUE_PID"
 VENUE_START=$(pstart "$VENUE_PID")
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP2" "$ATOKEN2" "$VER" --no-cpu --no-memory --monitor-only > "$T/venue2.log" 2>&1 &

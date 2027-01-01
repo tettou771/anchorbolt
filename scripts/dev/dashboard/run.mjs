@@ -5,6 +5,7 @@
 // causes no CSP or Trusted Types violation and no script error.
 // The app sends CPU % and memory figures with no caps; the optional second app (no CPU or
 // memory fields) refuses commands but keeps images. Its detail view must send no tool commands.
+// Remote desktop rows show IDs and commands to admins, only tool names to viewers.
 //   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir> <operator-free url> <operator-free data dir> <server binary>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
@@ -230,6 +231,77 @@ with open(sys.argv[1], 'a') as lock:
   // 3. The detail view.
   await click(`#app-${APP}`);
   check('detail open', await until(`!document.getElementById('detail').hidden`));
+  check('remote desktop: four installed tools', await until(`document.querySelectorAll('#dRd .rdRow').length === 4`));
+  for (const [tool, id, href] of [
+    ['rustdesk', '123456789', 'rustdesk://123456789'],
+    ['anydesk', '987654321', 'anydesk:987654321']
+  ]) {
+    check(`remote desktop: ${tool} ID and link`, await ev(`(() => {
+      const row = document.querySelector('#dRd [data-tool=${tool}]');
+      return row.querySelector('.rdId').textContent === ${JSON.stringify(id)} &&
+        row.querySelector('a').getAttribute('href') === ${JSON.stringify(href)};
+    })()`));
+  }
+  const commands = {
+    Windows: String.raw`cmd /c start "Team Viewer" "C:\Program Files\TeamViewer\TeamViewer.exe" -i 1122334455`,
+    macOS: '/Applications/TeamViewer.app/Contents/MacOS/TeamViewer -i 1122334455',
+    Linux: 'teamviewer -i 1122334455'
+  };
+  for (const [args, os] of [
+    [['Windows', '', ''], 'Windows'], [['macOS', '', ''], 'macOS'], [['Linux', '', ''], 'Linux'],
+    [['Android', 'Linux armv8l', 'Android Linux'], ''], [['', '', ''], ''],
+    [['', 'Win32', ''], 'Windows'], [['', 'MacIntel', ''], 'macOS'],
+    [['', '', 'X11; Linux x86_64'], 'Linux'], [['', 'Linux armv8l', 'Android Linux'], ''],
+    [['', 'Linux x86_64', 'X11; CrOS x86_64'], ''], [['Chrome OS', 'Linux x86_64', ''], ''],
+    [['iOS', 'MacIntel', 'iPad'], ''], [['', 'MacIntel', 'Macintosh; Mobile/15E148'], '']
+  ]) {
+    check(`remote desktop: operator OS ${JSON.stringify(args)}`, await ev(`rdOperatorOs(...${JSON.stringify(args)}) === ${JSON.stringify(os)}`));
+  }
+  for (const [os, command] of Object.entries(commands))
+    check(`remote desktop: ${os} command`, await ev(`rdCommand(${JSON.stringify(os)}, '1122334455') === ${JSON.stringify(command)}`));
+  check('remote desktop: TeamViewer has no link and three exact command titles in operator OS order', await ev(`(() => {
+    const row = document.querySelector('#dRd [data-tool=teamviewer]');
+    const buttons = [...row.querySelectorAll('button')].filter(b => b.textContent.startsWith('Copy command'));
+    const os = rdOperatorOs(navigator.userAgentData?.platform, navigator.platform, navigator.userAgent);
+    const systems = ['Windows', 'macOS', 'Linux'];
+    if (os) systems.unshift(...systems.splice(systems.indexOf(os), 1));
+    const commands = ${JSON.stringify(commands)};
+    return !row.querySelector('a') && row.querySelector('.rdId').textContent === '1122334455' &&
+      buttons.length === 3 && buttons.every((b, i) => b.textContent === 'Copy command (' + systems[i] + ')' &&
+        b.title === commands[systems[i]]);
+  })()`));
+  check('remote desktop: each TeamViewer command button copies exactly its title', await ev(`(async () => {
+    const clipboard = navigator.clipboard;
+    const descriptor = Object.getOwnPropertyDescriptor(clipboard, 'writeText');
+    const copied = [];
+    Object.defineProperty(clipboard, 'writeText', {configurable: true, value: async text => { copied.push(text); }});
+    try {
+      const buttons = [...document.querySelectorAll('#dRd [data-tool=teamviewer] button')]
+        .filter(b => b.textContent.startsWith('Copy command'));
+      const titles = buttons.map(b => b.title);
+      for (const button of buttons) { button.click(); await Promise.resolve(); }
+      return titles.length === 3 && JSON.stringify(copied) === JSON.stringify(titles);
+    } finally {
+      if (descriptor) Object.defineProperty(clipboard, 'writeText', descriptor);
+      else delete clipboard.writeText;
+    }
+  })()`));
+  check('remote desktop: Chrome account note and link, password tip shown', await ev(`(() => {
+    const row = document.querySelector('#dRd [data-tool=chrome-remote-desktop]');
+    return row.querySelector('.rdNote').textContent ===
+      'installed (no ID). The page lists this PC only if it is registered to the Google account you sign in with.' &&
+      row.querySelector('a').getAttribute('href') === 'https://remotedesktop.google.com/access' &&
+      !document.getElementById('dRdTip').hidden;
+  })()`));
+  check('remote desktop: changing role rebuilds unchanged report rows', await ev(`(() => {
+    const role = myRole, app = lastApps.find(a => a.id === ${JSON.stringify(APP)});
+    try {
+      myRole = 'viewer'; renderRd(app);
+      const rows = [...document.querySelectorAll('#dRd .rdRow')];
+      return rows.length === 4 && rows.every(r => r.children.length === 2 &&
+        r.querySelector('.rdNote').textContent === 'installed') && !document.querySelector('#dRd a, #dRd button');
+    } finally { myRole = role; renderRd(app); }
+  })()`));
   check('missing caps: Restart and tool console shown', await until(`
     !document.getElementById('dBtns').hidden && !document.getElementById('dRestart').hidden &&
     document.getElementById('dConsole').getClientRects().length > 0`));
@@ -785,6 +857,35 @@ with open(sys.argv[1], 'a') as lock:
   check('OAuth consent page: Allow is the mid blue key, not the brightest surface', consent.allow === 'rgb(49, 98, 128)', consent.allow);
   check('OAuth consent page: nothing runs out of the screen', consent.fits);
   await send('Emulation.clearDeviceMetricsOverride');
+
+  // A real viewer session receives no remote desktop IDs, in app state either.
+  const viewerCreated = execFileSync(SBIN, ['token', 'operator', 'new', 'rdviewer', '--role', 'viewer', '--data', DATA],
+    { cwd: WORK, encoding: 'utf8', timeout: 10000 });
+  const viewerToken = viewerCreated.match(/op-[0-9a-f]+/)?.[0];
+  if (!viewerToken) throw new Error('precondition: viewer token was not minted');
+  await go(URL + '/');
+  await click('#logoutBtn');
+  check('remote desktop: viewer login form shown', await until(`!document.getElementById('login').hidden`));
+  await ev(`document.getElementById('loginTok').value = ${JSON.stringify(viewerToken)}`);
+  await click('#loginBtn');
+  check('remote desktop: signed in as viewer', await until(`myRole === 'viewer' && document.getElementById('login').hidden`));
+  await click(`#app-${APP}`);
+  check('remote desktop: viewer sees four names and installed only, no links, buttons or tip', await until(`(() => {
+    const rows = [...document.querySelectorAll('#dRd .rdRow')];
+    const names = ['RustDesk', 'AnyDesk', 'TeamViewer', 'Chrome Remote Desktop'].sort();
+    return !document.getElementById('detail').hidden && !document.getElementById('dRdWrap').hidden &&
+      rows.length === 4 && JSON.stringify(rows.map(r => r.querySelector('.rdName')?.textContent).sort()) === JSON.stringify(names) &&
+      rows.every(r => r.childNodes.length === 2 && r.children[0].className === 'rdName' &&
+        r.children[1].className === 'rdNote' && r.children[1].textContent === 'installed') &&
+      !document.querySelector('#dRdWrap a, #dRdWrap button') && document.getElementById('dRdTip').hidden &&
+      document.getElementById('dRdTip').getClientRects().length === 0;
+  })()`));
+  check('remote desktop: viewer box text, HTML attributes and app state contain no IDs or alias', await ev(`(() => {
+    const box = document.getElementById('dRdWrap');
+    const contents = [box.textContent, box.outerHTML, JSON.stringify(lastApps)];
+    return lastApps.some(a => a.id === ${JSON.stringify(APP)}) &&
+      ['123456789', '987654321', '1122334455', 'studio-pc@ad'].every(s => contents.every(c => !c.includes(s)));
+  })()`));
 
   // The same sign-in page accepts an operator created beside the running server.
   await go(BOOT_URL + '/');

@@ -531,7 +531,7 @@ function openDetail(id) {
   descClose('dDesc');                 // an edit in progress belongs to the previous app
   stopLiveView();                     // a fresh app starts with live view closed
   document.getElementById('detail').hidden = false;
-  loadTools(id);
+  if (myRole !== 'viewer') loadTools(id);
   renderDetail();
 }
 
@@ -2463,14 +2463,40 @@ function rdSpan(cls, text) {
   return s;
 }
 
-function rdRow(t) {
+// The OS of the machine this browser runs on ('' = none of the three): a copied
+// command runs there, not at the venue.
+function rdOperatorOs(platform = '', legacyPlatform = '', userAgent = '') {
+  if (/Android|CrOS|Chrome ?OS|iPhone|iPad|iPod|iOS|\bMobile\b/i.test([platform, legacyPlatform, userAgent].join(' '))) return '';
+  const value = platform || legacyPlatform || userAgent;
+  if (/Windows|^Win/i.test(value)) return 'Windows';
+  if (/Mac/i.test(value)) return 'macOS';
+  if (/Linux/i.test(value)) return 'Linux';
+  return '';
+}
+
+// TeamViewer has no documented link; its command line takes -i <ID>. The paths
+// are the default install folders (normally not on PATH). The Windows form is
+// for cmd, PowerShell and the Run dialog alike: a quoted path alone is not a
+// PowerShell command, and start takes the first quoted text as a window title
+// (with a space in it, or PowerShell drops the quotes).
+function rdCommand(os, id) {
+  if (os === 'Windows') return 'cmd /c start "Team Viewer" "C:\\Program Files\\TeamViewer\\TeamViewer.exe" -i ' + id;
+  if (os === 'macOS') return '/Applications/TeamViewer.app/Contents/MacOS/TeamViewer -i ' + id;
+  return 'teamviewer -i ' + id;
+}
+
+function rdRow(t, os) {
   const row = document.createElement('div');
   row.className = 'rdRow'; row.dataset.tool = t.tool;
   row.append(rdSpan('rdName', named(RD_NAMES, t.tool)));
+  if (myRole === 'viewer') {
+    row.append(rdSpan('rdNote', 'installed'));
+    return row;
+  }
   const id = rdIdOk(t.tool, t.id) ? t.id : '';
   const alias = t.tool === 'anydesk' && RD_ANYDESK_ALIAS.test(t.alias || '') ? t.alias : '';
   if (t.tool === 'chrome-remote-desktop') {
-    row.append(rdSpan('rdNote', 'installed (no ID: the host belongs to a Google account)'),
+    row.append(rdSpan('rdNote', 'installed (no ID). The page lists this PC only if it is registered to the Google account you sign in with.'),
                rdLink('Open Chrome Remote Desktop', 'https://remotedesktop.google.com/access', true));
   } else if (!id && !alias) {
     row.append(rdSpan('rdNote', 'installed, ID unknown'));
@@ -2481,8 +2507,14 @@ function rdRow(t) {
                           rdButton('Copy alias', alias));
     if (t.tool === 'rustdesk') row.append(rdLink('Open in RustDesk', 'rustdesk://' + id));
     if (t.tool === 'anydesk') row.append(rdLink('Open in AnyDesk', 'anydesk:' + (id || alias)));
-    // TeamViewer has no documented link; its command line takes -i <ID>.
-    if (t.tool === 'teamviewer') row.append(rdButton('Copy command', 'TeamViewer -i ' + id));
+    if (t.tool === 'teamviewer') {
+      const systems = ['Windows', 'macOS', 'Linux'];
+      if (os) systems.unshift(...systems.splice(systems.indexOf(os), 1));
+      for (const system of systems) {
+        const command = rdCommand(system, id);
+        row.append(Object.assign(rdButton('Copy command (' + system + ')', command), {title: command}));
+      }
+    }
   }
   if (t.version) row.append(rdSpan('rdNote', 'version ' + t.version));
   if (t.tool === 'rustdesk' && t.config) {
@@ -2503,10 +2535,12 @@ let rdShown = null;   // JSON of what the box shows (no rebuild while unchanged)
 function renderRd(app) {
   const list = Array.isArray(app.remoteDesktop) ? app.remoteDesktop : [];
   document.getElementById('dRdWrap').hidden = list.length === 0;
-  const key = app.id + ' ' + JSON.stringify(list);
+  document.getElementById('dRdTip').hidden = myRole === 'viewer';
+  const os = rdOperatorOs(navigator.userAgentData?.platform, navigator.platform, navigator.userAgent);
+  const key = JSON.stringify([app.id, myRole, os, list]);
   if (key === rdShown) return;
   rdShown = key;
-  document.getElementById('dRd').replaceChildren(...list.map(rdRow));
+  document.getElementById('dRd').replaceChildren(...list.map(t => rdRow(t, os)));
 }
 
 // One editor for both descriptions: p = element id prefix ('dDesc' / 'tenant').
