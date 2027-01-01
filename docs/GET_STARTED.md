@@ -26,7 +26,7 @@ bundle, or a plain binary.
 > `venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt` and
 > `server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server`.
 > Per-user state and logs live in `~/Library/Logs/anchorbolt`; macOS does not
-> use `XDG_STATE_HOME`. `reboot` and `autostart` are unsupported (the venue
+> use `XDG_STATE_HOME`. `reboot` and `setup-autostart` are unsupported (the venue
 > reports `caps.reboot` as false and refuses reboot). Scheduled hours are
 > unavailable in macOS builds because Apple's libc++ has no time-zone database.
 
@@ -473,7 +473,7 @@ Monitoring alone needs only the HTTP route.
 > machine reboots. On Windows the reboot is forced: other programs on the machine are
 > closed without saving. If the reboot command fails, the failure is shown and the app
 > starts again. **Whether the app runs again after the reboot depends on how you set
-> the machine up to start it.** `anchorbolt autostart on` is one way: it needs a
+> the machine up to start it.** `anchorbolt setup-autostart` is one way: it needs a
 > desktop login of that user, and automatic login if nobody is there (step 11). The
 > system must also allow the user that runs `start` to reboot: a desktop login at the
 > machine may, an SSH login or a service usually may not.
@@ -521,8 +521,8 @@ Monitoring alone needs only the HTTP route.
 > another fleet server, and it reboots them all. Or take the right to reboot away from
 > the user in the operating system.
 >
-> An `anchorbolt autostart` entry carries
-> only the file (in the folder given to `autostart on -p`; for a binary, the folder it
+> An entry written by `anchorbolt setup-autostart` carries
+> only the file (in the folder given to `-p`; for a binary, the folder it
 > is in, or the one above a `bin` folder): `start` tells you each time it starts when a setting in effect is not in there, with the key to
 > write. A `start` that refuses less than the one before says so, in its log and
 > in the dashboard's event list. Both are information; nothing is refused because of
@@ -656,9 +656,9 @@ fleet server `logs-local/`; the line `supervising …` names it at each start
 ([Log folders](ARCHITECTURE.md#log-folders)).
 Wrap `anchorbolt start` in a launchd plist or a systemd unit and you're done;
 AnchorBolt handles the app, launchd/systemd handles AnchorBolt. On a Linux
-desktop, `anchorbolt autostart on` writes that unit for you (step 11).
+desktop, `anchorbolt setup-autostart` writes that unit for you (step 11).
 
-On Windows there is no `autostart` yet. If you start `anchorbolt start` from
+On Windows there is no `setup-autostart` yet. If you start `anchorbolt start` from
 Task Scheduler, untick three defaults of a new task, or the task is ended, and
 the app with it, while nothing is wrong (it is recorded as a
 `stop … asked to close` event): *Conditions → Stop if the computer
@@ -1102,7 +1102,8 @@ state.
    with GNOME. A yes runs `anchorbolt kiosk` (below).
 2. `Start this app automatically at login? [y/n]` — printed just above it is
    what a yes writes: the unit file, its `ExecStart` and `WorkingDirectory`
-   lines. A yes runs `anchorbolt autostart on` (below).
+   lines. A yes registers it; `anchorbolt setup-autostart` (below) shows, changes
+   or removes it later.
 
 Neither has a default: Enter alone asks again. Answer in advance with
 `--kiosk` / `--no-kiosk` (`--kiosk` applies every item except automatic login
@@ -1130,39 +1131,85 @@ someone/tcxSomething@v1.2.0
 cd myApp && anchorbolt start --server https://ops.example.com --pair 483201
 ```
 
-**Start it at login: `anchorbolt autostart`.**
+**Start it at login: `anchorbolt setup-autostart`.**
 
 ```bash
-anchorbolt autostart on -p myApp       # register
-anchorbolt autostart status -p myApp   # show the entry and whether it runs
-anchorbolt autostart off -p myApp      # remove it
+anchorbolt setup-autostart -p myApp          # show the state, then ask
+anchorbolt setup-autostart status -p myApp   # show the state only
 ```
 
-`-p` takes what `start -p` takes (default: the current directory). `on`
-first prints what it writes — the file path, the command line and the working
-directory — then registers `anchorbolt start -p <app>` to run when this user logs in to the
+`-p` takes what `start -p` takes (default: the current directory). The command
+shows what is registered for the app — the file, the command line, the working
+directory, the config that `start` will read, whether it runs — and then asks what to
+do: register, remove, show the file, or quit. To register, it asks how the app should
+start and shows the whole file it is going to write; only after the last `[y/n]` does
+it write anything. No question has a default: Enter alone asks again. At the question
+about the method it names the one it recommends here, and why.
+
+What it registers is `anchorbolt start -p <app>` when this user logs in to the
 desktop; the server URL and token come from the identity saved when you paired
 by hand, so pair first. It does **not** start anything now: start it by hand
 this time. A second `anchorbolt start` for the same app refuses to run (exit
-status 3), so the login entry never doubles one you started yourself.
+status 3), so the login entry never doubles one you started yourself. Removing an
+entry does not stop a `start` that runs; the command prints how to stop it.
 
-On Linux the entry is a systemd user unit (`~/.config/systemd/user/`) that
-starts with the graphical session and restarts AnchorBolt if it exits with an
+On Linux there are two methods, neither needs root. Other operating systems are not
+supported yet.
+
+| method | file | when it is recommended |
+|---|---|---|
+| systemd user unit | `~/.config/systemd/user/` | the desktop has reached `graphical-session.target` |
+| desktop autostart entry | `~/.config/autostart/` | this is a desktop session and that target is not active (the unit would never start there), or `systemctl --user` does not answer |
+
+For an app that is registered already, the method in use is recommended, unless it is a
+unit that would not start on this desktop. From an SSH login without a desktop nothing is
+recommended, because it cannot be told whether the desktop will reach that target. Where
+only one method is possible, it is not asked.
+
+The unit starts with the graphical session and restarts AnchorBolt if it exits with an
 error — for example while the app binary is missing during an update. It
 waits 5 s the first time, the wait growing to 5 minutes over 6 restarts
 (`RestartSec=5`, `RestartSteps=6`, `RestartMaxDelaySec=300`), then retries
 every 5 minutes and never gives up, so the machine comes back by itself once
 the cause is gone; the count starts over at each login. `RestartSteps=` needs
 systemd 254 or newer (Ubuntu 24.04 has 255); with an older systemd the unit
-retries every 30 s instead. `on` prints the policy it writes. Where
-no systemd user session is reachable, or with `--desktop-file`, it is an
-autostart entry in `~/.config/autostart/` instead. No root needed. Other
-operating systems are not supported yet.
+retries every 30 s instead. A desktop autostart entry is started once per login and not
+again after an error.
+
+If an entry was edited by hand, or points at an `anchorbolt` in another place, the
+command shows each line that differs, as it is now and as it would be written. If only the
+`PATH` in the unit differs (it is the one of the shell that registered it), that is shown
+when you register again, before the last question, and not in the state. Only
+entries it wrote itself are looked at: another way to start the app that you set up
+yourself is neither found nor changed. What follows `--token` or `--pair`, and the
+values of `Environment=` other than `PATH`, appear as `***`; only *show the file* prints
+the file as it is. To see a unit together with every drop-in file that applies to it, run
+`systemctl --user cat <unit>`.
+
+Without a terminal it shows the state, writes nothing and exits with status 1. To
+register without questions, deploy with `anchorbolt deploy <repo-url> --autostart`: it
+writes the unit, or the desktop entry where `systemctl --user` does not answer.
+Removing always asks, so it needs a terminal. To remove an entry from a script, do what
+the command does, with the file name that `setup-autostart status` shows:
+
+```bash
+# systemd user unit
+systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
+rm ~/.config/systemd/user/anchorbolt-myApp-1a2b3c4d.service
+systemctl --user daemon-reload
+
+# desktop autostart entry
+rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
+```
+
+In earlier versions this was `anchorbolt autostart on|off|status`. That name now only
+points to the new one and exits with status 1, so a script that runs `autostart off`
+leaves the entry in place; entries it wrote keep working.
 
 The entry starts at login, not at power-on. For a machine that should come up
 by itself, also turn on automatic login for this user: the `autologin` item of
 `anchorbolt kiosk` (below), or *Settings → System → Users → Automatic Login*.
-`on` reads `/etc/gdm3/custom.conf` and says whether it is on already.
+`setup-autostart` reads `/etc/gdm3/custom.conf` and says whether it is on already.
 
 **Set the desktop up for an exhibition: `anchorbolt kiosk`.** It lists every
 item with its mechanism — for each key, the schema or file, the value now and
@@ -1234,7 +1281,7 @@ server the serve pointer.
 ### Returning a rented machine
 
 1. Stop AnchorBolt, remove its autostart entry
-   (`anchorbolt autostart off -p myApp`; and any systemd unit you made
+   (`anchorbolt setup-autostart -p myApp`, then `d`; and any systemd unit you made
    yourself), and delete the app folder.
 2. Put the desktop settings back with `anchorbolt kiosk undo` (this also turns
    off automatic login if `kiosk` turned it on; turn it off by hand if you set

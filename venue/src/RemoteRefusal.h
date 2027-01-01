@@ -20,6 +20,8 @@ struct AutostartMissing {
     std::string invalidReason;
     std::string changed;
 };
+// The config key of an option that refuses something ("" for another option).
+std::string refusalKeyOfFlag(const std::string& flag);
 std::vector<MissingOption> missingRefusalOptions(const RefusalSettings& settings, const tc::Json& config);
 std::vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings, const std::string& app,
     const std::vector<AutostartEntry>& entries);

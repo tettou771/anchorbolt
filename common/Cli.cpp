@@ -149,7 +149,7 @@ void printVersion() {
 
 int rejectOtherBinary(bool server, const string& cmd) {
     static const char* const serverCmds[] = {"serve", "token", "approvals"};
-    static const char* const venueCmds[] = {"start", "deploy", "autostart", kKioskCommand};
+    static const char* const venueCmds[] = {"start", "deploy", "setup-autostart", "autostart", kKioskCommand};
     bool other = false;
     if (server) {
         for (const char* c : venueCmds) other = other || cmd == c;

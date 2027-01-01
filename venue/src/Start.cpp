@@ -400,7 +400,7 @@ static int runStart(const vector<string>& args) {
             cerr << "anchorbolt start: another anchorbolt start is already supervising "
                  << runPath.string() << (holder.empty() ? "" : " (pid " + holder + ")") << ".\n"
                  << "Stop that one first (Ctrl+C in its terminal; if autostart started it,\n"
-                 << "'anchorbolt autostart status' shows how)." << endl;
+                 << "'anchorbolt setup-autostart status' shows how)." << endl;
             return kStartExitAlreadyRunning;
         }
     }

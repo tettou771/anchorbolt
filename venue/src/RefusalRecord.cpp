@@ -475,6 +475,27 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         expect("plan invalid", plan().find("not valid (") != string::npos);
         fs::remove(config);
         expect("plan no config", plan().find("the file does not exist yet") != string::npos);
+        struct Shown { string key, value; bool unit; string shown; };
+        const vector<Shown> shown = {
+            {"ExecStart", R"("/a b/anchorbolt" start -p "/x y" --token tc-secret --port 4000)", true,
+             R"("/a b/anchorbolt" start -p "/x y" --token *** --port 4000)"},
+            {"ExecStart", R"(/a start --pair "12 secret" -p /x)", true, "/a start --pair *** -p /x"},
+            {"ExecStart", "/a start --token=secret --pair='se cret'", true, "/a start --token=*** --pair='***'"},
+            {"ExecStart", "/a start --token-file /x/file --token", true, "/a start --token-file /x/file --token"},
+            {"ExecStart", R"(/bin/sh -c "ANCHORBOLT_TOKEN=secret /a start --token secret -p /x")", true,
+             R"(/bin/sh -c "ANCHORBOLT_TOKEN=***")"},
+            {"ExecStart", R"(/a start "-p" "/q\\"uote" --token secret)", true, "*** (a quote is not closed)"},
+            {"ExecStart", R"(/a start -p "/q\\"uo te" --token secret)", false, R"(/a start -p "/q\\"uo te" --token ***)"},
+            {"Exec", "env ANCHORBOLT_TOKEN=secret /a start --pair secret", false, "env ANCHORBOLT_TOKEN=*** /a start --pair ***"},
+            {"Environment", R"("PATH=/usr/bin:/bin" "NAME=se cret" A=secret left)", true,
+             R"("PATH=/usr/bin:/bin" "NAME=***" A=*** ***)"},
+            {"Environment ", "PATHS=secret 'B=se cret' EMPTY=", true, "PATHS=*** 'B=***' EMPTY="},
+            {"Environment", "A=plain", false, "A=plain"},
+        };
+        for (const auto& s : shown) {
+            const string got = autostartShown(s.key, s.value, s.unit);
+            expect("shown value of " + s.key + "= " + s.value, got == s.shown);
+        }
         constexpr int entryChecks = 24;
 #ifdef __linux__
         int entryBefore = checks + skipped;
@@ -527,7 +548,7 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         expect("changed entry without refusals", autostartMissingOptions({}, binary.string(), {entry}).empty());
         if (checks + skipped - entryBefore != entryChecks) expect("written entry check count", false);
 #else
-        skip(entryChecks, "entries written by autostart on", "Linux only");
+        skip(entryChecks, "entries written by setup-autostart", "Linux only");
 #endif
     } catch (const exception& e) { expect(string("refusal record fixture: ") + e.what(), false); }
     return skipped;

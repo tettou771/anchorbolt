@@ -369,7 +369,7 @@ bool redeemPairCode(const string& serverUrl, const string& code,
 
 } // namespace startimpl
 
-// Declared in SysUtil.h; deploy, autostart and kiosk use it too.
+// Declared in SysUtil.h; deploy, setup-autostart and kiosk use it too.
 bool sysutil::stdinIsTty() {
 #ifdef _WIN32
     // Only a real Win32 console (cmd.exe / PowerShell) counts as interactive.
@@ -480,7 +480,7 @@ string configTemplate() {
         "  // true to refuse it for this app.\n"
         "  // \"denyUpdate\": false,\n"
         "  // Without denyReboot an operator can reboot the machine. Whether the app runs again\n"
-        "  // afterwards depends on how the machine starts it (see 'anchorbolt autostart').\n"
+        "  // afterwards depends on how the machine starts it (see 'anchorbolt setup-autostart').\n"
         "  // Linux: systemctl reboot; Windows: shutdown /r /f /t 0; macOS: not supported.\n"
         "  // The system must allow this user to reboot. Set denyReboot true to refuse it.\n"
         "  // \"denyReboot\": false,\n"
@@ -552,7 +552,20 @@ void printConfigTemplate() { cout << configTemplate(); }
 using namespace startimpl;
 
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {
-    return resolveApp(input, tried);
+    fs::path found = resolveApp(input, tried);
+    if (!found.empty()) return found;
+    const auto choice = findConfig(input);
+    string text;
+    if (!choice.found || !readConfigFile(choice.file, text).empty()) return {};
+    const auto config = parseConfig(text);
+    if (!config.error.empty()) return {};
+    StartOptions opt;
+    opt.runPath = input.string();
+    opt.runPathSet = true;
+    opt.configPath = choice.file.string();
+    opt.configApp = jsafe::str(config.json, "app");
+    const fs::path app = configAppInFolder(opt);
+    return app.empty() ? fs::path() : resolveApp(app, tried);
 }
 
 fs::path startIdentityFile(const fs::path& runPath) {
