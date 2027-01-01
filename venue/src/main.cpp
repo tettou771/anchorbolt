@@ -1,7 +1,7 @@
 // =============================================================================
 // anchorbolt — TrussC installation ops tool, venue side
 //   start: supervisor (spawn app, watchdog, thumbnails, notifications)
-//   deploy / autostart / kiosk / where: set a venue machine up
+//   deploy / setup-autostart / kiosk / where: set a venue machine up
 // The fleet server is the other binary, anchorbolt-server (server/src/main.cpp).
 // Uses TrussC as a library (no window).
 // =============================================================================
@@ -41,7 +41,7 @@ static void printHelp(bool verbose) {
     const string kiosk = kKioskCommand;
     const string machine =
         "  anchorbolt deploy <repo-url> [dir]       clone + build an app on this machine\n"
-        "  anchorbolt autostart on|off|status [-p <dir>]\n"
+        "  anchorbolt setup-autostart [status] [-p <dir>]\n"
         "                                           start the app's supervisor at desktop login\n"
         "  anchorbolt " + kiosk + " [status|undo]" + string(kiosk.size() < 15 ? 16 - kiosk.size() : 1, ' ') +
         "set Ubuntu up for exhibition use (no popups,\n"
@@ -80,7 +80,7 @@ static void printHelp(bool verbose) {
         "  anchorbolt start [-p <path>] [options] [-- app-args...]\n"
         "                                            supervisor for an app on this machine\n"
         << machine <<
-        "  Each of deploy / autostart / " << kiosk << " has its own --help.\n"
+        "  Each of deploy / setup-autostart / " << kiosk << " has its own --help.\n"
         "  The fleet server (serve, token, approvals) is the separate binary\n"
         "  anchorbolt-server; see 'anchorbolt-server --help'.\n"
         "\n"
@@ -167,8 +167,8 @@ static void printHelp(bool verbose) {
         "  --deny-reboot      refuse the remote machine reboot for this app (config\n"
         "                     'denyReboot'). Without it an operator can reboot the machine.\n"
         "                     Whether the app runs again afterwards depends on how the machine\n"
-        "                     starts it (see 'anchorbolt autostart'). Linux: systemctl reboot;\n"
-        "                     Windows: shutdown /r /f /t 0; macOS: not supported.\n"
+        "                     starts it (see 'anchorbolt setup-autostart').\n"
+        "                     Linux: systemctl reboot; Windows: shutdown /r /f /t 0; macOS: not supported.\n"
         "                     The system must allow this user to reboot.\n"
         "                     Remote restarts are taken at most once per 60 s.\n"
         "  --deny-call        refuse every app tool call from the fleet server: the dashboard\n"
@@ -247,7 +247,8 @@ int main(int argc, char* argv[]) {
         vector<string> rest(args.begin() + 1, args.end());
         if (cmd == "start") return cmdStart(rest);
         if (cmd == "deploy") return cmdDeploy(rest);
-        if (cmd == "autostart") return cmdAutostart(rest);
+        if (cmd == "setup-autostart") return cmdSetupAutostart(rest);
+        if (cmd == "autostart") return cmdAutostartRenamed();
         if (cmd == "send-message") return cmdSendMessage(rest);
         if (cmd == kKioskCommand) return cmdKiosk(rest);
         if (cmd == "where") return cmdWhere(rest);

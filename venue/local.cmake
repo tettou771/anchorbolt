@@ -1,7 +1,7 @@
 # Project-specific CMake — loaded by trussc_app(); SURVIVES `trusscli update`
 # (unlike CMakeLists.txt, which trusscli regenerates).
 #
-# The venue-side project: bin/anchorbolt (start, deploy, autostart, kiosk,
+# The venue-side project: bin/anchorbolt (start, deploy, setup-autostart, kiosk,
 # where). The fleet server is the sibling project ../server (anchorbolt-server).
 
 # The binary is anchorbolt whatever this folder is called (trusscli names the

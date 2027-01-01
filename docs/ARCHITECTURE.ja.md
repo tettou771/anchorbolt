@@ -35,7 +35,7 @@ AnchorBolt は 1 つのリポジトリから 2 つの実行ファイルをビル
 - **`anchorbolt-server token`** — サーバー側で2種類のトークンを発行・失効させます。
 - **`anchorbolt-server approvals`** — サーバーマシン上で AI の承認キューを一覧・裁定します。
 
-venue 側のバイナリには `deploy`、`autostart`、`kiosk`、`where` もあり、サーバー側のバイナリにも独自の `where` があります。どちらも相手側のコマンドは受け付けず、正しいバイナリの名前を 1 行出して終了ステータス 2 で終わります。ソースも同じ分け方で、別々にビルドする TrussC のプロジェクト `venue/`（venue 側）と `server/`（フリートサーバー）、それに両方で使う `common/`（記録の形式、データディレクトリの解決、Webhook の sink、E2E の core）です。状態ディレクトリと、ディスク上の形式はすべて共通で、変わっていません。どちらのプロジェクトも hot reload のビルドには対応していません（`common/` のソースはアプリのターゲットにだけ足しています）。
+venue 側のバイナリには `deploy`、`setup-autostart`、`kiosk`、`where` もあり、サーバー側のバイナリにも独自の `where` があります。どちらも相手側のコマンドは受け付けず、正しいバイナリの名前を 1 行出して終了ステータス 2 で終わります。ソースも同じ分け方で、別々にビルドする TrussC のプロジェクト `venue/`（venue 側）と `server/`（フリートサーバー）、それに両方で使う `common/`（記録の形式、データディレクトリの解決、Webhook の sink、E2E の core）です。状態ディレクトリと、ディスク上の形式はすべて共通で、変わっていません。どちらのプロジェクトも hot reload のビルドには対応していません（`common/` のソースはアプリのターゲットにだけ足しています）。
 
 ワイヤーの両端は1つのコードベースに含まれています。**`start` と `serve` は、両方が話せる protocol の番号があればつながります。AnchorBolt のバージョンは違ってもかまいません**：venue のどのリクエストも（全部 `/api/v/` の下）、どの応答も、自分の側の範囲（`protoMin`、`protoMax`）を持ち、自分の話せない番号のリクエストには `serve` が error `version_mismatch` を返します。その message には両方の範囲と、どちらを upgrade するかが書いてあります（`start` はそれをログに1回出し、アプリの監視を続け、記録とログは手元に残します）。番号が変わるのはワイヤーが変わった時だけです（[protocol の番号](PROTOCOL.ja.md#protocol-の番号)）。`serve --proto-min <0.n>` は、それより古い番号のリクエストを断ります。ワイヤーの endpoint、項目、返事、error の全部は [venue ⇄ server の protocol](PROTOCOL.ja.md) にあります。このページは両側がそれをどう使うかを書きます。
 
@@ -358,7 +358,7 @@ anchorbolt-data/
   - `anchorbolt.json` のキーがどれだけ確かかは、そのファイルを変えられる人の範囲で決まります。ファイルがアプリのリポジトリにあれば、それは push できる全員です：リモートの `update` がその人たちの内容を持ってきます。`-p` のフォルダのファイルは、`update` のステップ、`notify` の送り先、`tokenFile` も決めるので、アプリのソースと同じだけ信頼される物です。
   - リモートで再起動させたくない venue では `--deny-reboot`（`denyReboot`）を設定します。効くのは、それを設定した `start` だけです。1台のマシンに複数のアプリがある時は、別のアプリの `start`（別のフリートサーバーにつながっている事もあります）を通してリブートが届き、全部のアプリが一緒に再起動します。マシンをリモートで再起動させないためには、そのマシンの全部のアプリに設定するか、OS の側でそのユーザーから再起動の権限を外してください。
 
-  autostart のエントリは `start -p <path>` だけを実行するので、その `-p` で決まる `anchorbolt.json` の設定は引き継ぎ、コマンドラインの設定は引き継ぎません。このアプリのエントリがあり、今効いている断り（または `noScreenshots`）がそのファイルに無ければ、`start` は起動するたびにそう書きます：どの設定か、残すためのキーとファイル。手で変えたエントリや、`start` が読み込めないファイルを指すエントリについても同じです。これらは知らせるだけで、これを理由にコマンドを断る事はありません。読むのは `anchorbolt autostart on` が書く形のエントリだけです。ほかの方法での起動（システムのユニット、cron、タスク スケジューラ）は見ません。
+  autostart のエントリは `start -p <path>` だけを実行するので、その `-p` で決まる `anchorbolt.json` の設定は引き継ぎ、コマンドラインの設定は引き継ぎません。このアプリのエントリがあり、今効いている断り（または `noScreenshots`）がそのファイルに無ければ、`start` は起動するたびにそう書きます：どの設定か、残すためのキーとファイル。手で変えたエントリや、`start` が読み込めないファイルを指すエントリについても同じです。これらは知らせるだけで、これを理由にコマンドを断る事はありません。読むのは `anchorbolt setup-autostart` が書く形のエントリだけです。ほかの方法での起動（システムのユニット、cron、タスク スケジューラ）は見ません。
 
   *記録。* `start` は、今効いている断りを `<state dir>/<バイナリ名>-<hash>/refusals.json` に書きます（所有者だけが読める。`--no-disk` でも書く。`start` が終わっても残る）：
 
@@ -521,7 +521,7 @@ stateDiagram-v2
 
 マシンがリブートしたかどうかは、稼働時間か、`start` が戻ってきた事で見てください：強制の再起動では、Windows の System ログに 1074 の記録が無い事があります。
 
-**再起動の後。** アプリがまた動くかどうかは、そのマシンがアプリをどう起動するように設定されているかで決まります。それはマシンの管理者が決める事で、`start` は調べません。Linux では `anchorbolt autostart on` が1つの方法です：そのエントリはユーザーがデスクトップにログインした時に起動するので、マシンの前に誰もいないなら自動ログインも要ります（`anchorbolt kiosk` の `autologin`）。自分で作ったシステムのユニットや、Windows のタスク スケジューラでもかまいません。
+**再起動の後。** アプリがまた動くかどうかは、そのマシンがアプリをどう起動するように設定されているかで決まります。それはマシンの管理者が決める事で、`start` は調べません。Linux では `anchorbolt setup-autostart` が1つの方法です：そのエントリはユーザーがデスクトップにログインした時に起動するので、マシンの前に誰もいないなら自動ログインも要ります（`anchorbolt kiosk` の `autologin`）。自分で作ったシステムのユニットや、Windows のタスク スケジューラでもかまいません。
 
 **権限。** コマンドは `start` を動かすユーザーで実行します。Linux では、特権の無いユーザーは、アクティブなローカルのセッション、つまりデスクトップのログインのようなそのマシン自体でのログインからなら再起動できます。SSH のログインやサービスからは、マシンがそれを許すように設定されていなければできません。コマンドがパスワードを尋ねる事はありません。Windows では、そのユーザーにシステムをシャットダウンする権利が必要です。
 
@@ -1000,7 +1000,7 @@ note は通知先に送りません。遅れて届いたイベントのまとめ
 
 | プラットフォームと止め方 | スーパーバイザーに届くもの | 結果 |
 |---|---|---|
-| Linux、`anchorbolt autostart` のユニット（ログアウト、シャットダウン、再起動） | スーパーバイザーとアプリに同時に SIGTERM | シャットダウンなら `stop … system shutdown`（`systemctl is-system-running` に問い合わせる）、ログアウトなら `stop` |
+| Linux、`anchorbolt setup-autostart` のユニット（ログアウト、シャットダウン、再起動） | スーパーバイザーとアプリに同時に SIGTERM | シャットダウンなら `stop … system shutdown`（`systemctl is-system-running` に問い合わせる）、ログアウトなら `stop` |
 | Linux、ターミナルで起動していて、そのターミナルを閉じた | SIGHUP | `stop … terminal closed` |
 | Linux、シャットダウンでアプリが先に終わった（ディスプレイが無くなった） | `systemctl is-system-running` が `stopping` | `stop … system shutdown`、`restart` は無し |
 | macOS、シャットダウン時の launchd | SIGTERM、launchd の終了待ちの後に SIGKILL | `stop`（理由なし：macOS には問い合わせない） |
@@ -1027,7 +1027,7 @@ Restart Manager による停止の後は、マシンは動いているのにス�
 
 未確認のもの：実際のインストール中の Restart Manager（上の表の行はコードの動き）、タスク スケジューラの 3 日の制限、macOS と実機の Linux でのシャットダウン。
 
-**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です。これは `stop … asked to close` として記録され（Windows 11 で確認）、AC 電源が戻ってもタスクは起動し直されないので、マシンがシャットダウンしなくても venue は止まったままです。*Start the task only if the computer is on AC power* があると、バッテリ電源でサインインしたときはタスクがまったく起動されません。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
+**タスク スケジューラからスーパーバイザーを起動する場合**（Windows 用の `anchorbolt setup-autostart` はまだありません）：新しいタスクは既定で、コンピューターがバッテリ電源に切り替わると停止され、バッテリ電源では開始されず、3 日間動き続けると停止されます。USB でつないだ UPS はバッテリとして見えるので、停電した瞬間にタスクが——そしてアプリも——終わらされます。シャットダウンよりずっと前です。これは `stop … asked to close` として記録され（Windows 11 で確認）、AC 電源が戻ってもタスクは起動し直されないので、マシンがシャットダウンしなくても venue は止まったままです。*Start the task only if the computer is on AC power* があると、バッテリ電源でサインインしたときはタスクがまったく起動されません。タスクのプロパティで次の 3 つのチェックを外してください（英語版 Windows の表記。日本語版では同じ位置にある同じ意味の項目）：*Conditions → Stop if the computer switches to battery power*、*Conditions → Start the task only if the computer is on AC power*、*Settings → Stop the task if it runs longer than*（3 days）。
 
 これは scheduled hours の無いアプリの規則です。hours があるアプリでは、stop ではなく hours で決めます：
 

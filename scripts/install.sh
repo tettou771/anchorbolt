@@ -143,7 +143,7 @@ ln -sf "$AB_EXE" "$BIN_DIR/anchorbolt"
 
 # Before the split into venue/ and server/, the binary was $AB_DIR/bin/anchorbolt.
 # The checkout leaves it (it is gitignored), and 'anchorbolt autostart on'
-# wrote its absolute path into the login entries, so they would keep starting
+# (now setup-autostart) wrote its absolute path into the login entries, so they would keep starting
 # the old binary. Point those entries at the new one, then remove the old file.
 OLD_EXE="$AB_DIR/bin/anchorbolt"
 if [ -e "$OLD_EXE" ]; then
@@ -154,7 +154,7 @@ if [ -e "$OLD_EXE" ]; then
         [ -f "$entry" ] || continue
         grep -qF "$OLD_EXE" "$entry" || continue
         # A literal replacement of the path in ExecStart= / Exec=; the rest
-        # (working dir, PATH, restart policy) stays as 'autostart on' wrote it.
+        # (working dir, PATH, restart policy) stays as it was written.
         # A path written with escapes (it held a space, %, $ or a quote) does
         # not match: then the entry is left alone and reported below.
         if OLD="$OLD_EXE" NEW="$AB_EXE" awk '{
@@ -174,9 +174,7 @@ if [ -e "$OLD_EXE" ]; then
             app="$(sed -n 's/^X-AnchorBolt-App=//p' "$entry" | head -n 1)"
             say "Autostart entry still starts the old binary: $entry"
             echo "Register it again with the new one:"
-            flag=""
-            case "$entry" in *.desktop) flag=" --desktop-file" ;; esac
-            echo "  $AB_EXE autostart on -p '${app:-<app dir>}'$flag"
+            echo "  $AB_EXE setup-autostart -p '${app:-<app dir>}'"
         fi
     done
     if [ "$rewritten" = "1" ] && command -v systemctl >/dev/null 2>&1; then

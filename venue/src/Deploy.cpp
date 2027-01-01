@@ -189,7 +189,7 @@ void printDeployHelp() {
         "  - on Ubuntu with GNOME: set the machine up for exhibition use?\n"
         "    ('anchorbolt " + string(kKioskCommand) + "', see its --help)\n"
         "  - start this app automatically at login? (shows the unit file it would\n"
-        "    write first; 'anchorbolt autostart on', see its --help)\n"
+        "    write first; 'anchorbolt setup-autostart' changes it later)\n"
         "\n"
         "OPTIONS\n"
         "  --ref <ref>        branch, tag or commit to check out (default: the default branch)\n"
@@ -469,7 +469,7 @@ int cmdDeploy(const vector<string>& args) {
     int status = 0;
     if (autostartSupported() && !noBuild) {
         if (autostartRegistered(target.string())) {
-            cout << "\nAutostart is already registered for this app. To see it:\n  anchorbolt autostart status -p "
+            cout << "\nAutostart is already registered for this app. To see it:\n  anchorbolt setup-autostart status -p "
                  << targetQ << "\n";
         } else {
             bool doAuto = false;
@@ -482,12 +482,12 @@ int cmdDeploy(const vector<string>& args) {
                 else
                     status = 1;
             } else
-                cout << "\nAutostart not asked (no terminal). To register it later:\n  anchorbolt autostart on -p "
+                cout << "\nAutostart not asked (no terminal). To register it later:\n  anchorbolt setup-autostart -p "
                      << targetQ << "\n";
             if (doAuto) {
                 cout << "\n";
                 // A flag answered in advance: the block is shown as it is written.
-                if (autostartOn(target.string(), autostartAnswer == 1) != 0) {
+                if (autostartRegister(target.string(), autostartAnswer == 1) != 0) {
                     cerr << "anchorbolt deploy: the app is deployed, but autostart was not registered" << endl;
                     status = 1;
                 }
@@ -495,7 +495,7 @@ int cmdDeploy(const vector<string>& args) {
         }
     } else if (autostartSupported()) {
         cout << "\nAutostart" << (autostartAnswer == 1 ? " not registered" : "")
-             << ": nothing is built yet (--no-build). After building:\n  anchorbolt autostart on -p "
+             << ": nothing is built yet (--no-build). After building:\n  anchorbolt setup-autostart -p "
              << targetQ << "\n";
     } else if (autostartAnswer == 1) {
         cout << "\n--autostart: not supported on this OS yet\n";

@@ -46,7 +46,7 @@ subcommands:
 - **`anchorbolt-server approvals`** — lists and decides the AI approval queue from
   the server machine.
 
-The venue binary also carries `deploy`, `autostart`, `kiosk` and `where`; the
+The venue binary also carries `deploy`, `setup-autostart`, `kiosk` and `where`; the
 server binary has its own `where`. Each refuses the other's commands with one
 line naming the right binary (exit status 2). The sources follow the same
 line: two TrussC projects, `venue/` and `server/`, built separately, and
@@ -1096,7 +1096,7 @@ proxy-friendly: no inbound port at the venue, no second port on the server,
   `noScreenshots`), every `start` says so when it starts: which settings, and the key and
   file that keep them. The same for an entry changed by hand, and for one whose file
   `start` could not load. These lines are information: no command is refused because
-  of them. Only entries in the form `anchorbolt autostart on` writes are read; other
+  of them. Only entries in the form `anchorbolt setup-autostart` writes are read; other
   ways to start at boot (a system unit, cron, Task Scheduler) are not looked at.
 
   *The record.* Each `start` writes the refusals in effect to
@@ -1461,7 +1461,7 @@ the Windows System log does not always have an entry 1074 for a forced restart.
 
 **Afterwards.** Whether the app runs again after the reboot depends on how the
 machine is set up to start it; that is up to whoever administers it, and `start`
-does not check it. `anchorbolt autostart on` is one way on Linux: its entry starts
+does not check it. `anchorbolt setup-autostart` is one way on Linux: its entry starts
 when the user logs in to the desktop, so without anyone at the machine it also needs
 automatic login (`anchorbolt kiosk`, item `autologin`). A system unit of your own or,
 on Windows, Task Scheduler are others.
@@ -3178,7 +3178,7 @@ stop.
 
 | platform, how it is stopped | what the supervisor gets | result |
 |---|---|---|
-| Linux, `anchorbolt autostart` unit (logout, shutdown, reboot) | SIGTERM, to the supervisor and the app at the same moment | `stop … system shutdown` at a shutdown (asked of `systemctl is-system-running`), `stop` at a logout |
+| Linux, `anchorbolt setup-autostart` unit (logout, shutdown, reboot) | SIGTERM, to the supervisor and the app at the same moment | `stop … system shutdown` at a shutdown (asked of `systemctl is-system-running`), `stop` at a logout |
 | Linux, started in a terminal that is closed | SIGHUP | `stop … terminal closed` |
 | Linux, shutdown with the app ending first (its display is gone) | `systemctl is-system-running` says `stopping` | `stop … system shutdown`, no `restart` |
 | macOS, launchd at shutdown | SIGTERM, then SIGKILL after launchd's exit timeout | `stop` (no reason: macOS is not asked) |
@@ -3243,7 +3243,7 @@ code does), Task Scheduler's 3-day limit, and shutdown on macOS and on a real
 Linux machine.
 
 **Starting the supervisor from Task Scheduler** (there is no `anchorbolt
-autostart` for Windows yet): a new task, by default, is stopped when the
+setup-autostart` for Windows yet): a new task, by default, is stopped when the
 computer switches to battery power, is not started on battery, and is stopped
 after running 3 days. A UPS connected over USB shows up as a battery, so on a
 power failure the task — and with it the app — is ended at once, long before
