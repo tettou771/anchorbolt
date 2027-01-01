@@ -111,7 +111,7 @@ vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings
     if (app.empty() || refusalConfig(settings).empty()) return missing;
     for (const auto& entry : entries) {
         if (!autostartEntryCoversApp(entry.app, app)) continue;
-        fs::path path = entry.workDir / "anchorbolt.json";
+        fs::path path = findConfig(entry.app).file;
         Json config;
         string invalidReason;
         try {

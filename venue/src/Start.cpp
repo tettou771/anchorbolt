@@ -319,14 +319,8 @@ static int runStart(const vector<string>& args) {
     askToBeToldOfShutdown(kShutdownToldFirst);
 #endif
     StartOptions opt;
-    // Pre-pass: config file loads first so flags override it. Explicit
-    // --config <path>, or ./anchorbolt.json when present.
-    {
-        fs::path cfg;
-        if (!configArgument(args, cfg)) return 1;
-        if (cfg.empty() && fs::exists("anchorbolt.json")) cfg = "anchorbolt.json";
-        if (!cfg.empty() && !loadConfig(cfg, opt)) return 1;
-    }
+    // Pre-pass: config file loads first so flags override it.
+    if (!loadStartConfig(args, opt)) return 1;
     // Env token sits between config (tokenFile) and the --token flag. An empty
     // one counts as not set.
     if (envToken && !envToken->empty()) opt.token = *envToken;
@@ -367,18 +361,26 @@ static int runStart(const vector<string>& args) {
     // a .app bundle, or a TrussC project. Absolute up front so restarts
     // don't depend on our cwd.
     vector<string> tried;
-    fs::path runPath = resolveApp(opt.runPath, tried);
-    // An update that was cut off can have removed the binary. recoverUpdate puts
-    // it back once this start holds the supervisor lock.
-    if (runPath.empty() && !opt.noDisk) {
+    auto resolve = [&](const fs::path& given) -> fs::path {
+        fs::path found = resolveApp(given, tried);
+        if (!found.empty() || opt.noDisk) return found;
+        // An update that was cut off can have removed the binary. recoverUpdate puts
+        // it back once this start holds the supervisor lock.
         for (const auto& path : tried) {
             UpdateMarker marker;
             if (readUpdateMarker(pairTokenFile(path).parent_path() / "update.json", path, marker) == MarkerRead::Ok &&
-                marker.phase != UpdatePhase::Failed && !updateBackup(marker, path).empty()) {
-                runPath = path;
-                break;
-            }
+                marker.phase != UpdatePhase::Failed && !updateBackup(marker, path).empty())
+                return path;
         }
+        return {};
+    };
+    fs::path runPath = resolve(opt.runPath);
+    if (runPath.empty()) {
+        if (fs::path app = configAppInFolder(opt); !app.empty()) runPath = resolve(app);
+        if (!runPath.empty())
+            logNotice("anchorbolt") << "app: " << runPath.string() << " (\"app\" in the config; "
+                                    << fs::path(opt.configPath).parent_path().string()
+                                    << " has no app of its own name)";
     }
     if (runPath.empty()) {
         cerr << "anchorbolt start: no app found. Looked for:" << endl;
@@ -415,6 +417,12 @@ static int runStart(const vector<string>& args) {
     }
     opt.runPath = runPath.string();
     if (opt.cwd.empty()) opt.cwd = runPath.parent_path().string();
+    else {
+        error_code ec;
+        fs::path cwd = fs::absolute(opt.cwd, ec);
+        if (!ec && !fs::exists(cwd, ec) && !ec)
+            configWarning(opt, "the app's working directory " + cwd.string() + " does not exist");
+    }
     opt.projectDir = deriveProjectDir(runPath, opt.cwd);
 
     // Load the previously-paired identity (id + token + server URL) if any.

@@ -39,6 +39,14 @@ ConfigResult parseConfig(const string& text);
 string configMistakeNote(const vector<ConfigMistake>& mistakes);
 void applyConfig(const tc::Json& json, StartOptions& opt, const filesystem::path& path);
 void configWarning(StartOptions& opt, const string& warning);
+// The anchorbolt.json that counts for `start -p <app>`, or the one in the current folder
+// when `app` is empty. Without a file it is where one would be read from.
+struct ConfigChoice {
+    filesystem::path file;   // absolute
+    bool found = false;
+    string error;            // why its folder cannot be looked into
+};
+ConfigChoice findConfig(const filesystem::path& app);
 vector<string> unreadConfigWarning(const filesystem::path& app, const string& loaded);
 string configTemplate();
 int cmdConfigSelftest(const vector<string>& args);

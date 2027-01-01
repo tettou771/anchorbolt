@@ -92,6 +92,8 @@ using namespace tc;
 struct StartOptions {
     map<string, OptionSource> refusalSources;
     string runPath;              // app binary (positional, required)
+    bool   runPathSet = false;   // -p given
+    string configApp;            // the config's "app" as written (empty = none)
     vector<string> appArgs;      // passed to the app verbatim (after --)
     string cwd;                  // working dir (default: the binary's directory)
     string projectDir;           // derived: TrussC project root (git/trusscli home)
@@ -123,6 +125,7 @@ struct StartOptions {
     vector<string> configWarnings;
     vector<ConfigMistake> configMistakes; // only the config loaded by this start
     string configPath;           // config file that was loaded (empty = none)
+    string configExpected;       // where one would have been read from, without --config
     int    thumbIntervalSec = 30;    // 0 = never push on a timer (a look on
                                      // request still works; see noScreenshots)
     int    thumbWidth = 512;
@@ -376,6 +379,9 @@ bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& r
 bool configArgument(const vector<string>& args, fs::path& path);
 bool parseArgs(const vector<string>& args, StartOptions& opt);
 bool loadConfig(const fs::path& path, StartOptions& opt);
+fs::path pathArgument(const vector<string>& args);
+bool loadStartConfig(const vector<string>& args, StartOptions& opt);
+fs::path configAppInFolder(const StartOptions& opt);
 string installFolderName(const fs::path& runPath);
 fs::path pairTokenFile(const fs::path& runPath);
 

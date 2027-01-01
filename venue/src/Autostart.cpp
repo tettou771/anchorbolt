@@ -17,6 +17,7 @@
 
 #include "common/JsonSafe.h"
 #include "Autostart.h"
+#include "ConfigKeys.h"
 #include "RefusalRecord.h"
 #include "Start.h"
 #include "SysUtil.h"
@@ -64,7 +65,7 @@ void printAutostartHelp() {
 
 struct Target {
     fs::path path;     // absolute, as given to -p
-    fs::path workDir;  // where start runs (it reads ./anchorbolt.json from here)
+    fs::path workDir;  // where start runs (older versions read only the anchorbolt.json here)
     string base;       // "anchorbolt-<name>-<hash>": file name of the entry
 };
 
@@ -342,9 +343,10 @@ void printPlan(const Target& t, const Plan& p, bool forceDesktop) {
              << "  starts   when this user logs in to the desktop (the desktop runs it).\n"
              << "           Nothing is started now.\n";
     }
-    cout << "  settings come from " << (t.workDir / "anchorbolt.json").string()
+    const fs::path config = startimpl::findConfig(t.path).file;
+    cout << "  settings come from " << config.string()
          << " only; options given to start on the command line are not part of the entry.\n";
-    startimpl::printRefusalPlan(cout, p.runPath, t.workDir / "anchorbolt.json");
+    startimpl::printRefusalPlan(cout, p.runPath, config);
     string user;
     int autologin = kioskAutologinState(user);
     if (autologin == 1)

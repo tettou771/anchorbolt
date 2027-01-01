@@ -18,6 +18,14 @@ ConfigKey member(const char* path, ConfigType type, T StartOptions::*field,
             if (given) opt.*given = true;
         }};
 }
+// A folder; a relative one counts from the config's folder, an empty one is not given.
+ConfigKey folderKey(const char* path, string StartOptions::*field) {
+    return {path, ConfigType::String, false, ConfigState::Current,
+        [=](const Json& value, StartOptions& opt, const fs::path& file) {
+            fs::path folder = value.get<string>();
+            opt.*field = folder.empty() ? "" : (file.parent_path() / folder).string();
+        }};
+}
 ConfigKey refusal(const char* path, bool StartOptions::*field) {
     auto key = member(path, ConfigType::Boolean, field);
     key.apply = [=](const Json& value, StartOptions& opt, const fs::path&) {
@@ -78,6 +86,21 @@ string typeName(ConfigType type) {
     }
     return "";
 }
+// The folders whose anchorbolt.json counts for -p, in order: a folder itself; for a binary
+// or a .app the folder it is in, then the one above a "bin". Only these paths lose "." and
+// "..": the app keeps its spelling, which names its state folder.
+vector<fs::path> configFolders(const fs::path& app) {
+    error_code ec;
+    fs::path folder = fs::absolute(app, ec);
+    if (ec) return {};
+    bool binary = folder.extension() == ".app" || !fs::is_directory(folder, ec);
+    if (binary) folder = folder.parent_path();
+    if (find(folder.begin(), folder.end(), "..") == folder.end()) folder = folder.lexically_normal();
+    else if (auto real = fs::canonical(folder, ec); !ec) folder = real;
+    if (!folder.has_filename()) folder = folder.parent_path();
+    if (binary && folder.filename() == "bin") return {folder, folder.parent_path()};
+    return {folder};
+}
 } // namespace
 
 const vector<ConfigKey>& configKeys() {
@@ -87,9 +110,10 @@ const vector<ConfigKey>& configKeys() {
                 [](const Json& v, StartOptions& o, const fs::path& p) {
                     fs::path app = v.get<string>();
                     o.runPath = (app.is_absolute() ? app : p.parent_path() / app).string();
+                    o.configApp = app.string();
                 }},
             member("args", ConfigType::Strings, &StartOptions::appArgs),
-            member("cwd", ConfigType::String, &StartOptions::cwd),
+            folderKey("cwd", &StartOptions::cwd),
             member("port", ConfigType::Number, &StartOptions::port, &StartOptions::portExplicit),
             refusal("denyCall", &StartOptions::denyCall),
             refusal("denyRestart", &StartOptions::denyRestart),
@@ -104,7 +128,7 @@ const vector<ConfigKey>& configKeys() {
             member("watchdogTimeout", ConfigType::Number, &StartOptions::watchdogTimeoutSec),
             member("updateTimeout", ConfigType::Number, &StartOptions::updateTimeoutSec),
             {"log", ConfigType::Object, true},
-            member("log.dir", ConfigType::String, &StartOptions::logDir),
+            folderKey("log.dir", &StartOptions::logDir),
             member("log.keepDays", ConfigType::Number, &StartOptions::logKeepDays, &StartOptions::logKeepSet),
             {"spool", ConfigType::Object, true},
             member("spool.keepDays", ConfigType::Number, &StartOptions::spoolKeepDays),
@@ -506,6 +530,20 @@ void configWarning(StartOptions& opt, const string& warning) {
     opt.configWarnings.push_back(warning);
 }
 
+ConfigChoice findConfig(const fs::path& app) {
+    error_code ec;
+    vector<fs::path> folders;
+    if (app.empty()) folders.push_back(fs::current_path(ec));
+    else folders = configFolders(app);
+    if (ec || folders.empty()) return {{}, false, "cannot tell the current directory"};
+    for (const auto& folder : folders) {
+        fs::path file = folder / "anchorbolt.json";
+        if (fs::exists(file, ec)) return {file, true, ""};
+        if (ec) return {file, false, "cannot look for " + file.string() + ": " + ec.message()};
+    }
+    return {folders.front() / "anchorbolt.json", false, ""};
+}
+
 vector<string> unreadConfigWarning(const fs::path& app, const string& loaded) {
     vector<string> warnings;
     vector<fs::path> seen;
@@ -514,11 +552,16 @@ vector<string> unreadConfigWarning(const fs::path& app, const string& loaded) {
     vector<string> tried;
     error_code resolveError;
     fs::path binary = resolveApp(app, tried);
-    for (const auto& candidate : {app, fs::path(), binary, binary.empty() ? binary : fs::weakly_canonical(binary, resolveError)}) {
+    vector<fs::path> folders;
+    if (!app.empty()) folders = configFolders(app);
+    folders.push_back(fs::current_path(resolveError));
+    if (!binary.empty()) {
+        folders.push_back(binary.parent_path());
+        folders.push_back(fs::weakly_canonical(binary, resolveError).parent_path());
+    }
+    for (const auto& folder : folders) {
+        if (folder.empty()) continue;
         error_code ec;
-        fs::path folder = candidate.empty() ? fs::current_path(ec) : fs::absolute(candidate, ec);
-        if (ec) continue;
-        if (!fs::is_directory(folder, ec)) folder = folder.parent_path();
         fs::path file = folder / "anchorbolt.json";
         if (!fs::exists(file, ec) || ec) continue;
         bool duplicate = any_of(seen.begin(), seen.end(), [&](const fs::path& other) {
@@ -528,7 +571,7 @@ vector<string> unreadConfigWarning(const fs::path& app, const string& loaded) {
         if (duplicate) continue;
         seen.push_back(file);
         warnings.push_back(file.string() + " is not read (config: " + (loaded.empty() ? "none" : loaded) +
-            "); start in that folder or pass --config " + file.string());
+            "); to use it, pass --config " + file.string());
     }
     return warnings;
 }

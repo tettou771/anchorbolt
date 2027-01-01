@@ -22,6 +22,17 @@ bool configArgument(const vector<string>& args, fs::path& path) {
     return true;
 }
 
+// The last -p (empty = none), before parseArgs: it decides where the config is.
+fs::path pathArgument(const vector<string>& args) {
+    fs::path path;
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "--") break;
+        if (args[i] == "--config") ++i;
+        else if (args[i] == "-p" || args[i] == "--path") path = args[++i];
+    }
+    return path;
+}
+
 bool parseArgs(const vector<string>& args, StartOptions& opt) {
     fs::path config;
     if (!configArgument(args, config)) return false;
@@ -83,7 +94,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
             ++i; // Loaded in the pre-pass; report a repeated option only here.
             if (++configs == 2) configWarning(opt, "--config is given twice; the last one counts");
         }
-        else if (a == "-p" || a == "--path") { auto v = next("-p"); if (!v) return false; opt.runPath = *v; }
+        else if (a == "-p" || a == "--path") { auto v = next("-p"); if (!v) return false; opt.runPath = *v; opt.runPathSet = true; }
         else if (a == "--") {
             // Everything after -- goes to the app verbatim.
             opt.appArgs.assign(args.begin() + i + 1, args.end());
@@ -176,14 +187,18 @@ fs::path resolveApp(fs::path input, vector<string>& tried) {
 // Config file: JSON with comments allowed. Loaded BEFORE flags, so flags win.
 // The token itself is deliberately NOT a config key — configs get committed
 // to git; secrets live in `tokenFile` (a path) or the ANCHORBOLT_TOKEN env.
-bool loadConfig(const fs::path& path, StartOptions& opt) {
+bool loadConfig(const fs::path& given, StartOptions& opt) {
+    // Absolute: relative paths in the file count from its folder.
+    error_code ec;
+    fs::path path = fs::absolute(given, ec);
+    if (ec) path = given;
     string text;
     if (string reason = readConfigFile(path, text); !reason.empty()) {
         cerr << "anchorbolt start: cannot read config " << path.string() << ": " << reason << endl;
         return false;
     }
     auto result = parseConfig(text);
-    const string configName = fs::absolute(path).string();
+    const string configName = path.string();
     if (!result.error.empty()) {
         cerr << "anchorbolt start: " << configName << ": " << result.error << endl;
         return false;
@@ -195,10 +210,40 @@ bool loadConfig(const fs::path& path, StartOptions& opt) {
         cerr << "anchorbolt start: " << configName << ": " << e.what() << endl;
         return false;
     }
-    opt.configPath = fs::absolute(path).string();
+    opt.configPath = configName;
     opt.configMistakes = std::move(result.mistakes);
-    logNotice("anchorbolt") << "config loaded: " << path.string();
+    logNotice("anchorbolt") << "config loaded: " << configName;
     return true;
+}
+
+// Exactly one file is read: --config, else with -p the anchorbolt.json of that folder and
+// no other, else the one in the current folder.
+bool loadStartConfig(const vector<string>& args, StartOptions& opt) {
+    fs::path config;
+    if (!configArgument(args, config)) return false;
+    if (!config.empty()) return loadConfig(config, opt);
+    auto choice = findConfig(pathArgument(args));
+    if (!choice.error.empty()) {
+        cerr << "anchorbolt start: " << choice.error << endl;
+        return false;
+    }
+    opt.configExpected = choice.file.string();
+    return !choice.found || loadConfig(choice.file, opt);
+}
+
+// The "app" of the config in the -p folder, for a folder without an app of its own name.
+// Spelled as `cd <folder> && start` spells it: the spelling names the state folder.
+fs::path configAppInFolder(const StartOptions& opt) {
+    if (!opt.runPathSet || opt.configApp.empty()) return {};
+    error_code ec;
+    fs::path folder = opt.runPath.empty() ? fs::current_path(ec) : fs::absolute(opt.runPath, ec);
+    if (ec || !fs::is_directory(folder, ec)) return {};
+    if (!fs::equivalent(folder, fs::path(opt.configPath).parent_path(), ec) || ec) return {};
+#ifndef _WIN32
+    folder = fs::canonical(folder, ec);   // what getcwd() says there
+    if (ec) return {};
+#endif
+    return folder / opt.configApp;
 }
 
 // Where the paired identity persists: ALWAYS the platform-private state dir
@@ -385,6 +430,7 @@ bool promptOnboard(StartOptions& opt, const string& intro) {
 string configTemplate() {
     return
         "{\n"
+        "  // Relative paths in this file count from the folder it is in.\n"
         "  // The app to supervise: a TrussC project dir, a .app bundle, or a binary.\n"
         "  \"app\": \"./bin/myApp.app/Contents/MacOS/myApp\",\n"
         "  // Working directory, app port, update commands and startup grace (seconds).\n"
@@ -409,7 +455,8 @@ string configTemplate() {
         "  // \"tokenFile\": \"anchorbolt.token\",\n"
         "\n"
         "  // An autostart entry carries only the settings of anchorbolt.json in the folder\n"
-        "  // given to -p (for a binary: the folder it is in), whatever --config this start used.\n"
+        "  // given to -p (for a binary: the folder it is in, or the one above a bin folder),\n"
+        "  // whatever --config this start used.\n"
         "  // Remote control works unless denyCall is true, and only if the app\n"
         "  // registered control tools (mcp::setToolLevel(mcp::ToolLevel::Control)). Remote update\n"
         "  // (git pull + rebuild) is allowed by default for operators; set denyUpdate\n"
