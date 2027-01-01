@@ -240,7 +240,8 @@ function holdIfMoved(box, kept, inPage) {
 
 // A name for a word from the server, or the word itself (never a property every object has).
 function named(table, key) { return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key; }
-const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool' };
+const APPR_VERB = { restart: 'Restart', reboot: 'Reboot machine', update: 'Update', rollback: 'Roll back', call: 'Call tool',
+                    'clear-log': "Clear today's log" };
 const APPR_DONE = { ok: 'ran', failed: 'failed', unknown: 'outcome unknown' };
 const REBOOT_NOTE = 'On Windows the reboot is forced: other programs are closed without saving.';
 const RESTART_NOTE = 'A restart during an update ends the update.';
@@ -260,6 +261,11 @@ function approvalRow(a) {
   line.append(name, whatEl);
   if (a.action === 'reboot') line.append(el('span', 'awhat', REBOOT_NOTE));
   if (a.action === 'restart') line.append(el('span', 'awhat', RESTART_NOTE));
+  if (a.action === 'clear-log') {
+    const day = (a.args || {}).day;
+    line.append(el('span', 'awhat', 'Deletes the log stored on this server' + (day ? ' for ' + day : '') +
+                                    '. This cannot be undone.'));
+  }
   // The tool's arguments (operator+ only; a call's args over 16 KB come as their size).
   if (a.action === 'call' && a.args !== undefined) {
     const d = el('details', 'args');
@@ -514,6 +520,8 @@ function openDetail(id) {
   evCursor = 0;
   logErrOnly = false;
   logLiveMode = true;
+  capReset();
+  document.getElementById('dLogNote').hidden = true;
   document.getElementById('dLogDate').value = '';
   loadLogDays(id);
   thumbLive = true;
@@ -699,7 +707,8 @@ async function renderDetail() {
   if (dv.chip) setMark(ds, dv.tone, dv.chip, dv.still);
   const dw = document.getElementById('dWhy');
   dw.hidden = !dv.problem;
-  dw.textContent = dv.problem ? dv.problem.what : '';
+  document.getElementById('dWhyText').textContent = dv.problem ? dv.problem.what : '';
+  document.getElementById('dWhyLog').hidden = !logFull(app);
   document.getElementById('dTitle').textContent = app.id;
   const dg = document.getElementById('dGroup');
   dg.hidden = !app.group;
@@ -762,6 +771,7 @@ async function renderDetail() {
     [statsLine(app), ...extra].filter(Boolean).join(' · ');
   renderRd(app);
   renderDesc(app);
+  renderCap(app);
 
   // Live thumbnail (same seq mechanism as the wall) — paused while scrubbing.
   if (!noImg && thumbLive && app.thumbSeq > 0 && dThumbSeq !== app.thumbSeq) {
@@ -1963,6 +1973,7 @@ document.getElementById('dAckBtn').addEventListener('click', async e => {
 let logCursor = 0;
 
 function lineClass(l) {
+  if (l.cap) return 'll sup cap';     // only the server's own rows have it
   if (/\[ERROR\]|\[FATAL\]/.test(l.text)) return 'll err';
   if (/\[WARNING\]/.test(l.text)) return 'll warn';
   if (l.src === 'sup') return 'll sup';
@@ -2014,22 +2025,27 @@ let logLiveMode = true;   // false while viewing a past day (no live streaming)
 
 async function pollLog(id) {
   if (!logLiveMode) return;   // a historical day is pinned; don't append live lines
+  const after = logCursor;
   let r;
   try {
-    r = await (await fetch('/api/log/' + encodeURIComponent(id) + '?after=' + logCursor)).json();
+    r = await (await fetch('/api/log/' + encodeURIComponent(id) + '?after=' + after)).json();
   } catch { return; }
   if (detailId !== id || !logLiveMode) return;
+  if (logCursor !== after) return;   // another poll answered first: these lines are shown
   logCursor = r.next;
-  appendLogLines(r.lines);
+  // Today's log was cleared, by anyone: the lines before that row are gone.
+  const clear = r.lines.findLastIndex(l => l.cap && l.cap.kind === 'clear');
+  if (clear >= 0) document.getElementById('dLog').replaceChildren();
+  appendLogLines(r.lines.slice(Math.max(0, clear)));
 }
 
 // Populate the date picker with the days that have stored logs.
 async function loadLogDays(id) {
   const sel = document.getElementById('dLogDate');
   sel.replaceChildren(Object.assign(document.createElement('option'), {value: '', textContent: 'live'}));
-  let dates = [];
-  try { dates = (await (await fetch('/api/logdays/' + encodeURIComponent(id))).json()).dates || []; } catch {}
-  const today = new Date().toISOString().slice(0, 10);
+  let dates = [], today = '';   // today: the server's date
+  try { ({ dates = [], today } = await (await fetch('/api/logdays/' + encodeURIComponent(id))).json()); } catch {}
+  if (detailId !== id) return;
   for (const d of dates) {
     if (d === today) continue;   // today is the live view
     sel.appendChild(Object.assign(document.createElement('option'), {value: d, textContent: d}));
@@ -2038,9 +2054,11 @@ async function loadLogDays(id) {
 
 // Switch between the live ring and a static past day.
 document.getElementById('dLogDate').addEventListener('change', async e => {
-  const date = e.target.value;
+  const date = e.target.value, id = detailId;
   const box = document.getElementById('dLog');
   box.replaceChildren();
+  const note = document.getElementById('dLogNote');
+  note.hidden = true;
   // The date drives the screenshot scrubber too: pick a past day and both the
   // log and the day's screenshots follow it; 'live' returns to today.
   stopScrubPlay();
@@ -2052,11 +2070,146 @@ document.getElementById('dLogDate').addEventListener('change', async e => {
   }
   logLiveMode = false;
   try {
-    const r = await (await fetch('/api/log/' + encodeURIComponent(detailId) +
+    const r = await (await fetch('/api/log/' + encodeURIComponent(id) +
                                  '?date=' + encodeURIComponent(date))).json();
+    if (detailId !== id || e.target.value !== date) return;   // something else was picked meanwhile
+    if (r.notStored) {
+      const n = r.notStored;
+      note.textContent = fmtLines(n.lines) + ' (' + fmtBytes(n.bytes) + ') of this day ' + (n.lines === 1 ? 'was' : 'were') +
+                         ' not stored' + (n.limitBytes ? ': daily log limit ' + fmtLimit(n.limitBytes) : '') + '.';
+      note.hidden = false;
+    }
     appendLogLines(r.lines);
     if (r.truncated) appendLogLines([{at: '', src: 'sup', text: '(older lines truncated)'}]);
   } catch {}
+});
+
+// ---- the daily log limit (serve --max-log-mb-per-day; app.log in /api/apps) ----
+
+const LOG_LIMIT = 'Log limit';
+function logFull(app) { return !!(app.log && app.log.full); }
+// Sizes and counts as the server writes them in its own rows and events.
+const MIB = 1048576;
+function fmtBytes(b) { return b < MIB ? (b / 1024).toFixed(1) + ' KB' : (b / MIB).toFixed(1) + ' MB'; }
+function fmtLimit(b) { return b % MIB ? fmtBytes(b) : b / MIB + ' MB'; }
+function fmtLines(n) { return n.toLocaleString('en-US') + (n === 1 ? ' line' : ' lines'); }
+
+// The confirmation is open for this app and day: { id, day, busy }, or null.
+let capAsk = null;
+let capWasFull = false;
+function capReset() {
+  capAsk = null;
+  capWasFull = false;
+  for (const id of ['dCap', 'dCapAsk', 'dCapDone', 'dLogUse']) byId(id).hidden = true;
+  byId('dCapNo').disabled = false;
+}
+function capSay(text, ok) {
+  const e = byId('dCapDone');
+  e.textContent = text;
+  e.classList.toggle('err', !ok);
+  e.hidden = !text;
+}
+function renderCap(app) {
+  const log = app.log || {}, full = logFull(app);
+  const use = byId('dLogUse');
+  use.hidden = !log.limitBytes;
+  if (log.limitBytes) {
+    setText(use, 'today ' + (log.bytes / MIB).toFixed(1) + ' / ' +
+                 (log.limitBytes % MIB ? (log.limitBytes / MIB).toFixed(1) : log.limitBytes / MIB) + ' MB');
+    use.classList.toggle('near', full || log.bytes >= 0.8 * log.limitBytes);
+  }
+  if (full && !capWasFull) capSay('');        // reached (again): what a clear said before is old
+  capWasFull = full;
+  if (!full && capAsk && !capAsk.busy) {      // midnight, or someone else cleared it
+    capClose();
+    capSay("Today's log is no longer at its limit. Nothing was deleted here.", true);
+  }
+  byId('dCapFull').hidden = !full;
+  byId('dCapBtn').hidden = myRole === 'viewer' || !!capAsk;   // the server wants an operator
+  if (full) {
+    const n = log.notStored;
+    let text = 'Daily log limit (' + fmtLimit(log.limitBytes) + ') reached at ' + log.sinceText +
+               '. New log lines are not stored until ' + log.resetsText + ", or until today's log is cleared.";
+    if (n) text += ' ' + fmtLines(n.lines) + ' (' + fmtBytes(n.bytes) + ') ' + (n.lines === 1 ? 'was' : 'were') + ' not stored today' +
+                   (log.venueKeeps === true ? '; only the log files on the venue PC have them.'
+                    : log.venueKeeps === false ? ' and are not kept anywhere (the venue runs with --no-disk).' : '.');
+    setText(byId('dCapText'), text);
+  }
+  byId('dCap').hidden = !full && !capAsk && byId('dCapDone').hidden;
+}
+function capClose() {
+  capAsk = null;
+  byId('dCapAsk').hidden = true;
+  const app = lastApps.find(a => a.id === detailId);
+  if (app) renderCap(app);
+}
+byId('dWhyLog').addEventListener('click', () =>
+  byId('dLogWrap').scrollIntoView({ block: 'start' }));
+byId('dCapBtn').addEventListener('click', async () => {
+  const app = lastApps.find(a => a.id === detailId);
+  if (!app) return;
+  const ask = capAsk = { id: app.id, day: null, busy: false }, url = '/api/log/' + encodeURIComponent(app.id) + '/clear';
+  capSay('');
+  byId('dCapTitle').textContent = 'Delete today\'s log of "' + app.id + '"?';
+  byId('dCapWhat').textContent = 'Counting what is stored...';
+  byId('dCapDlRow').hidden = true;
+  byId('dCapDlNote').textContent = 'a zip, with the images of today';
+  byId('dCapAfter').textContent = 'Past days, events and images are kept. After this, new lines are stored again, up to ' +
+    fmtLimit(app.log.limitBytes) + '. If the app still writes this much, it reaches the limit again.';
+  byId('dCapGo').disabled = true;
+  byId('dCapAsk').hidden = false;
+  renderCap(app);
+  byId('dCapNo').focus({ preventScroll: true });
+  let r, text = 'no answer from the server';
+  try {
+    const reply = await fetch(url);
+    if (reply.ok) r = await reply.json(); else text = await reply.text() || String(reply.status);
+  } catch {}
+  if (capAsk !== ask) return;                 // cancelled, or another app
+  if (!r) { capSay("Could not read today's log: " + text, false); capClose(); return; }
+  ask.day = r.day;
+  byId('dCapWhat').textContent = fmtBytes(r.bytes) + ' (' + fmtLines(r.lines) + ') stored on ' + r.day +
+    ' will be deleted from this server. This cannot be undone.';
+  byId('dCapDl').href = '/api/logdownload/' + encodeURIComponent(app.id) + '?range=today';
+  byId('dCapDlRow').hidden = !r.download;
+  byId('dCapGo').disabled = false;
+});
+byId('dCapDl').addEventListener('click', () => { byId('dCapDlNote').textContent = 'download started'; });
+function capCancel() {
+  capClose();
+  byId('dCapBtn').focus({ preventScroll: true });
+}
+byId('dCapNo').addEventListener('click', capCancel);
+byId('dCapAsk').addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || (capAsk && capAsk.busy)) return;
+  e.stopPropagation();                        // closes the question, not the app's view
+  capCancel();
+});
+byId('dCapGo').addEventListener('click', async () => {
+  const ask = capAsk;
+  if (!ask || !ask.day || ask.busy) return;
+  ask.busy = true;
+  for (const id of ['dCapGo', 'dCapNo']) byId(id).disabled = true;
+  let text = 'No answer from the server: it is not known whether the log was deleted. The log below shows it.', ok = false;
+  try {
+    const reply = await fetch('/api/log/' + encodeURIComponent(ask.id) + '/clear', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ day: ask.day }) });
+    if (reply.ok) {
+      const r = await reply.json();
+      ok = true;
+      text = r.cleared ? 'Deleted ' + fmtBytes(r.bytes) + ' (' + fmtLines(r.lines) + '). New lines are stored again.'
+                       : 'Nothing was stored today: nothing was deleted.';
+    } else if (reply.status === 409) {
+      text = 'The day has changed on the server since you opened this. Nothing was deleted.';
+    } else {
+      text = 'Not deleted: ' + (await reply.text() || reply.status);
+    }
+  } catch {}
+  if (capAsk !== ask) return;                 // another app is open now
+  byId('dCapNo').disabled = false;
+  capSay(text, ok);
+  capClose();
+  refresh();
 });
 
 // Download logs + images for a range as a zip.
@@ -2103,7 +2256,20 @@ function syncImages(app) {
 // What the wall says about one app. state: run | hang | off | wait.
 // chip: a current problem (lamp and word, also a row in Not ok);
 // over: what the picture is (quiet); stat / note: the line under the name.
+// also: a second lamp, for the daily log limit when chip says something else.
 function appView(app) {
+  const v = appState(app);
+  if (!logFull(app)) return v;
+  const limit = 'daily log limit (' + fmtLimit(app.log.limitBytes) + ') reached at ' + app.log.sinceText +
+                ' · new log lines are not stored until ' + app.log.resetsText;
+  if (v.state === 'run')
+    return Object.assign(v, { chip: LOG_LIMIT, tone: 'warn', still: true,
+                              problem: { what: limit, sec: Date.now() / 1000 - app.log.since } });
+  v.also = LOG_LIMIT;
+  if (v.problem) v.problem.what += ' · ' + limit;
+  return v;
+}
+function appState(app) {
   const h = (app.health || {}).venue || {};
   const v = { state: 'run', chip: '', tone: '', over: '', stat: '', note: skewNote(app), problem: null };
   if (!app.reported) return Object.assign(v, { state: 'wait', over: 'Waiting', stat: 'no report yet' });
@@ -2199,11 +2365,14 @@ function fillCard(c, app, v, anyGroup) {
   badge.hidden = !(app.alerts > 0);
   if (app.alerts > 0) badge.replaceChildren(el('b', '', '⚠'), ' ' + app.alerts);
   const over = c.querySelector('.over');
-  over.hidden = !v.over || !!v.chip;   // the lamp already says it
+  over.hidden = !v.over || (!!v.chip && v.chip !== LOG_LIMIT);   // the lamp already says it
   over.textContent = v.over;
   const flag = c.querySelector('.flag');
   flag.hidden = !v.chip;
   if (v.chip) setMark(flag, v.tone, v.chip, v.still);
+  const also = c.querySelector('.also');
+  also.hidden = !v.also;
+  if (v.also) setMark(also, 'warn', v.also, true);
   c.querySelector('.note').textContent = [v.stat, v.note].filter(Boolean).join(' · ');
   setTicks(app, v);
   tickCard(c);
@@ -2272,7 +2441,7 @@ function renderSummary(shown) {
   const warn = n(a => a.alerts > 0);
   const quietOff = n(a => view(a).state === 'off' && !view(a).problem);
   const waiting = n(a => !a.reported);
-  const ok = n(a => view(a).state === 'run');
+  const ok = n(a => view(a).state === 'run' && !view(a).problem);
   const parts = [];
   const has = f => shown.some(a => view(a).problem && f(view(a)));
   if (notOk) parts.push(mark(has(v => v.tone === 'bad') ? 'bad' : 'warn', notOk + ' not ok', !has(v => !v.still)));

@@ -34,6 +34,7 @@
   .sClose:hover, #dScrubPlay:hover, #dLiveClose:hover, #dLiveExpand:hover, #dLiveFull:hover, .rdRow .miniBtn:hover,
   .descForm .miniBtn:hover { background: var(--key2); color: var(--text); }
   .btn:active, .dBtnRow button:active, .sBtn:active, #dRun:active { box-shadow: inset 0 1px 0 var(--inset); }
+  .btn.danger { color: var(--bad); }
   .btn:disabled, .dBtnRow button:disabled { opacity: .45; cursor: default; }
   .btn.sm, .sBtn, .rdRow .miniBtn, .descForm .miniBtn, #dLiveClose, #dLiveExpand, #dLiveFull { padding: 6px 10px; font-size: 11px; }
   .btn.icon { width: 32px; height: 30px; padding: 0; display: inline-grid; place-items: center; }
@@ -95,6 +96,7 @@
   }
   /* a word on a picture: a corner of the ground colour, joined to the picture's edge */
   .flag { z-index: 3; position: absolute; top: 0; left: 0; background: var(--bg); padding: 0 12px 9px 1px; }
+  .flag:not([hidden]) + .flag.also { top: 20px; }   /* under the first one */
   .kind { font: 600 11px/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
   .k-bad { color: var(--bad); }
   .k-asked { color: var(--asked); }
@@ -311,6 +313,23 @@
 
   #dLogHead { flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
   #dLogHead .glabel { position: absolute; top: -8px; left: 10px; background: var(--lift); padding: 0 8px; }
+  /* today's stored log against the daily limit, on the frame line */
+  #dLogUse { position: absolute; top: -9px; right: 10px; background: var(--lift); padding: 0 8px; font: 500 12px/18px var(--mono);
+             color: var(--muted); font-variant-numeric: tabular-nums; }
+  #dLogUse.near { color: var(--warn); }
+  /* at the daily limit: what it means, the way out, and its confirmation */
+  #dCap { background: var(--inset); border-left: 2px solid var(--warn); padding: 12px 14px; margin-bottom: 12px;
+          font: 12px/1.55 var(--mono); display: flex; flex-direction: column; gap: 12px; }
+  #dCapFull { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+  #dCapText { flex: 1; min-width: min(100%, 260px); }
+  #dCapAsk { border-top: 1px solid var(--line2); padding-top: 12px; }
+  #dCapAsk b { font-weight: 600; overflow-wrap: anywhere; }
+  #dCapAsk p { margin: 8px 0; }
+  #dCapAfter { color: var(--muted); }
+  #dCapAsk .descRow { margin-top: 12px; }
+  #dCapDl { display: inline-block; margin: 0 4px; }
+  #dCapDone.err { color: var(--bad); }
+  #dLogNote { color: var(--warn); font-size: 12px; margin-bottom: 8px; }
   #dLogFilter { flex: 1; min-width: 120px; }
   #dLogHead select { max-width: 150px; cursor: pointer; }
   #dLog { height: 260px; overflow-y: auto; background: var(--inset); padding: 8px 0;
@@ -319,6 +338,7 @@
   #dLog .ll.err { color: var(--bad); }
   #dLog .ll.warn { color: var(--warn); }
   #dLog .ll.sup { color: var(--asked); }
+  #dLog .ll.cap { color: var(--warn); }   /* the server's own row: limit reached, cleared, the day's total */
   #dLog .ll .lt { color: var(--subtle); margin-right: 8px; }
   #dLog .empty { padding: 4px 12px; }
 
