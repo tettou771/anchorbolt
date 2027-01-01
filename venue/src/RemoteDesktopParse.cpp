@@ -2,6 +2,8 @@
 #include "RemoteDesktopParse.h"
 #include "common/RemoteDesktopIds.h"
 
+#include <cstdio>
+
 using namespace std;
 
 namespace rdesk {
@@ -97,6 +99,11 @@ string noIdReason(const RunResult& result, const string& out) {
         return "could not be started" + (result.code ? " (error " + to_string(result.code) + ")" : "");
     case RunResult::NoWorkDir: return "no scratch folder to run it in";
     case RunResult::Exited:
+        if (result.code < 0) {   // a Windows exception code (0xC0000135) in a 32-bit long
+            char hex[16];
+            snprintf(hex, sizeof(hex), "0x%08X", (unsigned)result.code);
+            return string("exit status ") + hex;
+        }
         if (result.code) return "exit status " + to_string(result.code);
         return firstLine(out).empty() ? "no output" : "no valid ID in its output";
     }

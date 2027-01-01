@@ -142,6 +142,7 @@ int cmdSelftest(const vector<string>&) {
     const vector<Reason> reasons = {
         {{RunResult::Exited, 0}, "no valid ID in its output"},
         {{RunResult::Exited, 1}, "exit status 1"},
+        {{RunResult::Exited, -1073741515}, "exit status 0xC0000135"},
         {{RunResult::Signaled, 9}, "ended by signal 9"},
         {{RunResult::TimedOut, 0}, "timed out"},
         {{RunResult::NotExecutable, 13}, "not executable by this user"},

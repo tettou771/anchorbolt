@@ -12,7 +12,7 @@
 //     opened;
 //   - no tool setting is changed here, and a tool is run only with --get-id,
 //     --get-alias, --version or info (a tool may write files of its own when
-//     asked: RustDesk's --get-id can save the ID to the user's config);
+//     asked: RustDesk's --get-id can write the user's RustDesk.toml);
 //   - a link carries an ID that passed the strict pattern for its tool, and
 //     nothing else (no host, key or password).
 

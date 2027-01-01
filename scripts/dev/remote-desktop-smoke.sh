@@ -404,6 +404,9 @@ check "a. at least three RustDesk scans" ab_wait_until 30 scanned_twice 3
 check "a. one unchanged scan summary, with all four tools" \
     eval '[ "$(grep -c "remote desktop scan: " "$S_LOG")" = 1 ] && grep -q "remote desktop scan: RustDesk found; AnyDesk found; TeamViewer found; Chrome Remote Desktop found$" "$S_LOG"'
 
+check "a. the scan summary is on the console only: not in the supervisor log, not on the server" \
+    eval 'grep -rqaF "supervisor started" "$DATA" && ! grep -rqaF "remote desktop scan: " "$T/venue-logs" "$DATA"'
+
 log "c. hostile IDs"
 RD_EVENTS=$(rd_events)
 N_BEFORE=$(grep -c 'remote desktop\|remote-desktop' "$T/serve.log")
