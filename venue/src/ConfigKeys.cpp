@@ -105,7 +105,7 @@ bool isThere(const fs::path& file, error_code& ec) {
 // its state folder.
 vector<fs::path> configFolders(const fs::path& app) {
     error_code ec;
-    fs::path folder = fs::absolute(app, ec);
+    fs::path folder = fs::absolute(withoutTrailingSeparator(app), ec);
     if (ec) return {};
     bool binary = folder.extension() == ".app" || !fs::is_directory(folder, ec);
     if (binary) folder = folder.parent_path();
@@ -203,6 +203,8 @@ string readConfigFile(const fs::path& path, string& text) {
     text.clear();
     try {
         error_code ec;
+        if (fs::is_symlink(path, ec) && fs::status(path, ec).type() == fs::file_type::not_found)
+            return "is a link whose target does not exist";
         if (fs::is_directory(path, ec)) return "is a directory";
         if (ec) return "cannot read file";
         ifstream in(path, ios::binary);
@@ -575,6 +577,10 @@ vector<string> unreadConfigWarning(const fs::path& app, const string& loaded, st
     vector<string> tried;
     error_code resolveError;
     fs::path binary = resolveApp(app, tried);
+    if (binary.empty()) {
+        fs::path trimmed = withoutTrailingSeparator(app);
+        if (trimmed.string() != app.string()) binary = resolveApp(trimmed, tried);
+    }
     vector<fs::path> folders;
     if (!app.empty()) folders = configFolders(app);
     const fs::path current = fs::current_path(resolveError);
@@ -593,9 +599,12 @@ vector<string> unreadConfigWarning(const fs::path& app, const string& loaded, st
         if (!isThere(file, ec)) continue;
         if (any_of(seen.begin(), seen.end(), [&](const fs::path& other) { return same(file, other); })) continue;
         seen.push_back(file);
-        warnings.push_back(file.string() + " is not read (config: " + (loaded.empty() ? "none" : loaded) +
-            "); to use it, pass --config " + file.string());
-        if (inCurrent && !current.empty() && same(file, current / "anchorbolt.json")) *inCurrent = warnings.back();
+        auto warning = [](const string& file, const string& config) {
+            return file + " is not read (config: " + config + "); to use it, pass --config " + file;
+        };
+        warnings.push_back(warning(file.string(), loaded.empty() ? "none" : loaded));
+        if (inCurrent && !current.empty() && same(file, current / "anchorbolt.json"))
+            *inCurrent = warning(refusalText(file.string()), loaded.empty() ? "none" : refusalText(loaded));
     }
     return warnings;
 }

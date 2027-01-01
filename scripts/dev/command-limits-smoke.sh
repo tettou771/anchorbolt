@@ -1368,6 +1368,13 @@ PYEXEC
         "the app's working directory $ENTRY_PROJECT/absent does not exist" "$T/entry-start.log"
     check "5h. the app is still tried" ab_wait_until 30 grep -Fq 'app exited (code 126)' "$T/entry-start.log"
     stop_venue
+    cp "$T/app/mcpapp" "$ENTRY_PROJECT/bin/other"
+    jq -n --argjson port "$MCP_PORT" '{app:"bin/other", port:$port}' > "$ENTRY_PROJECT/anchorbolt.json"
+    ENTRY_EXEC=("$BIN" start -p "$ENTRY_PROJECT/")
+    start_entry_home
+    check "5h. a separator at the end of -p: the folder's own app wins over the config's" ab_wait_until 30 \
+        grep -Fq "supervising $ENTRY_PROJECT/bin/entry-app (" "$T/entry-start.log"
+    stop_venue
     autostart_off
     use_app smoke "$REFUSAL_TOKEN"
 fi

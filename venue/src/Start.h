@@ -19,6 +19,10 @@ int cmdSpoolSelftest(const std::vector<std::string>& args);
 std::filesystem::path startResolveApp(const std::filesystem::path& input,
                                       std::vector<std::string>& tried);
 
+// The path without the separators at its end ("/" stays). Only for a path that leads to no
+// app as spelled: the spelling names the state folder.
+std::filesystem::path withoutTrailingSeparator(std::filesystem::path path);
+
 // Where `start` keeps the paired identity ({id, token, server, path}) of the
 // app binary `runPath` (as returned by startResolveApp).
 std::filesystem::path startIdentityFile(const std::filesystem::path& runPath);

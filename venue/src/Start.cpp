@@ -375,7 +375,12 @@ static int runStart(const vector<string>& args) {
         }
         return {};
     };
+    // As spelled first: the spelling names the state folder.
     fs::path runPath = resolve(opt.runPath);
+    if (runPath.empty()) {
+        fs::path trimmed = withoutTrailingSeparator(opt.runPath);
+        if (trimmed.string() != opt.runPath) runPath = resolve(trimmed);
+    }
     if (runPath.empty()) {
         if (fs::path app = configAppInFolder(opt); !app.empty()) runPath = resolve(app);
         if (!runPath.empty())
