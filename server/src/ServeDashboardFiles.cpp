@@ -122,6 +122,7 @@ void replyDashboardFile(httplib::Response& res, const dashboard::File& f) {
     const char* type = ends(".css")  ? "text/css; charset=utf-8"
                      : ends(".js")   ? "text/javascript; charset=utf-8"
                      : ends(".svg")  ? "image/svg+xml"
+                     : ends(".png")  ? "image/png"
                      : "text/html; charset=utf-8";
     // X-Content-Type-Options comes with every reply (post-routing handler).
     if (*f.path) {

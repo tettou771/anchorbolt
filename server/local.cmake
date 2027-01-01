@@ -16,7 +16,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../common/anchorbolt.cmake")
 # served from the binary, which needs no files beside it: embed-dashboard.cmake
 # writes these files into DashboardFiles.cpp in the build directory, again
 # whenever one of them changes. e2e.js and noble-pqc.js are not served yet.
-set(AB_DASHBOARD_FILES index.html dashboard.css dashboard.js favicon.svg notify-help.html notify-help.css)
+set(AB_DASHBOARD_FILES index.html dashboard.css dashboard.js favicon.svg apple-touch-icon.png notify-help.html notify-help.css)
 set(AB_DASHBOARD_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/DashboardFiles.cpp")
 list(TRANSFORM AB_DASHBOARD_FILES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/"
      OUTPUT_VARIABLE AB_DASHBOARD_DEPENDS)
