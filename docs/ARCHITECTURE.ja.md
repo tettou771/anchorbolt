@@ -959,9 +959,19 @@ remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but it
 
 それ以外（`123;rm`、`1 2`、`x://y`、とても長い、空）は「入っているが ID は不明」で、ID も link も出しません。`serve` は報告を同じ code でもう一度検査し（venue の報告は信用しない）、どの履歴の file にも書きません。link が off なら捨てます。dashboard も link を作る前にもう一度検査します。
 
-**ID が出る場所**はこれだけです：serve の memory と `state/apps-health.json`（app の registry。restart 後も panel を出すため。変化の event 用に tool ごとの最後の正しい ID も）、link が on の間の `GET /api/apps`（`remoteDesktop`）、dashboard の remote desktop の panel。heartbeat の履歴（`heartbeat-*.jsonl`、`/api/history`、fleet MCP の `get_health_history`）、`health`（`list_apps`）、event の本文、log、通知には出ません。tool の ID が最後に見た正しい ID と違えば、serve は ID を書かない `remote-desktop` event（`RustDesk ID changed; see the app's remote desktop panel …`。先頭はその tool の名前）を残します（同じ disk image から作ったマシンでは RustDesk の ID が変わるため）。
+**ID が出る場所**はこれだけです：serve の memory と `state/apps-health.json`（app の registry。restart 後も panel を出すため。変化の event 用に tool ごとの最後の正しい ID も）、link が on の間の `GET /api/apps`（`remoteDesktop`。operator 以上だけ。open mode なら全員）、同じ role に出す dashboard の remote desktop の panel。viewer と share link の `/api/apps` には tool ごとに `{"tool": ...}` だけが入り（ID、alias、version、server は入らない）、panel には「installed」とだけ出て、link も command も出ません。heartbeat の履歴（`heartbeat-*.jsonl`、`/api/history`、fleet MCP の `get_health_history`）、`health`（`list_apps`）、event の本文、log、通知には出ません。tool の ID が最後に見た正しい ID と違えば、serve は ID を書かない `remote-desktop` event（`RustDesk ID changed; see the app's remote desktop panel …`。先頭はその tool の名前）を残します（同じ disk image から作ったマシンでは RustDesk の ID が変わるため）。
 
-**link。** link に入れるのは ID だけで、host、key、password は入れません：RustDesk は `rustdesk://<ID>`、AnyDesk は `anydesk:<ID か alias>`、TeamViewer は公式の URI scheme が無いので ID と `TeamViewer -i <ID>` の command の copy、Chrome Remote Desktop は `https://remotedesktop.google.com/access`。RustDesk の繋ぎ先が public server（`custom-rendezvous-server` が空か `*.rustdesk.com`）なら「public server」と出し、自前の server で `api-server` が空か `http://` なら注意を出します。自前の server は、link ではなく operator の手元の client に設定します。詳細ビューには「いつもと違って password を聞かれたら、繋がずに venue の人と ID を確かめる」と出します。
+**link。** link に入れるのは ID だけで、host、key、password は入れません：RustDesk は `rustdesk://<ID>`、AnyDesk は `anydesk:<ID か alias>`、TeamViewer は公式の URI scheme が無いので ID と、手元の OS 用の command の copy（下の表）、Chrome Remote Desktop は `https://remotedesktop.google.com/access`（host の software が見つかったという意味で、page に PC が並ぶのは、operator がサインインする Google の account に登録されているときだけ）。RustDesk の繋ぎ先が public server（`custom-rendezvous-server` が空か `*.rustdesk.com`）なら「public server」と出し、自前の server で `api-server` が空か `http://` なら注意を出します。自前の server は、link ではなく operator の手元の client に設定します。詳細ビューには「いつもと違って password を聞かれたら、繋がずに venue の人と ID を確かめる」と出します。
+
+TeamViewer の command は venue ではなく operator の手元のマシンで実行する物なので、OS ごとに出し、browser の OS の物を先に並べます：
+
+| OS | command |
+|---|---|
+| Windows | `cmd /c start "Team Viewer" "C:\Program Files\TeamViewer\TeamViewer.exe" -i <ID>` |
+| macOS | `/Applications/TeamViewer.app/Contents/MacOS/TeamViewer -i <ID>` |
+| Linux | `teamviewer -i <ID>` |
+
+`-i <ID>` は [TeamViewer の command line parameter の一覧](https://www.teamviewer.com/en-us/global/support/knowledge-base/teamviewer-remote/for-developers/command-line-parameters/)にあります。一覧は Windows の full version の説明で、Linux の例も載っていますが、macOS の記載はありません。path は既定の install 先で、ふつう `PATH` には入っていません。Windows の形は、cmd、PowerShell、Run dialog のどれでも同じに動くように選んでいます（引用符で囲んだ path だけでは PowerShell の command にならない）。
 
 `serve --remote-desktop-links off` でこの機能を止められます：serve は venue に報告を求めず（venue は調べるのをやめる）、届いた報告は捨て、ID の変化の event も残さず、`/api/apps` に `remoteDesktop` を入れません。以前に保存した報告は `state/apps-health.json` に残りますが、出しません。既定は on です。fleet MCP には ID を出しません。
 

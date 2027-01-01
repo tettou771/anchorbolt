@@ -1372,7 +1372,11 @@ Chrome Remote Desktop installed, `anchorbolt start` finds it (at startup and
 every 10 minutes) and the app's detail view shows a **remote desktop** box: the
 ID with **Copy ID**, and a button that opens your own client —
 `rustdesk://<ID>`, `anydesk:<ID>`, Chrome Remote Desktop's page; for
-TeamViewer, **Copy command** gives `TeamViewer -i <ID>`. Nothing to configure.
+TeamViewer, **Copy command** for Windows, macOS or Linux: paste it on the
+machine you are sitting at, where TeamViewer must be installed in its default
+folder (otherwise change the path). Nothing to configure. IDs, links and
+commands are for operators and admins; viewers and share links see only which
+tools are installed.
 AnchorBolt only asks the tool for its ID, with the tool's own command where it
 has one: it changes no setting itself, never reads or sends a password, and the
 links carry the ID only. (Whether a tool writes files of its own when asked is
@@ -1407,4 +1411,4 @@ has one for the whole server ("about this server"): plain text, up to 2000
 characters — where the machine is, who to call at the venue, which remote
 desktop tool it uses. Operators and admins edit them (**Edit**); everyone
 who can see the app reads them, viewers and share links included, so **don't
-put passwords here**. Each change appears in the event list with who made it.
+put passwords here**, nor a remote desktop ID that viewers should not see. Each change appears in the event list with who made it.

@@ -3020,8 +3020,12 @@ time before making a link.
 - serve's memory, and `state/apps-health.json` (the app registry, so the
   panel survives a restart; with the last valid ID per tool, for change
   events);
-- `GET /api/apps` (`remoteDesktop`), only while links are on;
-- the dashboard's remote desktop panel.
+- `GET /api/apps` (`remoteDesktop`), only while links are on, and only for the
+  operator role and up (everyone in open mode). A viewer or a share link gets
+  `{"tool": ...}` per tool and nothing else of the report: no ID, alias,
+  version or server;
+- the dashboard's remote desktop panel, for the same roles. Viewers see
+  "installed" per tool, with no link and no command.
 
 Not in the heartbeat history (`heartbeat-*.jsonl`, `/api/history`, the fleet
 MCP's `get_health_history`), not in `health` (`list_apps`), not in event
@@ -3038,8 +3042,24 @@ password (`rustdesk://<ID>@host?key=` and `?password=` are not used):
 |---|---|
 | RustDesk | `rustdesk://<ID>`; "public server" note when `custom-rendezvous-server` is empty or `*.rustdesk.com` (RustDesk describes its public server as for testing); with a custom server, a warning when `api-server` is empty (the client then uses plain `http://<host>:21114`) or `http://` |
 | AnyDesk | `anydesk:<ID or alias>` |
-| TeamViewer | no documented URI scheme: copy the ID, or the command `TeamViewer -i <ID>` |
-| Chrome Remote Desktop | `https://remotedesktop.google.com/access` (new tab) |
+| TeamViewer | no documented URI scheme: copy the ID, or a command for the operator's own OS (below) |
+| Chrome Remote Desktop | `https://remotedesktop.google.com/access` (new tab). The host software was found; the page lists the PC only if it is registered to the Google account the operator signs in with |
+
+The TeamViewer command runs on the operator's machine, not at the venue, so
+there is one per OS, the browser's own first:
+
+| OS | command |
+|---|---|
+| Windows | `cmd /c start "Team Viewer" "C:\Program Files\TeamViewer\TeamViewer.exe" -i <ID>` |
+| macOS | `/Applications/TeamViewer.app/Contents/MacOS/TeamViewer -i <ID>` |
+| Linux | `teamviewer -i <ID>` |
+
+`-i <ID>` is in [TeamViewer's list of command line
+parameters](https://www.teamviewer.com/en-us/global/support/knowledge-base/teamviewer-remote/for-developers/command-line-parameters/),
+which describes the full version on Windows and has Linux examples; macOS is
+not in it. The paths are the default install folders, which are normally not
+on `PATH`. The Windows form is meant to run the same in cmd, PowerShell and the Run
+dialog: a quoted path alone is not a command in PowerShell.
 
 The operator's client decides which server it connects through; a self-hosted
 RustDesk server is set in the operator's own client (ID server, relay server,
