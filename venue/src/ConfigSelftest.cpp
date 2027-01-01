@@ -177,6 +177,28 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     fs::create_directories(app / "bin/x.app/Contents/MacOS");
     expect("-p .app bundle in bin reads the project folder", reads({"-p", (app / "bin/x.app").string()}, app / name));
 
+    // A binary inside a bundle counts as the bundle, whatever is next to it.
+    for (const auto& [bundle, expected] : vector<pair<string, fs::path>>{
+             {"bundles/x.app", app / "bundles" / name}, {"bin/x.app", app / name}}) {
+        const fs::path inner = app / bundle / "Contents/MacOS/x";
+        write(inner, "fixture");
+        write(inner.parent_path() / name, "{}");
+        expect("-p binary inside a bundle reads what -p .app reads: " + bundle, reads({"-p", inner.string()}, expected));
+        fs::current_path(inner.parent_path());
+        expect("-p relative binary inside a bundle: " + bundle, reads({"-p", "./x"}, expected) &&
+            reads({"-p", "../MacOS/x"}, expected));
+        fs::current_path(home);
+    }
+    write(app / "plain/Contents/MacOS/x", "fixture");
+    write(app / "plain/Contents/MacOS" / name, "{}");
+    expect("-p binary in a MacOS folder outside a bundle reads the folder it is in",
+        reads({"-p", (app / "plain/Contents/MacOS/x").string()}, app / "plain/Contents/MacOS" / name));
+    for (const string path : {"bin/bare", "bin/x.app", "bin/x.app/Contents/MacOS/x"}) {
+        r = run({"-p", (bare / path).string()});
+        expect("without a config the project folder is where one would be: " + path, r.ok && r.opt.configPath.empty() &&
+            r.opt.configExpected == (bare / name).string());
+    }
+
     write(app / name, R"({"cwd":"work","log":{"dir":"logs"}})");
     r = run(withApp);
     expect("relative cwd counts from the config folder", r.opt.cwd == (app / "work").string());
@@ -235,6 +257,7 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     };
     fs::current_path(root);
     keeps("plain", {"-p", "app"}, root / "app/bin/app");
+    keeps("binary inside a bundle", {"-p", "app/bin/x.app/Contents/MacOS/x"}, root / "app/bin/x.app/Contents/MacOS/x");
 #ifndef _WIN32
     keeps("./", {"-p", "./app"}, root / "./app/bin/app");
     keeps("..", {"-p", "home/../app"}, root / "home/../app/bin/app");
@@ -1059,7 +1082,7 @@ int cmdConfigSelftest(const vector<string>&) {
         int entryBefore = checks;
         write(file, R"({"deny-call":true})");
         RefusalSettings settings{{"denyCall", {true, false}}};
-        vector<AutostartEntry> entries{{(temp.path / "app").string(), temp.path, temp.path / "entry.desktop", ""}};
+        vector<AutostartEntry> entries{{(temp.path / "app").string(), temp.path / "entry.desktop", ""}};
         auto missing = autostartMissingOptions(settings, (temp.path / "app").string(), entries);
         expect("autostart near miss is missing setting", missing.size() == 1 && missing[0].invalidReason.empty() &&
             missing[0].options.size() == 1 && missing[0].options[0].flag == "--deny-call");

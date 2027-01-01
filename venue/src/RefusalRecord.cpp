@@ -399,7 +399,7 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         records = previousRecords(base, app, own);
         expect("unreadable own record retained for reporting", records.size() == 2 && newestRecord(records)->written == 900 &&
             any_of(records.begin(), records.end(), [](const auto& entry) { return !entry.read.usable(); }));
-        vector<AutostartEntry> entries{{app.string(), temp.path, temp.path / "entry.desktop", ""}};
+        vector<AutostartEntry> entries{{app.string(), temp.path / "entry.desktop", ""}};
         constexpr int fifoChecks = 5;
         for (bool fifo : {false, true}) {
 #ifdef _WIN32
@@ -433,12 +433,17 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
             expect("lost refusals name the -p folder's config", loadStartConfig({"-p", dir.string()}, opt) &&
                 refusalConfigFile(opt, {}) == dir / "anchorbolt.json");
             expect("lost refusals name the config an entry reads", refusalConfigFile(StartOptions{opt},
-                {{opt.runPath, dir / "bin", dir / "entry.desktop", ""}}) == dir / "anchorbolt.json");
+                {{opt.runPath, dir / "entry.desktop", ""}}) == dir / "anchorbolt.json");
             fs::remove(dir / "anchorbolt.json");
             StartOptions none;
             none.runPath = opt.runPath;
             expect("lost refusals name the -p folder without a config", loadStartConfig({"-p", dir.string()}, none) &&
                 none.configPath.empty() && refusalConfigFile(none, {}) == dir / "anchorbolt.json");
+            StartOptions binary;
+            binary.runPath = opt.runPath;
+            expect("lost refusals name the project folder for a binary in bin", loadStartConfig({"-p", opt.runPath}, binary) &&
+                refusalConfigFile(binary, {}) == dir / "anchorbolt.json" &&
+                refusalConfigFile(binary, {{opt.runPath, dir / "entry.desktop", ""}}) == dir / "anchorbolt.json");
         }
         expect("failed record write", !writeRefusalRecord(base / "absent/refusals.json", r));
         auto plan = [&] {

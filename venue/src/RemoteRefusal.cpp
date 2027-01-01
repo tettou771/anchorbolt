@@ -1178,7 +1178,7 @@ int cmdDenySelftest(const vector<string>&) {
         auto entries = autostartEntries();
         expect("entry count ignores backups and wrong extensions", entries.size() == 4 && autostartApps().size() == 4);
         for (const auto& entry : entries)
-            expect("entry working directory " + entry.file.filename().string(), entry.workDir == appDir);
+            expect("entry config " + entry.file.filename().string(), findConfig(entry.app).file == appDir / "anchorbolt.json");
         fs::path project = temp.path / "project";
         fs::create_directories(project / "bin");
         write(project / "bin/project", "fixture");

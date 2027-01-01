@@ -569,7 +569,6 @@ AutostartEntry readAutostartEntry(const fs::path& file, bool unit) {
     Target target;
     string error;
     if (!resolveTarget(entry.app, target, error)) { entry.changed = "the app path differs"; return entry; }
-    entry.workDir = target.workDir;
     string exec, dir, line;
     bool otherExec = false;
     int execCount = 0, dirCount = 0;

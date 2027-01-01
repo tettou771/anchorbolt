@@ -87,8 +87,9 @@ string typeName(ConfigType type) {
     return "";
 }
 // The folders whose anchorbolt.json counts for -p, in order: a folder itself; for a binary
-// or a .app the folder it is in, then the one above a "bin". Only these paths lose "." and
-// "..": the app keeps its spelling, which names its state folder.
+// or a .app the folder it is in, then the one above a "bin". A binary inside a bundle counts
+// as the .app. Only these paths lose "." and "..": the app keeps its spelling, which names
+// its state folder.
 vector<fs::path> configFolders(const fs::path& app) {
     error_code ec;
     fs::path folder = fs::absolute(app, ec);
@@ -98,6 +99,9 @@ vector<fs::path> configFolders(const fs::path& app) {
     if (find(folder.begin(), folder.end(), "..") == folder.end()) folder = folder.lexically_normal();
     else if (auto real = fs::canonical(folder, ec); !ec) folder = real;
     if (!folder.has_filename()) folder = folder.parent_path();
+    fs::path contents = folder.parent_path(), bundle = contents.parent_path();
+    if (binary && folder.filename() == "MacOS" && contents.filename() == "Contents" && bundle.extension() == ".app")
+        folder = bundle.parent_path();
     if (binary && folder.filename() == "bin") return {folder, folder.parent_path()};
     return {folder};
 }
@@ -541,7 +545,7 @@ ConfigChoice findConfig(const fs::path& app) {
         if (fs::exists(file, ec)) return {file, true, ""};
         if (ec) return {file, false, "cannot look for " + file.string() + ": " + ec.message()};
     }
-    return {folders.front() / "anchorbolt.json", false, ""};
+    return {folders.back() / "anchorbolt.json", false, ""};   // the project, not its bin
 }
 
 vector<string> unreadConfigWarning(const fs::path& app, const string& loaded) {
