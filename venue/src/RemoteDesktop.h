@@ -10,8 +10,9 @@
 //   - no credentials: nothing here reads, sends or stores a password, key or
 //     token of these tools, and RustDesk.toml (password, key pair) is never
 //     opened;
-//   - nothing is written: no tool setting is changed, and a tool is run only
-//     with --get-id, --get-alias, --version or info;
+//   - no tool setting is changed here, and a tool is run only with --get-id,
+//     --get-alias, --version or info (a tool may write files of its own when
+//     asked: RustDesk's --get-id can save the ID to the user's config);
 //   - a link carries an ID that passed the strict pattern for its tool, and
 //     nothing else (no host, key or password).
 
@@ -21,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "RemoteDesktopParse.h"
 #include "common/RemoteDesktopIds.h"  // tool names, ID patterns, sanitize()
 
 namespace rdesk {
@@ -56,7 +58,7 @@ Env snapshotEnv();
 // per tool (each command has a short timeout and an output cap); run it off
 // the supervision loop. Each tool runs in env.workDir, which is created for
 // the scan and removed with whatever the tools left in it. Returns the
-// report (already sanitized).
-tc::Json scan(const Env& env);
+// report (already sanitized). Optional findings describe each tool without IDs.
+tc::Json scan(const Env& env, std::vector<Finding>* findings = nullptr);
 
 } // namespace rdesk

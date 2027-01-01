@@ -15,6 +15,8 @@
 #   c. hostile IDs (`123;rm`, `1 2`, `x://y`, very long, empty, an HTML
 #      alias) give "ID unknown" and are not stored; a real ID change is an
 #      event
+#   a/c. start logs what a scan found: one line per change, why an ID could
+#      not be read, never the ID or the tool's output
 #   d. serve --remote-desktop-links off: no IDs reach the dashboard, and the
 #      control reply no longer asks for the report (want.remoteDesktop)
 #   e. descriptions: save, 2000-character limit, plain text only, viewer and
@@ -287,6 +289,10 @@ wait_rd() {  # $1 = tool, $2 = jq condition on the entry; up to 60 s
     log "precondition: remote desktop report did not arrive; see $T/serve.log and $S_LOG"
     return 1
 }
+scan_reason() {  # $1 = the current RustDesk failure reason
+    grep 'remote desktop scan: ' "$S_LOG" | tail -1 | \
+        grep -qF "RustDesk found, but its ID could not be read: $1;"
+}
 scan_count() { grep -c '^rustdesk --get-id' "$RD_FAKE/calls.log"; }
 scanned_twice() { [ "$(scan_count)" -ge "$1" ]; }
 require_scans() {
@@ -394,6 +400,10 @@ RR=$(records_reply)
 check "a. the records reply does not ask (stored, no remoteDesktop: $RR)" \
     eval '[ "$(jq -r ".ok" <<<"$RR")" = true ] && [ "$(jq "has(\"remoteDesktop\")" <<<"$RR")" = false ]'
 
+check "a. at least three RustDesk scans" ab_wait_until 30 scanned_twice 3
+check "a. one unchanged scan summary, with all four tools" \
+    eval '[ "$(grep -c "remote desktop scan: " "$S_LOG")" = 1 ] && grep -q "remote desktop scan: RustDesk found; AnyDesk found; TeamViewer found; Chrome Remote Desktop found$" "$S_LOG"'
+
 log "c. hostile IDs"
 RD_EVENTS=$(rd_events)
 N_BEFORE=$(grep -c 'remote desktop\|remote-desktop' "$T/serve.log")
@@ -405,6 +415,9 @@ for bad in '123;rm' '1 2' 'x://y' "$(printf '9%.0s' $(seq 2000))" '' '1234567890
     short=${bad:0:20}
     check "c. RustDesk ID '$short' (${#bad} chars) -> ID unknown" \
         wait_rd rustdesk '(has("id") | not) and .tool == "rustdesk"'
+    REASON="no valid ID in its output"
+    [ -n "$bad" ] || REASON="no output"
+    check "c. RustDesk scan explains $REASON" ab_wait_until 30 scan_reason "$REASON"
     # Two get-id calls ensure a full scan saw this value.
 done
 # A 100 KB answer: the output cap holds and nothing breaks.
@@ -413,6 +426,10 @@ SCAN_TARGET=$(( $(scan_count) + 2 ))
 require_scans "$SCAN_TARGET"
 check "c. a 100 KB answer -> ID unknown, start still running" \
     eval 'wait_rd rustdesk "has(\"id\") | not" && kill -0 $START_PID'
+# The output cap stops reading; 100 KB fills the pipe and the child times out.
+check "c. 100 KB scan explains the timeout" ab_wait_until 30 scan_reason "timed out"
+rm "$RD_FAKE/rustdesk.id"
+check "c. missing ID file explains the failed cat" ab_wait_until 30 scan_reason "exit status 1"
 echo 'bad alias"><b>x</b>@ad' > "$RD_FAKE/anydesk.alias"
 echo '1 2' > "$RD_FAKE/anydesk.id"
 check "c. AnyDesk: hostile ID and alias -> neither shown" \
@@ -434,6 +451,9 @@ wait_rd anydesk '.id == "987654321"' || { result FAIL "precondition: AnyDesk ID 
 # Only the RustDesk change above is an event of this section.
 check "c. AnyDesk back to its ID: no event (same ID as before)" \
     eval '[ -n "$RD_EVENTS" ] && [ "$(rd_events)" = "$((RD_EVENTS + 1))" ]'
+
+check "c. scan log contains no ID or long digit run" \
+    eval '! grep -qE "123456789|987654321|1122334455|998877665|222333444|555666777|9{10}|7{10}" "$S_LOG"'
 
 log "g. IDs stay in the panel"
 HIST=$(curl -s -b "$JAR_OP" "$URL/api/history/smoke")

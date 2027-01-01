@@ -18,6 +18,7 @@
 #include "Autostart.h"
 #include "Kiosk.h"
 #include "CpuUsage.h"
+#include "RemoteDesktopParse.h"
 #include "SendMessage.h"
 #include "OversizeImages.h"
 #include "AppReply.h"
@@ -268,6 +269,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "msg-selftest") return cmdMessageSelftest(rest);
         // Not in the help: local refusals of fleet commands.
         if (cmd == "deny-selftest") return startimpl::cmdDenySelftest(rest);
+        // Not in the help: remote desktop output parsing and scan summaries.
+        if (cmd == "remote-desktop-selftest") return rdesk::cmdSelftest(rest);
         if (cmd == "environment-selftest") return startimpl::cmdEnvironmentSelftest(rest);
         if (cmd == "app-id-selftest") return startimpl::cmdAppIdSelftest(rest);
         if (cmd == "config-selftest") return startimpl::cmdConfigSelftest(rest);
