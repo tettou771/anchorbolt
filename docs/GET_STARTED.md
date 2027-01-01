@@ -1315,10 +1315,12 @@ every 10 minutes) and the app's detail view shows a **remote desktop** box:
 the ID with **Copy ID**, and a button that opens your own client —
 `rustdesk://<ID>`, `anydesk:<ID>`, Chrome Remote Desktop's page; for
 TeamViewer, **Copy command** gives `TeamViewer -i <ID>`. Nothing to configure.
-AnchorBolt only reads the ID: it never changes the tool's settings, never
-reads or sends its password, and the links carry the ID only. A tool whose ID
-can't be read (or looks wrong) shows as "installed, ID unknown", without a
-link.
+AnchorBolt only asks the tool for its ID, with the tool's own command where it
+has one: it changes no setting itself, never reads or sends a password, and the
+links carry the ID only. (Whether a tool writes files of its own when asked is
+up to the tool; RustDesk can save its ID to the user's RustDesk config.) A tool
+whose ID can't be read (or looks wrong) shows as "installed, ID unknown",
+without a link; the `remote desktop scan:` line in `start`'s log says why.
 
 Before you rely on it:
 

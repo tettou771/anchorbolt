@@ -768,7 +768,7 @@ rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
 
 ## 12. Remote desktop の link と description
 
-**Remote desktop。** venue のマシンに RustDesk、AnyDesk、TeamViewer、Chrome Remote Desktop のどれかが入っていれば、`anchorbolt start` が見つけて（起動時と10分ごと）、アプリの詳細ビューに **remote desktop** の欄を出します：ID と **Copy ID**、手元の client を開く button（`rustdesk://<ID>`、`anydesk:<ID>`、Chrome Remote Desktop の page）。TeamViewer は **Copy command** で `TeamViewer -i <ID>` を copy できます。設定は要りません。AnchorBolt は ID を読むだけで、tool の設定は変えず、password は読まず送らず、link には ID しか入れません。ID が読めない（または形がおかしい）tool は「installed, ID unknown」と出て、link は出ません。
+**Remote desktop。** venue のマシンに RustDesk、AnyDesk、TeamViewer、Chrome Remote Desktop のどれかが入っていれば、`anchorbolt start` が見つけて（起動時と10分ごと）、アプリの詳細ビューに **remote desktop** の欄を出します：ID と **Copy ID**、手元の client を開く button（`rustdesk://<ID>`、`anydesk:<ID>`、Chrome Remote Desktop の page）。TeamViewer は **Copy command** で `TeamViewer -i <ID>` を copy できます。設定は要りません。AnchorBolt は tool に（command があれば tool 自身の command で）ID を聞くだけで、自分では設定を変えず、password は読まず送らず、link には ID しか入れません（聞かれた tool が自分の file に書くかどうかは tool しだいで、RustDesk は user の RustDesk の config に ID を保存する事があります）。ID が読めない（または形がおかしい）tool は「installed, ID unknown」と出て、link は出ません。理由は `start` の log の `remote desktop scan:` の行に出ます。
 
 使う前に：
 

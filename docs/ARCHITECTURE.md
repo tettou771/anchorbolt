@@ -2859,9 +2859,25 @@ The TeamViewer ID on Windows and macOS and `teamviewer info` without root are
 unofficial paths; when they give nothing the tool shows as installed with the
 ID unknown.
 
-**What it never does.** It never writes or changes a tool's settings, never
-runs a tool with anything but `--get-id`, `--get-alias`, `--version` or
-`info`, and never opens a file with secrets: RustDesk's `RustDesk.toml`
+`start` logs what the scan found, one line whenever that changes (not every
+scan):
+
+```
+remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
+```
+
+The reason is the command's exit status, `timed out`, `no output`, `no valid ID
+in its output`, `not executable by this user` or the like; the line never has
+an ID, a tool's output or a path. An ID that changes to another one is not a
+new line (serve records that as an event, below). `anchorbolt
+remote-desktop-selftest` (not in the help) checks how the answers are read.
+
+**What it never does.** It changes no setting of a tool itself: it only asks
+each tool for its ID and version with the tool's own command, and never runs
+one with anything but `--get-id`, `--get-alias`, `--version` or `info`. Whether
+a tool writes files of its own when asked is the tool's behaviour: RustDesk's
+`--get-id` can save the ID to the calling user's RustDesk config, and makes one
+there when none exists. `start` itself never opens a file with secrets: RustDesk's `RustDesk.toml`
 (password, key pair), AnyDesk's `service.conf` / `system.conf`, TeamViewer's
 `global.conf`, Chrome Remote Desktop's host config. From `RustDesk2.toml` it
 keeps the two keys above and skips every other line. The server never
@@ -2898,9 +2914,9 @@ Not in the heartbeat history (`heartbeat-*.jsonl`, `/api/history`, the fleet
 MCP's `get_health_history`), not in `health` (`list_apps`), not in event
 texts, logs or notifications. When a tool's ID differs from the last valid
 one seen, serve records a `remote-desktop` event without the IDs
-(`RustDesk ID changed; see the app's remote desktop panel …`): a machine made
-from the same disk image gets a new RustDesk ID, and an unexpected change is
-worth a look before anyone connects.
+(`RustDesk ID changed; see the app's remote desktop panel …`, with the name of
+the tool it is about): a machine made from the same disk image gets a new
+RustDesk ID, and an unexpected change is worth a look before anyone connects.
 
 **The links.** A link carries the ID and nothing else — never a host, key or
 password (`rustdesk://<ID>@host?key=` and `?password=` are not used):
