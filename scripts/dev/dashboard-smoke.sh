@@ -22,6 +22,9 @@
 #      no tool list or call sent to the refusing app, missing caps still allowed,
 #      approvals and every
 #      settings tab, own-name re-creation across refresh, the webhook guide,
+#      an app at its daily log limit (lamp, Not ok, notice, the confirmation that
+#      deletes today's log, the same by an AI client's approval; the button for
+#      admin and operator, not for viewer),
 #      remote desktop IDs, links and OS commands for admin, tool names only for viewer; logout
 #      (including sessions.lock held with Python flock, then released for retry), revoke
 #      failures and share list failures (shares.lock held, then released for retry); a thumbnail
@@ -35,7 +38,7 @@
 # Works in a temp dir (honors TMPDIR); the server and Chrome bind free
 # loopback ports (SMOKE_PORT=<n> for serve, SMOKE_CDP_PORT=<n> for Chrome). Chrome's
 # own temp files go to CHROME_TMPDIR (default: a new dir under /tmp; its socket paths must be
-# short). Needs python3, curl. Takes about 30 seconds.
+# short). Needs python3, curl, jq. Takes about 75 seconds.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -67,11 +70,13 @@ mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME"
 DATA=$T/data
 URL=http://127.0.0.1:$PORT
 APP=smoke-app
+APP3=smoke-full    # sends more log than serve stores in a day
 APP2=smoke-nocpu   # no CPU or memory fields; all four command groups refused
 
 SERVE_PID=
 VENUE_PID=
 VENUE2_PID=
+VENUE3_PID=
 CHROME_TMP_MADE=
 FAILS=0
 SKIPS=0
@@ -125,9 +130,10 @@ IMAGE_CSP="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-
 "$SBIN" token operator new smoke --role admin --data "$DATA" | grep -oE 'op-[A-Za-z0-9]+' | head -1 > "$T/op-token"
 ATOKEN=$("$SBIN" token agent new "$APP" --data "$DATA" | grep -oE 'tc-[0-9a-f]+' | head -1)
 ATOKEN2=$("$SBIN" token agent new "$APP2" --data "$DATA" | grep -oE 'tc-[0-9a-f]+' | head -1)
-[ -s "$T/op-token" ] && [ -n "$ATOKEN" ] && [ -n "$ATOKEN2" ] || { echo "token minting failed" >&2; exit 1; }
+ATOKEN3=$("$SBIN" token agent new "$APP3" --data "$DATA" | grep -oE 'tc-[0-9a-f]+' | head -1)
+[ -s "$T/op-token" ] && [ -n "$ATOKEN" ] && [ -n "$ATOKEN2" ] && [ -n "$ATOKEN3" ] || { echo "token minting failed" >&2; exit 1; }
 
-"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 > "$T/serve.log" 2>&1 &
+"$SBIN" serve --data "$DATA" --port "$PORT" --bind 127.0.0.1 --max-log-mb-per-day 1 > "$T/serve.log" 2>&1 &
 SERVE_PID=$!; ab_track_pid "$SERVE_PID"
 SERVE_START=$(pstart "$SERVE_PID")
 # The server that answers must be this one: still running (a failed bind
@@ -150,6 +156,8 @@ VENUE_START=$(pstart "$VENUE_PID")
 python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP2" "$ATOKEN2" "$VER" --no-cpu --no-memory --monitor-only > "$T/venue2.log" 2>&1 &
 VENUE2_PID=$!; ab_track_pid "$VENUE2_PID"
 VENUE2_START=$(pstart "$VENUE2_PID")
+python3 -I "$HERE/dashboard/fake-venue.py" "$URL" "$APP3" "$ATOKEN3" "$VER" --logs "$T/flood" > "$T/venue3.log" 2>&1 &
+VENUE3_PID=$!; ab_track_pid "$VENUE3_PID"
 
 echo "== a. headers"
 page_headers() {  # $1 = path
@@ -204,11 +212,12 @@ thumb_ready() { [ "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' -b "$T/
 wait_venues_ready() {  # condition, component description
     local condition=$1 what=$2 deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        kill -0 "$SERVE_PID" 2>/dev/null && kill -0 "$VENUE_PID" 2>/dev/null && kill -0 "$VENUE2_PID" 2>/dev/null || break
+        kill -0 "$SERVE_PID" 2>/dev/null && kill -0 "$VENUE_PID" 2>/dev/null && kill -0 "$VENUE2_PID" 2>/dev/null &&
+            kill -0 "$VENUE3_PID" 2>/dev/null || break
         "$condition" && return 0
         sleep 0.2
     done
-    result FAIL "precondition: $what missing within 30 s; see $T/serve.log, $T/venue.log and $T/venue2.log"; exit 1
+    result FAIL "precondition: $what missing within 30 s; see $T/serve.log, $T/venue.log, $T/venue2.log and $T/venue3.log"; exit 1
 }
 wait_venues_ready thumb_ready 'first thumbnail'
 not_page() {  # $1 = text, $2 = status, $3 = content type, rest = curl arguments
@@ -234,6 +243,11 @@ print(" ".join(str(type(h.get(k)).__name__) for k in ("cpuPercent", "cpuThreadMa
 }
 check "/api/apps: health.venue has cpuPercent and cpuThreadMaxPercent" is "$(cpu_fields "$APP")" "float float"
 check "/api/apps: no CPU fields for the app that sends none" is "$(cpu_fields "$APP2")" "NoneType NoneType"
+
+log_full() {
+    curl -s --max-time 2 -b "$T/jar" "$URL/api/apps" | jq -e --arg a "$APP3" '.[] | select(.id == $a) | .log.full' >/dev/null
+}
+wait_venues_ready log_full 'the third app at its daily log limit'
 
 for tool in odd_ok int_ok normal_ok; do
     want=false
@@ -299,7 +313,7 @@ else
         exit 1
     fi
     LC_ALL=C CDP_PORT=$CDP_PORT CHROME_TMPDIR=$CHROME_TMPDIR TMPDIR=$T node "$HERE/dashboard/run.mjs" "$URL" "$APP" "$T/op-token" "$CHROME" \
-            "$T/browser" "$APP2" "$DATA" "$BOOT_URL" "$BOOT_DATA" "$SBIN" > "$T/browser.out" 2>&1 &
+            "$T/browser" "$APP2" "$DATA" "$BOOT_URL" "$BOOT_DATA" "$SBIN" "$APP3" "$T/flood" > "$T/browser.out" 2>&1 &
     BROWSER_PID=$!; ab_track_pid "$BROWSER_PID"
     if ! ab_wait_pid "$BROWSER_PID" 300; then
         cat "$T/browser.out"

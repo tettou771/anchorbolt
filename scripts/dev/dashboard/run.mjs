@@ -5,8 +5,11 @@
 // causes no CSP or Trusted Types violation and no script error.
 // The app sends CPU % and memory figures with no caps; the optional second app (no CPU or
 // memory fields) refuses commands but keeps images. Its detail view must send no tool commands.
+// The third app is at its daily log limit: its lamp, its notice and the
+// confirmation that deletes today's log, as admin, operator and viewer. Creating
+// <flood file> makes its venue fill the day again.
 // Remote desktop rows show IDs and commands to admins, only tool names to viewers.
-//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir> <operator-free url> <operator-free data dir> <server binary>
+//   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir> <operator-free url> <operator-free data dir> <server binary> <app id at its log limit> <flood file>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
 // SMOKE_PORT_MIN / SMOKE_PORT_MAX set the automatic range in that script.
@@ -14,7 +17,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
-const [URL, APP, TOKFILE, CHROME, WORK, APP2, DATA, BOOT_URL, BOOT_DATA, SBIN] = process.argv.slice(2);
+const [URL, APP, TOKFILE, CHROME, WORK, APP2, DATA, BOOT_URL, BOOT_DATA, SBIN, APP3, FLOOD] = process.argv.slice(2);
 const TOKEN = fs.readFileSync(TOKFILE, 'utf8').trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -618,6 +621,179 @@ with open(sys.argv[1], 'a') as lock:
     return document.querySelectorAll('#attnApprovals .arow').length === 0 && document.getElementById('attnAsk').hidden;
   })()`));
 
+  // 3d. The daily log limit (serve --max-log-mb-per-day 1).
+  const q3 = (sel) => `document.querySelector(${JSON.stringify(sel)})`;
+  const shown = (sel) => `!!${q3(sel)} && ${q3(sel)}.getClientRects().length > 0`;
+  const text = (sel) => ev(`${q3(sel)}.textContent`);
+  const app3 = `lastApps.find(a => a.id === ${JSON.stringify(APP3)})`;
+  const card3 = `#app-${APP3}`;
+  const clearPath = '/api/log/' + APP3 + '/clear';
+  check('log limit: lamp on the wall card, which is not dimmed', await until(`${shown(card3 + ' .flag')} &&
+    ${q3(card3 + ' .flag')}.textContent === 'Log limit' && !${q3(card3)}.classList.contains('off')`));
+  check('log limit: no lamp on the other cards', await ev(`[${JSON.stringify(APP)}, ${JSON.stringify(APP2)}].every(id =>
+    [...document.querySelectorAll('#app-' + id + ' .flag')].every(f => f.hidden))`));
+  check('log limit: a row in Not ok, and the counts add up', await ev(`(() => {
+    const row = [...document.querySelectorAll('#attnNow .arow')].find(r => r.querySelector('.aname').textContent === ${JSON.stringify(APP3)});
+    const log = ${app3}.log;
+    return !!row && row.textContent.includes('daily log limit (1 MB) reached at ' + log.sinceText) &&
+      row.textContent.includes('not stored until ' + log.resetsText) &&
+      document.getElementById('summary').textContent.includes('1 not ok') &&
+      document.getElementById('summary').textContent.includes('2 ok');
+  })()`), await text('#summary'));
+  check('log limit: a second lamp when the app has another problem', await ev(`(() => {
+    const v = appView({ ...${app3}, health: { venue: { responding: false } } });
+    return v.chip === 'Not responding' && v.also === 'Log limit' && v.problem.what.includes('daily log limit');
+  })()`));
+  await click(`#app-${APP}`);
+  check('log limit: below it, the usage and no notice', await until(`detailId === ${JSON.stringify(APP)} && ${shown('#dLogUse')} &&
+    /^today \\d\\.\\d \\/ 1 MB$/.test(document.getElementById('dLogUse').textContent) && document.getElementById('dCap').hidden`),
+    await text('#dLogUse'));
+  check('log limit: no usage without a limit', await ev(`(() => {
+    renderCap({ log: { bytes: 5000, limitBytes: 0, full: false } });
+    return document.getElementById('dLogUse').hidden && document.getElementById('dCap').hidden; })()`));
+  await click('#dClose');
+  await click(card3);
+  check('log limit: usage, notice and button in the app', await until(`${shown('#dCapBtn')} &&
+    /^today 1\\.\\d \\/ 1 MB$/.test(document.getElementById('dLogUse').textContent) &&
+    document.getElementById('dState').textContent === 'Log limit'`), await text('#dLogUse'));
+  const notice = await text('#dCapText');
+  check('log limit: the notice says from when, until when, and how much is missing', await ev(`(() => {
+    const log = ${app3}.log, t = document.getElementById('dCapText').textContent;
+    return /^\\d\\d:\\d\\d \\S+$/.test(log.sinceText) && /^00:00 \\S+$/.test(log.resetsText) &&
+      t.startsWith('Daily log limit (1 MB) reached at ' + log.sinceText + '. New log lines are not stored until ' + log.resetsText + ',') &&
+      /[\\d,]+ lines \\([\\d.]+ [KM]B\\) were not stored today; only the log files on the venue PC have them\\.$/.test(t);
+  })()`), notice);
+  check('log limit: the alert names the same time', await until(`[...document.querySelectorAll('#dEvents .ev-alert')].some(e =>
+    e.textContent.includes('not stored until ' + ${app3}.log.resetsText))`));
+  check('log limit: it comes before the live log', await ev(`!!(document.getElementById('dCapBtn')
+    .compareDocumentPosition(document.getElementById('dLog')) & Node.DOCUMENT_POSITION_FOLLOWING)`));
+  check('log limit: the server\'s own row stands out in the log', await until(`[...document.querySelectorAll('#dLog .ll.cap')].some(e =>
+    e.textContent.includes('daily log limit reached (1 MB)'))`));
+  check('log limit: a --no-disk venue has no log files to point at', await ev(`(() => {
+    const app = ${app3}; renderCap({ ...app, log: { ...app.log, venueKeeps: false } });
+    const t = document.getElementById('dCapText').textContent; renderCap(app);
+    return /are not kept anywhere \\(the venue runs with --no-disk\\)\\.$/.test(t); })()`));
+  await ev(`document.getElementById('dWhyLog').click()`);
+  check('log limit: Show the log brings the notice into view', await until(`(() => {
+    const r = document.getElementById('dCapBtn').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()`));
+
+  // The confirmation. Nothing is sent before Delete; Cancel and Esc close only the question.
+  const openAsk = async () => {
+    await click('#dCapBtn');
+    check('clear: the question counts what is stored, then Delete can be pressed',
+      await until(`${shown('#dCapGo')} && !document.getElementById('dCapGo').disabled`), await text('#dCapWhat'));
+  };
+  await ev(`(() => { window.capFetch = window.fetch; window.capPosts = []; window.capReply = null;
+    window.fetch = (input, init) => {
+      if (input !== ${JSON.stringify(clearPath)} || (init || {}).method !== 'POST') return window.capFetch.call(window, input, init);
+      window.capPosts.push(init.body);
+      return window.capReply ? window.capReply() : window.capFetch.call(window, input, init);
+    }; })()`);
+  await openAsk();
+  check('clear: it says what is deleted, that it is final, and what stays', await ev(`(async () => {
+    const r = await (await fetch(${JSON.stringify(clearPath)})).json(), t = id => document.getElementById(id).textContent;
+    return r.lines > 1000 && t('dCapTitle') === 'Delete today\\'s log of "${APP3}"?' &&
+      t('dCapWhat') === fmtBytes(r.bytes) + ' (' + r.lines.toLocaleString('en-US') + ' lines) stored on ' + r.day +
+        ' will be deleted from this server. This cannot be undone.' &&
+      t('dCapAfter').includes('Past days, events and images are kept') && t('dCapAfter').includes('up to 1 MB');
+  })()`), await text('#dCapWhat'));
+  check('clear: Delete does not have the focus', await ev(`document.activeElement === document.getElementById('dCapNo')`));
+  check('clear: the download comes before Delete and has today\'s log', await ev(`(async () => {
+    const a = document.getElementById('dCapDl'), go = document.getElementById('dCapGo');
+    const r = await fetch(a.getAttribute('href')), b = new Uint8Array(await r.arrayBuffer());
+    return a.getClientRects().length > 0 && a.hasAttribute('download') && r.ok && b.length > 1000000 && b[0] === 0x50 && b[1] === 0x4b &&
+      !!(a.compareDocumentPosition(go) & Node.DOCUMENT_POSITION_FOLLOWING); })()`));
+  await ev(`document.getElementById('dCapDl').addEventListener('click', e => e.preventDefault(), { once: true })`);   // no file in this test
+  await click('#dCapDl');
+  check('clear: the download is noted', await ev(`document.getElementById('dCapDlNote').textContent === 'download started'`));
+  await click('#dCapNo');
+  check('clear: Cancel closes the question', await ev(`document.getElementById('dCapAsk').hidden &&
+    document.activeElement === document.getElementById('dCapBtn') && ${shown('#dCapBtn')}`));
+  await openAsk();
+  await ev(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  check('clear: Esc closes the question, not the app', await ev(`document.getElementById('dCapAsk').hidden &&
+    !document.getElementById('detail').hidden`));
+  check('clear: nothing was sent', await ev(`window.capPosts.length === 0`));
+  for (const [what, reply, want] of [
+    ['another day', `Promise.resolve(new Response('{"ok":false,"error":"day_changed"}', { status: 409 }))`, 'The day has changed on the server'],
+    ['a failure', `Promise.resolve(new Response('could not clear it', { status: 500 }))`, 'Not deleted: could not clear it'],
+    ['no answer', `Promise.reject(new TypeError('network error'))`, 'it is not known whether the log was deleted']]) {
+    await ev(`window.capReply = () => ${reply}`);
+    await openAsk();
+    await click('#dCapGo');
+    check('clear: ' + what + ' is said', await until(`document.getElementById('dCapDone').textContent.includes(${JSON.stringify(want)}) &&
+      document.getElementById('dCapDone').classList.contains('err') && ${shown('#dCapBtn')}`, 5000), await text('#dCapDone'));
+  }
+  await ev(`window.capReply = null; window.capPosts = []`);
+  const clearsLog = async (who) => {
+    await openAsk();
+    await click('#dCapGo');
+    check(who + ': Delete says what was deleted and the button goes', await until(`/^Deleted [\\d.]+ [KM]B \\([\\d,]+ lines\\)\\. New lines are stored again\\.$/
+      .test(document.getElementById('dCapDone').textContent) && !document.getElementById('dCapDone').hidden &&
+      document.getElementById('dCapAsk').hidden && document.getElementById('dCapBtn').getClientRects().length === 0`), await text('#dCapDone'));
+  };
+  const logStartsAfterClear = (by) => until(`(() => { const rows = [...document.querySelectorAll('#dLog .ll')];
+    return rows.length > 1 && rows[0].classList.contains('cap') && rows[0].textContent.includes(${JSON.stringify("today's log was cleared by " + by)}) &&
+      rows.slice(1).every(r => !r.classList.contains('cap')); })()`);
+  await clearsLog('admin');
+  check('clear: one request, with the day of the question', await ev(`window.capPosts.length === 1 &&
+    JSON.parse(window.capPosts[0]).day === ${app3}.log.day`));
+  check('clear: the live log starts over, with the new lines', await logStartsAfterClear('smoke:'), await ev(`document.getElementById('dLog').textContent.slice(0, 200)`));
+  check('clear: the lamp and the Not ok row go', await until(`${q3(card3 + ' .flag')}.hidden &&
+    ![...document.querySelectorAll('#attnNow .aname')].some(e => e.textContent === ${JSON.stringify(APP3)})`));
+  check('clear: the usage starts over', await until(`document.getElementById('dLogUse').textContent === 'today 0.0 / 1 MB'`));
+  await ev(`window.fetch = window.capFetch; delete window.capFetch`);
+  const fillAgain = async () => {
+    fs.writeFileSync(FLOOD, '');
+    check('log limit: reached again, the button is back and the old answer gone', await until(`detailId !== ${JSON.stringify(APP3)}
+      ? ${app3}.log.full : ${shown('#dCapBtn')} && document.getElementById('dCapDone').hidden`, 30000));
+  };
+  await fillAgain();
+
+  const mintOperator = (name, role) => {
+    const token = execFileSync(SBIN, ['token', 'operator', 'new', name, '--role', role, '--data', DATA],
+      { cwd: WORK, encoding: 'utf8', timeout: 10000 }).match(/op-[0-9a-f]+/)?.[0];
+    if (!token) throw new Error('precondition: token was not minted: ' + name);
+    return token;
+  };
+  // An AI client's request: a readable row. Approved while the question is open here.
+  const aiToken = mintOperator('logai', 'operator');
+  await click('#dCapBtn');
+  const asked = fetch(URL + '/mcp', { method: 'POST', signal: AbortSignal.timeout(40000),
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + aiToken },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'clear_today_log', arguments: { app: APP3 } } }) })
+    .then((r) => r.json()).catch((e) => ({ error: String(e) }));
+  check('clear by an AI client: the approval says what, which app and which day', await until(`(() => {
+    const row = document.querySelector('#attnApprovals .arow'); if (!row) return false;
+    return row.querySelector('.verb').textContent === "Clear today's log" && row.querySelector('.aname').textContent.endsWith(${JSON.stringify(APP3)}) &&
+      row.textContent.includes('Deletes the log stored on this server for ' + ${app3}.log.day + '. This cannot be undone.');
+  })()`), await ev(`document.getElementById('attnApprovals').textContent`));
+  await sleep(700);
+  await ev(`document.querySelector('#attnApprovals .go').click()`);
+  const answer = await asked;
+  check('clear by an AI client: done after the approval', /"cleared":\s*true/.test(answer.result?.content?.[0]?.text || ''), JSON.stringify(answer).slice(0, 200));
+  check('clear by an AI client: the open question closes and says so', await until(`document.getElementById('dCapAsk').hidden &&
+    document.getElementById('dCapDone').textContent.includes('no longer at its limit')`), await text('#dCapDone'));
+  check('clear by an AI client: the live log starts over here too', await logStartsAfterClear('logai'), await ev(`document.getElementById('dLog').textContent.slice(0, 200)`));
+
+  // A past day with lines that were not stored (the page gets the answer from the test).
+  check('log limit: a past day says how much is missing', await ev(`(async () => {
+    const real = window.fetch, sel = document.getElementById('dLogDate');
+    window.fetch = (input, init) => String(input).endsWith('?date=2020-01-02')
+      ? Promise.resolve(new Response(JSON.stringify({ next: 0, lines: [], notStored: { lines: 1234, bytes: 2097152, from: '01:00:00', to: '02:00:00', limitBytes: 1048576 } })))
+      : real.call(window, input, init);
+    try {
+      sel.append(new Option('2020-01-02', '2020-01-02'));
+      sel.value = '2020-01-02'; sel.dispatchEvent(new Event('change'));
+      await new Promise(r => setTimeout(r, 300));
+      const note = document.getElementById('dLogNote'), past = !note.hidden &&
+        note.textContent === '1,234 lines (2.0 MB) of this day were not stored: daily log limit 1 MB.';
+      sel.value = ''; sel.dispatchEvent(new Event('change'));
+      return past && note.hidden;
+    } finally { window.fetch = real; }
+  })()`), await text('#dLogNote'));
+  await click('#dClose');
+
   // 4. Approvals and the settings tabs (each pane loads its list).
   await ev(`document.getElementById('apprBtn').hidden = false`);   // shown only while some wait
   await click('#apprBtn'); await click('#apprBtn');
@@ -858,6 +1034,26 @@ with open(sys.argv[1], 'a') as lock:
   check('OAuth consent page: nothing runs out of the screen', consent.fits);
   await send('Emulation.clearDeviceMetricsOverride');
 
+  // An operator clears it too.
+  const signInAs = async (name, role) => {
+    const token = mintOperator(name, role);
+    await go(URL + '/');
+    await click('#logoutBtn');
+    await until(`!document.getElementById('login').hidden`);
+    await ev(`document.getElementById('loginTok').value = ${JSON.stringify(token)}`);
+    await click('#loginBtn');
+    check('signed in as ' + role, await until(`myRole === ${JSON.stringify(role)} && document.getElementById('login').hidden`));
+  };
+  await signInAs('logoperator', 'operator');
+  await until(`!!${app3}`);
+  await fillAgain();
+  await click(card3);
+  await until(shown('#dCapBtn'));
+  await clearsLog('operator');
+  check('operator: the live log starts over', await logStartsAfterClear('logoperator:'));
+  await click('#dClose');
+  await fillAgain();
+
   // A real viewer session receives no remote desktop IDs, in app state either.
   const viewerCreated = execFileSync(SBIN, ['token', 'operator', 'new', 'rdviewer', '--role', 'viewer', '--data', DATA],
     { cwd: WORK, encoding: 'utf8', timeout: 10000 });
@@ -886,6 +1082,15 @@ with open(sys.argv[1], 'a') as lock:
     return lastApps.some(a => a.id === ${JSON.stringify(APP)}) &&
       ['123456789', '987654321', '1122334455', 'studio-pc@ad'].every(s => contents.every(c => !c.includes(s)));
   })()`));
+
+  await click('#dClose');
+  check('log limit: a viewer sees the lamp', await until(`${shown(card3 + ' .flag')} && ${q3(card3 + ' .flag')}.textContent === 'Log limit'`));
+  await click(card3);
+  check('log limit: a viewer sees the usage and the notice, without the button', await until(`${shown('#dCapText')} && ${shown('#dLogUse')} &&
+    document.getElementById('dCapBtn').getClientRects().length === 0 && document.getElementById('dCapAsk').hidden`));
+  await sleep(3500);
+  check("log limit: ...also after the next poll", await ev(`(() => {
+    return ${shown('#dCapText')} && document.getElementById('dCapBtn').getClientRects().length === 0; })()`));
 
   // The same sign-in page accepts an operator created beside the running server.
   await go(BOOT_URL + '/');

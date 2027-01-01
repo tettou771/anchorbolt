@@ -312,6 +312,8 @@ if "full" in opt and entry["full"] != (opt["full"] == "1"):
     bad.append("/api/apps full is %s" % entry["full"])
 if "full" in opt and ("since" in entry) != entry["full"]:
     bad.append("since is %s" % entry.get("since"))
+if ("sinceText" in entry) != ("since" in entry) or not re.fullmatch(r"00:00 \S.*", entry["resetsText"]):
+    bad.append("sinceText or resetsText: %s" % entry)
 if "limit" in opt and entry["limitBytes"] != int(opt["limit"]):
     bad.append("limitBytes is %d" % entry["limitBytes"])
 if entry["resetsAt"] <= 0 or not entry["day"]:
@@ -521,6 +523,8 @@ else
     check "6. before midnight: a clear waits for approval" ab_wait_until 10 pending_id late
     LATE=$(pending_id late)
     check "6. the alert names the time and the zone" test "$(alert_until night)" = "00:00 ABT"
+    check "6. ...and so does /api/apps, with the time it was reached" \
+        test "$(apps_log night | jq -r '.resetsText + ", " + .sinceText')" = "00:00 ABT, 23:59 ABT"
     LOST=$(apps_log night | jq .notStored.lines)
     RESET=$(apps_log night | jq .resetsAt)
     check "6. still $DAY1" test "$(zdate %Y-%m-%d)" = "$DAY1"
