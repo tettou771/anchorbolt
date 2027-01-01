@@ -972,10 +972,17 @@ new day starts at the server's local midnight.
   is over, its last row has the totals (`"total"`: lines, bytes, from, to),
   written with the next day's first batch or by the hourly pass. Read `cap`,
   not the text: an app can write the same text, but not `cap`. The MCP
-  `search_logs` and `tail_logs` tag these rows `[server]`; a venue's line is
-  always `[app]` or `[sup]`.
+  `search_logs` and `tail_logs` and the `logs.txt` of the log download tag these
+  rows `[server]`; a venue's line is always `[app]` or `[sup]`. Only the tag
+  directly after the time is the server's: whatever follows is the line's text.
+  Each stored row is one line there: line breaks and control characters in its
+  text (all but the tab) become spaces, and so do direction marks and zero-width
+  characters (the ones `get_events` removes). The stored rows are not changed.
 - One `alert` event per app and day says that the cap was reached; it counts on
-  the badge and is notified.
+  the badge and is notified. It names the end of the day in the server's time
+  zone, for example `not stored until 00:00 UTC`: by the zone's short name
+  (`JST`) where the system has one, else by the offset (`UTC+05:30`; always so
+  on Windows).
 - `/api/apps` has `log` per app: `day`, `bytes` and `limitBytes` (0 = no cap)
   for today, `full` and `since` (unix time) while lines are not being stored,
   `notStored` (`lines`, `bytes`, `from`, `to`) once some were not, `resetsAt`
@@ -997,6 +1004,40 @@ new day starts at the server's local midnight.
   can also give a second marker row and alert, and a `"total"` row in the middle
   of the later day. After a power loss some lines can be counted twice as not
   stored.
+
+**Clearing today's stored log.** `POST /api/log/<id>/clear` with
+`{"day": "YYYY-MM-DD"}` deletes the log stored today for one app, so that an app
+at its daily cap has room again before midnight, for example after it was fixed.
+It needs the operator role and a dashboard session, and the app must be in the
+operator's scope; viewers and share links are refused. It is accepted also for
+an app that is not at its cap. It cannot be undone.
+
+- Only today's `log-<day>.jsonl` and the live log go. Past days, events and
+  images stay, and so do the venue's own log files. The venue's position is
+  kept: it does not send the deleted lines again, and its next lines are stored.
+- `GET /api/log/<id>/clear` (operator) changes nothing and says what would go:
+  `day`, `bytes`, `lines`, and `download` (true when
+  `/api/logdownload/<id>?range=today` has today's log). `day` goes back in the
+  `POST`. When the server's date has changed meanwhile, the answer is 409 with
+  `{"ok": false, "error": "day_changed", "day": <today>}` and nothing is deleted.
+- The `POST` answers `ok`, `day`, `cleared`, `bytes` (the size of the day's
+  file) and `lines` (the venue's lines in it). With no line stored today
+  and the app not closed, `cleared` is false and nothing changes, so the second
+  of two clears at the same moment does nothing. An app closed by a first line
+  that did not fit has 0 `lines` and is opened again.
+- The new day file starts with a server row (`cap.kind: "clear"`) that says who
+  cleared and how much, and a `log-clear` event says the same. The event stays in
+  the event file; it does not count on the badge and is notified like other events.
+- Lines that arrive meanwhile are stored either before the clear, and go with it,
+  or after it. The lines already counted in `notStored` stay counted. An app that
+  fills the day again is closed again, with a new marker row and without a second
+  alert that day.
+- A crash or power loss leaves either the old file or the new one; the position
+  is kept in both cases.
+- AI clients have it as the MCP tool `clear_today_log`, through the
+  [approval queue](#approval-queue). It acts on the day it was asked: approved
+  after midnight, it deletes nothing. It sends nothing to the venue, so
+  `--allow-commands` and the venue's `--deny-*` do not limit it.
 
 **Retention** is serve-wide, not per app. `--keep-days` (default 90) is the
 fallback for `--keep-log-days` (log JSONL), `--keep-heartbeat-days` (heartbeat
@@ -2724,13 +2765,14 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 Tools: `list_apps`, `search_logs`, `tail_logs`, `get_events`,
 `get_health_history`, `list_screenshots`, `get_screenshot` (returns a real MCP
 image block — the assistant *sees* the installation), `restart_app`,
-`reboot_machine`, and the
+`reboot_machine`, `clear_today_log` ([today's stored log](#storage-and-retention)
+of one app), and the
 `app_list_tools` / `app_call` passthrough to each app's own MCP tools. The
 passthrough uses two fixed proxies with the app as an argument, rather than
 mirroring every app's tools into the fleet's tool list — so the list stays fixed
 no matter how many apps connect. Roles apply: viewers get the read-only tools;
-`restart_app`, `reboot_machine` and mutating `app_call` need operator (and a mutating tool exists
-only if the app registered it).
+`restart_app`, `reboot_machine`, `clear_today_log` and mutating `app_call` need
+operator (and a mutating tool exists only if the app registered it).
 
 `get_events` returns at most 500 events (`limit`, default 50), one per line.
 Every returned line, from any source, gets the same one-line cleaning as
@@ -2850,8 +2892,8 @@ AnchorBolt issues the AI client's tokens itself. The pieces, in
 
 ### Approval queue
 
-Mutating `/mcp` calls (`restart_app`, `reboot_machine`, any `app_call` that is not `tc_get_*`) do
-not execute directly: they queue for **human approval**. The call waits ~20 s
+Mutating `/mcp` calls (`restart_app`, `reboot_machine`, `clear_today_log`, any `app_call` that is
+not `tc_get_*`) do not execute directly: they queue for **human approval**. The call waits ~20 s
 for a decision — approvals often happen while someone is at the dashboard —
 then returns a pending ticket (`ap-xxxxxx`) that the AI polls with the
 read-only `get_approval` tool. Approved → the action executes inside serve and
@@ -2892,7 +2934,8 @@ CLI keeps working against the queue file even while serve is down). Note the
 pointer is per-user: run the CLI as the same user as the serve process.
 
 `serve --auto-approve` restores direct execution (e.g. a trusted LAN where the
-20 s wait is not worth it). Each such call is then logged: what, on which app and
+20 s wait is not worth it). With it, an AI client with the operator role can also
+clear today's stored log (`clear_today_log`) with no person in between. Each such call is then logged: what, on which app and
 by whom, without the arguments.
 
 A request made through `/mcp` with operator `bob`'s token cannot be approved by

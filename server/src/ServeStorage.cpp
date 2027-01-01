@@ -345,6 +345,181 @@ bool saveLogPos(const fs::path& appDir, LogIngest& ing, PosSync sync) {
     return savePosCopies(appDir, "logpos", j, ing.files, sync);
 }
 
+// A stored log row as text: one line (line breaks, control characters but the tab,
+// and the direction marks and zero-width characters msgtext::clean removes become
+// spaces, so that a text cannot be shown ahead of its tag), tagged [server] for the server's own rows (only they have
+// "cap"); a venue's row is always [app] or [sup].
+string logRowText(const Json& row) {
+    string text = jsafe::str(row, "text");
+    string src = jsafe::str(row, "src", "app");
+    if (row.contains("cap")) {
+        src = "server";
+        if (text.rfind("[server] ", 0) == 0) text.erase(0, 9);
+    }
+    string input = "[" + src + "] " + text, out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size();) {
+        unsigned char ch = (unsigned char)input[i];
+        auto at = [&](size_t k) { return i + k < input.size() ? (unsigned char)input[i + k] : 0; };
+        size_t control = 0;
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7f) control = 1;
+        else if (ch == 0xc2 && at(1) >= 0x80 && at(1) <= 0x9f) control = 2;      // C1
+        else if (ch == 0xd8 && at(1) == 0x9c) control = 2;                       // U+061C
+        else if (ch == 0xe2 && at(1) == 0x80 &&                                  // U+200B, 200E/F, 2028-202E
+                 (at(2) == 0x8b || at(2) == 0x8e || at(2) == 0x8f || (at(2) >= 0xa8 && at(2) <= 0xae))) control = 3;
+        else if (ch == 0xe2 && at(1) == 0x81 && at(2) >= 0xa6 && at(2) <= 0xa9) control = 3;   // U+2066-2069
+        else if (ch == 0xef && at(1) == 0xbb && at(2) == 0xbf) control = 3;      // U+FEFF
+        if (control) { out += ' '; i += control; }
+        else out += input[i++];
+    }
+    return out;
+}
+
+namespace {
+// Caller holds the app's ingest lock. Only possible marker rows need parsing.
+LogClear countTodaysLog(const fs::path& appDir, const string& date) {
+    LogClear out;
+    out.day = date;
+    fs::path path = appDir / ("log-" + date + ".jsonl");
+    auto count = [&](istream& in) {
+        string line;
+        while (getline(in, line)) {
+            out.bytes += line.size() + (in.eof() ? 0 : 1);
+            if (line.empty()) continue;
+            if (line.find("\"cap\"") != string::npos) {
+                Json row = jsafe::parse(line, jsafe::kMaxStoredNesting);
+                if (row.is_object() && row.contains("cap")) continue;
+            }
+            ++out.lines;
+        }
+        return !in.bad();
+    };
+    error_code ec;
+    bool packed = fs::exists(path.string() + ".lz4", ec);
+    bool ok = !ec;
+    if (ok && packed) {
+        istringstream in(lz4file::readDay(path));
+        ok = count(in);
+    } else if (ok) {
+        bool exists = fs::exists(path, ec);
+        ok = !ec;
+        if (ok && exists) {
+            ifstream in(path, ios::binary);
+            ok = in && count(in);
+        }
+    }
+    if (!ok) { out.status = 500; out.error = "could not read today's log"; }
+    if (!out.lines) out.bytes = 0;
+    return out;
+}
+
+bool knownLogApp(const string& id, LogClear& out) {
+    lock_guard<mutex> lock(g_appsMutex);
+    if (g_apps.count(id)) return true;
+    out.status = 404;
+    out.error = "unknown app '" + id + "'";
+    return false;
+}
+}
+
+// What a clear would delete now.
+LogClear todaysLog(const fs::path& dataDir, const string& id) {
+    LogClear out;
+    if (!knownLogApp(id, out)) return out;
+    auto ing = logIngestFor(id);
+    lock_guard<mutex> lock(ing->m);
+    return countTodaysLog(appContentDir(dataDir, id), localStampMs(nowUnixMs(), "%Y-%m-%d"));
+}
+
+// Replace today's stored log by one row that says who cleared it. The venue's
+// position stays, so it sends nothing again.
+LogClear clearTodaysLog(const fs::path& dataDir, const string& id, const string& day, const string& by) {
+    LogClear out;
+    if (!knownLogApp(id, out)) return out;
+    auto ing = logIngestFor(id);
+    unique_lock<mutex> lock(ing->m);
+    fs::path dir = appContentDir(dataDir, id);
+    loadLogPos(dir, id, *ing);
+    int64_t now = nowUnixMs();
+    out.day = localStampMs(now, "%Y-%m-%d");
+    string at = localStampMs(now, "%H:%M:%S");
+    finishLogDay(dir, id, *ing, out.day);
+    if (day != out.day) { out.status = 409; out.error = "day_changed"; return out; }
+    out = countTodaysLog(dir, out.day);
+    if (out.status != 200 || (!out.lines && !ing->cap.day.app.full && !ing->cap.day.sup.full)) return out;
+
+    string name = "log-" + out.day + ".jsonl";
+    fs::path path = dir / name;
+    error_code ec;
+    auto perms = fs::status(path, ec).permissions();
+    if (ec && ec != errc::no_such_file_or_directory) {
+        out.status = 500; out.error = "could not read today's log permissions"; return out;
+    }
+    auto old = ing->cap;
+    auto fail = [&](const string& error) {
+        ing->cap = old;
+        if (!saveLogPos(dir, *ing, PosSync::Dir))
+            logWarning("anchorbolt") << "could not write " << (dir / "logpos.json").string();
+        out.status = 500; out.error = error;
+        return out;
+    };
+    logcap::reopen(ing->cap.day);
+    Json row = logcap::cleared(ing->cap.day, at, by, out.bytes, out.lines);
+    string data = dumpSafeRow(row);
+    if (!saveLogPos(dir, *ing, ing->files.any ? PosSync::File : PosSync::Dir))
+        return fail("could not checkpoint log positions before clearing");
+    // A crash leaves the positions and open cap checkpointed. Before replacement,
+    // remaining plain rows may close the cap again; after it, replaying the clear
+    // row changes neither. A packed part moved aside is hidden from readers, and a
+    // leftover goes with the stale temp files of packDailyFiles, which finds it by
+    // the ".jsonl.lz4.tmp" in its name: keep that part of the name.
+    fs::path packed = path.string() + ".lz4", aside = packed.string() + ".tmpclear";
+    bool hasPacked = fs::exists(packed, ec);
+    if (ec) return fail("could not check today's packed log");
+    if (hasPacked) {
+        fs::rename(packed, aside, ec);
+        if (ec) return fail("could not move today's packed log before clearing");
+    }
+    if (!fileutil::writeAtomic(path, data)) {
+        if (hasPacked) {
+            fs::rename(aside, packed, ec);
+            if (ec) logWarning("anchorbolt") << "could not restore " << packed.string() << " after failed clear";
+        }
+        return fail("could not clear today's log");
+    }
+    if (perms != fs::perms::unknown) {
+        fs::permissions(path, perms, ec);
+        if (ec) logWarning("anchorbolt") << "could not restore permissions on " << path.string();
+    }
+    if (hasPacked) {
+        fs::remove(aside, ec);
+        if (ec) logWarning("anchorbolt") << "could not remove " << aside.string() << " after clearing";
+    }
+    ing->files.sizes[name] = data.size();
+    if (!saveLogPos(dir, *ing, PosSync::Dir))
+        logWarning("anchorbolt") << "could not write " << (dir / "logpos.json").string();
+    {
+        lock_guard<mutex> appsLock(g_appsMutex);
+        auto it = g_apps.find(id);
+        if (it != g_apps.end()) {
+            it->second.logs.clear();
+            it->second.preloaded = true;
+            appendLogRing(it->second, {row});
+            copyLogCap(it->second, *ing, out.day);
+        }
+    }
+    uint64_t dropped = logcap::totals(ing->cap.day).lines;
+    out.cleared = true;
+    lock.unlock();
+    string text = "today's log cleared by " + by + ": " + logcap::amountText(out.bytes) + ", " +
+                  logcap::countText(out.lines) + (out.lines == 1 ? " line" : " lines");
+    if (dropped) text += " (" + logcap::countText(dropped) +
+                         (dropped == 1 ? " line had not been stored)" : " lines had not been stored)");
+    logNotice("anchorbolt") << "'" << id << "': " << text;
+    serveEvent(dataDir, id, "log-clear", text);
+    return out;
+}
+
 // After a serve restart the in-memory log ring is empty, but the agent keeps its
 // own cursor and won't re-ship history — so the detail panel would show nothing
 // until fresh lines arrive. On an app's first contact this session, seed the ring
@@ -419,14 +594,8 @@ void seedLogCaps(const fs::path& dataDir) {
     }
 }
 
-// Describe today's cap from the app snapshot without touching disk.
-Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
-    string date = fmtTimePoint(now, "%Y-%m-%d");
-    const auto& view = st.logCap;
-    const auto& day = view.state.day;
-    bool current = day.date == date;
-    bool closed = current && logcap::full(day, g_maxLogBytesPerDay);
-    time_t wall = chrono::system_clock::to_time_t(now);
+namespace {
+time_t nextLocalMidnight(time_t wall) {
     tm next{};
 #ifdef _WIN32
     localtime_s(&next, &wall);
@@ -436,8 +605,31 @@ Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
     ++next.tm_mday;
     next.tm_hour = next.tm_min = next.tm_sec = 0;
     next.tm_isdst = -1;
+    return mktime(&next);
+}
+}
+
+// When today's log ends, for a text: "00:00 JST". The zone is the one in force
+// at that midnight; Windows' zone names are long and localized, so no name there.
+string logDayEndText(int64_t now) {
+    int64_t midnight = (int64_t)nextLocalMidnight((time_t)(now / 1000)) * 1000;
+    string abbreviation;
+#ifndef _WIN32
+    abbreviation = localStampMs(midnight, "%Z");
+#endif
+    return "00:00 " + logcap::zoneText(abbreviation, localStampMs(midnight, "%z"));
+}
+
+// Describe today's cap from the app snapshot without touching disk.
+Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
+    string date = fmtTimePoint(now, "%Y-%m-%d");
+    const auto& view = st.logCap;
+    const auto& day = view.state.day;
+    bool current = day.date == date;
+    bool closed = current && logcap::full(day, g_maxLogBytesPerDay);
     Json j = {{"day", date}, {"bytes", view.date == date ? view.bytes : 0},
-              {"limitBytes", g_maxLogBytesPerDay}, {"full", closed}, {"resetsAt", (int64_t)mktime(&next)}};
+              {"limitBytes", g_maxLogBytesPerDay}, {"full", closed},
+              {"resetsAt", (int64_t)nextLocalMidnight(chrono::system_clock::to_time_t(now))}};
     if (closed) j["since"] = day.since;
     if (current) {
         Json dropped = logcap::notStored(day);

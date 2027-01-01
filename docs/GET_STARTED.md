@@ -599,8 +599,8 @@ own address.
 > after the request ended. Use only a server you trust.
 
 Read tools run directly. **Mutating calls** — `restart_app`, `reboot_machine`,
-or an `app_call` to anything that isn't `tc_get_*` — don't: they queue for
-human approval.
+`clear_today_log`, or an `app_call` to anything that isn't `tc_get_*` — don't:
+they queue for human approval.
 Approve or deny from the dashboard's yellow **`approvals N`** capsule in the
 header, or on the server machine:
 
@@ -613,7 +613,8 @@ anchorbolt-server approvals deny            # id optional when only one is pendi
 No `--data` needed — the CLI finds the running serve's data directory by
 itself. A pending entry expires after `--approval-ttl` (default 900 s). On a
 trusted LAN where the wait isn't worth it, `serve --auto-approve` restores
-direct execution.
+direct execution; an AI client with the operator role can then restart an app or
+clear its stored log of today with no person in between.
 
 ---
 

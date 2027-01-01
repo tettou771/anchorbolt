@@ -537,7 +537,9 @@ server can limit the log it stores per app and day
 received as always: the reply is the same `200`, `pos` is the end of the whole
 batch, and the venue goes on from there without sending the lines again. Its
 lines are stored up to the last one that fits, and no further line of that
-source is stored that day. The reply does not say so. It is visible at the
+source is stored that day, unless an operator clears the day's stored log on the
+server: lines after that are stored again, and the position does not change. The
+reply does not say so. It is visible at the
 server: marker rows in the day's stored log (where it stops, and the totals of
 the lines that were not stored as the day's last row), `notStored` in
 `/api/log/<app>?date=` and in `/api/apps`, and one `alert` event a day. The

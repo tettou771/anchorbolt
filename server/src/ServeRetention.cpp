@@ -162,6 +162,7 @@ void packDailyFiles(const fs::path& appDir, const string& packBefore, lz4file::P
         if (tmp != string::npos) {
             // Temp file of a pack that was interrupted: never renamed, so
             // its rows are still in the plain file. Only this thread packs.
+            // Also a leftover ".jsonl.lz4.tmpclear" of clearTodaysLog.
             if (dailyPrefixLen(n.substr(0, tmp + 10)) > 0) stale.push_back(e.path());
             continue;
         }

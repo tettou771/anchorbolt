@@ -313,16 +313,16 @@ struct LogIngest {
 };
 
 // ---- approval queue -------------------------------------------------------
-// Mutating fleet-/mcp/ calls (restart_app, mutating app_call) do not execute
+// Mutating fleet-/mcp/ calls (restart/reboot/clear log, mutating app_call) do not execute
 // directly: they enqueue here and run only once a human approves — on the
 // dashboard or via `anchorbolt-server approvals` on the server machine. The /mcp
 // surface deliberately has NO approve tool, so an AI cannot approve its own
 // request. `serve --auto-approve` restores the old direct-execution behavior.
 struct Approval {
     string  app;
-    string  action;          // "restart" | "reboot" | "call"
+    string  action;          // "restart" | "reboot" | "clear-log" | "call"
     string  tool;            // for "call"
-    Json    args;            // for "call"
+    Json    args;            // for "call" or "clear-log"
     string  requestedBy;     // operator name ("open" in open mode)
     int64_t created = 0;     // unix seconds
     int64_t expires = 0;     // unix seconds; past this a pending entry expires
@@ -884,9 +884,22 @@ void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing);
 void copyLogCap(AppState& st, const LogIngest& ing, const string& date);
 void seedLogCaps(const fs::path& dataDir);
 Json logCapJson(const AppState& st, chrono::system_clock::time_point now);
+string logDayEndText(int64_t now);
 void finishLogDay(const fs::path& appDir, const string& id, LogIngest& ing, const string& date);
 void pruneLogCap(const fs::path& appDir);
 void appendLogRing(AppState& st, const vector<Json>& rows);
+string logRowText(const Json& row);
+// Deleting today's stored log of one app: the answer, also of the preview.
+struct LogClear {
+    int status = 200;      // 200 | 404 (unknown app) | 409 (day is not today) | 500
+    string error;
+    string day;            // this server's date
+    bool cleared = false;  // false: no stored lines today, nothing changed
+    uint64_t bytes = 0, lines = 0;
+};
+LogClear todaysLog(const fs::path& dataDir, const string& id);
+LogClear clearTodaysLog(const fs::path& dataDir, const string& id, const string& day, const string& by);
+Json logClearResult(const LogClear& result);
 void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st);
 int64_t nowUnixMs();
 string localStampMs(int64_t ms, const char* fmt);

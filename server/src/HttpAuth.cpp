@@ -200,6 +200,8 @@ const vector<Route>& routeTable() {
         {"GET", R"(/api/image/([^/]+)/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/logdays/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/logdownload/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/log/([^/]+)/clear)", Caller::Dashboard, 2, false, "", 0, 0},
+        {"POST", R"(/api/log/([^/]+)/clear)", Caller::Dashboard, 2, true, "", kSmallBody, kBodySeconds},
         {"GET", R"(/api/log/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/alert/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"POST", R"(/api/alert/([^/]+)/clear)", Caller::Dashboard, 2, false, "", 0, 0},
@@ -855,6 +857,15 @@ int cmdSelftest(const vector<string>& args) {
     }
     check("http localhost public URL ignores https header",
           !cookieSecure(cookieNamesFor("http://localhost:8080"), true, true));
+
+    for (const string method : {"GET", "POST"}) {
+        const auto* route = findRoute(method, R"(/api/log/([^/]+)/clear)");
+        check(method + " clear log needs operator; POST needs session and small body",
+              route && route->caller == Caller::Dashboard && route->minRole == 2 &&
+              route->sessionOnly == (method == "POST") &&
+              route->maxBody == (method == "POST" ? kSmallBody : 0) &&
+              route->bodySec == (method == "POST" ? kBodySeconds : 0));
+    }
 
     auto seen = serveRoutesForSelftest();
     auto problems = routeProblems(seen);
