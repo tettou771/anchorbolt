@@ -2560,6 +2560,9 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Json groups = token::loadGroups(d);
         Json descs = token::descriptions(d);
         Json schedules = token::scheduledHours(d);
+        // Remote desktop IDs are for operators and up (and open mode); below
+        // that, only which tools are installed.
+        bool rdDetails = !op || token::roleRank(op->role) >= 2;
         auto wallNow = chrono::system_clock::now();
         Json list = Json::array();
         auto now = chrono::steady_clock::now();
@@ -2625,7 +2628,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 }
             }
             if (descs.contains(id)) list.back()["description"] = descs[id];
-            if (g_rdLinks) list.back()["remoteDesktop"] = st.remoteDesktop;
+            if (g_rdLinks) {
+                Json& rd = list.back()["remoteDesktop"];
+                rd = rdDetails ? st.remoteDesktop : Json::array();
+                if (!rdDetails)
+                    for (auto& t : st.remoteDesktop) rd.push_back(Json({{"tool", t["tool"]}}));
+            }
             // Settled seq counts since start and the current spool's range count.
             if (st.settledFrom.count || st.settledGone.count || st.settledOmitted || st.settledRanges > 1)
                 list.back()["settled"] = {{"from", st.settledFrom.count}, {"gone", st.settledGone.count},

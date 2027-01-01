@@ -10,6 +10,10 @@
 #      report is a record of its own (kind remote-desktop), never inside a
 #      heartbeat; serve asks for it in the control reply (want.remoteDesktop),
 #      not in the records reply
+#   a/g. viewer and share sessions see only tool names; whole API replies,
+#      unpacked log exports and viewer fleet MCP replies contain no fixture
+#      IDs, alias, server or links (nor versions in /api/apps). Operator and
+#      scoped operator reports keep IDs, before and after ID-change events
 #   b. secret files: RustDesk.toml is never opened (inotify + atime), while
 #      RustDesk2.toml is (the positive control)
 #   c. hostile IDs (`123;rm`, `1 2`, `x://y`, very long, empty, an HTML
@@ -29,6 +33,8 @@
 #   g. IDs stay in the panel: not in the heartbeat history, the fleet MCP or
 #      event texts; a tool that floods its output is killed at the timeout
 #      and the scan goes on; concurrent description saves keep both
+#   i. a separate --open server with no operators shows the reported ID
+#      without a cookie
 #
 #   scripts/dev/remote-desktop-smoke.sh <path to anchorbolt binary>
 #
@@ -59,7 +65,7 @@ for t in python3 curl jq; do
 done
 
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
-pick_port PORT MCP_PORT BAD_PORT NO_DISK_MCP_PORT
+pick_port PORT MCP_PORT BAD_PORT NO_DISK_MCP_PORT OPEN_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-rdesk.XXXXXX") || exit 2
 T=$(cd "$T" && pwd -P) || exit 2
@@ -273,6 +279,7 @@ stop_start() {
 }
 
 JAR_OP=$T/op.cookies JAR_VW=$T/viewer.cookies JAR_SC=$T/scoped.cookies
+JAR_AD=$T/admin.cookies JAR_SH=$T/share.cookies
 apps() { curl -s --max-time 2 -b "$JAR_OP" "$URL/api/apps"; }
 rd_events() {
     curl -s --max-time 2 -b "$JAR_OP" "$URL/api/alert/smoke" | jq '[.alerts[] | select(.event == "remote-desktop")] | length'
@@ -328,6 +335,95 @@ login() {  # $1 = jar, $2 = operator token
         -d "{\"token\":\"$2\"}" "$URL/api/login"
 }
 
+mcp() {  # $1 = tool, $2 = arguments JSON, $3 = token (optional), rest = curl options
+    curl -s --max-time 10 -H "Authorization: Bearer ${3:-$OP}" -X POST -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+        ${4+"${@:4}"} "$URL/mcp"
+}
+
+rd_search() {  # file, format (apps/json/zip), absent/present, current RustDesk ID
+    python3 -I - "$@" <<'PYSEARCH'
+import sys, zipfile
+path, kind, mode, current = sys.argv[1:]
+fixtures = ["123456789", current, "998877665", "555666777", "987654321",
+            "1122334455", "studio-pc@ad", "rd.example.net", "rustdesk://", "anydesk:"]
+versions = ["1.4.6", "7.0.2", "15.60.3"] if kind == "apps" else []
+if kind == "zip":
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        assert entries, "empty export"
+        bodies = [entry.filename.encode() + b"\n" + archive.read(entry) for entry in entries]
+else:
+    with open(path, "rb") as f:
+        bodies = [f.read()]
+def found(value):
+    return any(value.encode() in body for body in bodies)
+if mode == "present":
+    assert all(found(value) for value in [current, "987654321", "1122334455",
+                                         "studio-pc@ad", "rd.example.net"] + versions)
+else:
+    assert not any(found(value) for value in fixtures + versions)
+PYSEARCH
+}
+
+rd_json() { jq -e "$@" > /dev/null; }
+
+rd_visibility() {  # section, current RustDesk ID
+    local section=$1 current=$2 who jar path code kind today tool args searched
+    today=$(date '+%Y-%m-%d')
+    for who in operator scoped-operator; do
+        jar=$JAR_OP; [ "$who" != scoped-operator ] || jar=$JAR_SC
+        code=$(curl -s --max-time 10 -b "$jar" -o "$T/rd-apps.json" -w '%{http_code}' "$URL/api/apps")
+        check "$section. $who /api/apps: HTTP 200" [ "$code" = 200 ]
+        check "$section. $who /api/apps: smoke is present with its current IDs" \
+            rd_json --arg id "$current" 'any(.[]; .id == "smoke" and
+                any(.remoteDesktop[]; .tool == "rustdesk" and .id == $id) and
+                any(.remoteDesktop[]; .tool == "anydesk" and .id == "987654321") and
+                any(.remoteDesktop[]; .tool == "teamviewer" and .id == "1122334455"))' "$T/rd-apps.json"
+        check "$section. $who whole /api/apps: fixture IDs, alias, server and versions found (positive control)" \
+            rd_search "$T/rd-apps.json" apps present "$current"
+    done
+    for who in viewer share; do
+        jar=$JAR_VW; [ "$who" != share ] || jar=$JAR_SH
+        for path in /api/apps /api/me /api/tenant /api/alert/smoke /api/history/smoke \
+                    /api/log/smoke "/api/log/smoke?date=$today" /api/logdays/smoke \
+                    /api/thumbtimes/smoke '/api/logdownload/smoke?range=all'; do
+            code=$(curl -s --max-time 10 -b "$jar" -o "$T/rd-answer" -w '%{http_code}' "$URL$path")
+            check "$section. $who $path: HTTP 200" [ "$code" = 200 ]
+            kind=json
+            searched="whole $path"
+            if [ "$path" = /api/apps ]; then
+                kind=apps
+                searched="whole $path (including fixture versions)"
+                check "$section. $who /api/apps: smoke has exactly four tool-only entries" \
+                    rd_json '[.[] | select(.id == "smoke")] | length == 1 and
+                        (.[0].remoteDesktop | sort_by(.tool)) ==
+                        (["rustdesk", "anydesk", "teamviewer", "chrome-remote-desktop"] |
+                         map({tool:.}) | sort_by(.tool))' "$T/rd-answer"
+            fi
+            case "$path" in /api/logdownload/*) kind=zip; searched="$path unpacked ZIP entries" ;; esac
+            check "$section. $who $searched: no fixture IDs, alias, server or links" \
+                rd_search "$T/rd-answer" "$kind" absent "$current"
+        done
+    done
+    for tool in list_apps get_events get_health_history tail_logs search_logs; do
+        case "$tool" in
+            list_apps) args='{}' ;;
+            get_events) args='{"app":"smoke","limit":500}' ;;
+            get_health_history) args='{"app":"smoke","entries":60}' ;;
+            tail_logs) args='{"app":"smoke","lines":500}' ;;
+            search_logs) args='{"app":"smoke","query":"","days":7,"limit":500}' ;;
+        esac
+        code=$(mcp "$tool" "$args" "$VW" -o "$T/rd-mcp.json" -w '%{http_code}')
+        check "$section. viewer MCP $tool: HTTP 200" [ "$code" = 200 ]
+        check "$section. viewer MCP $tool: nonempty answer without an error" \
+            rd_json '(has("error") | not) and
+                (.result | .isError != true and (.content | length > 0))' "$T/rd-mcp.json"
+        check "$section. viewer whole MCP $tool reply: no fixture IDs, alias, server or links" \
+            rd_search "$T/rd-mcp.json" json absent "$current"
+    done
+}
+
 # ---------------------------------------------------------------------------
 log "temp dir $T, serve port $PORT, binary $BIN"
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
@@ -352,8 +448,16 @@ records_reply() {
 OP=$("$SBIN" token operator new opa --role operator --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 VW=$("$SBIN" token operator new vw --role viewer --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 SC=$("$SBIN" token operator new narrow --role operator --scope app:smoke --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
+AD=$("$SBIN" token operator new rdadmin --role admin --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1)
 start_serve
 login "$JAR_OP" "$OP"; login "$JAR_VW" "$VW"; login "$JAR_SC" "$SC"
+login "$JAR_AD" "$AD"
+check "a. admin creates a share link" \
+    [ "$(post "$JAR_AD" /api/admin/share/new '{"scope":["app:smoke"]}')" = 200 ]
+SH=$(jq -er '.token | select(type == "string" and startswith("sh-"))' "$T/post.out") || exit 1
+login "$JAR_SH" "$SH"
+check "a. share login sets its own abshare cookie" \
+    awk '$6 == "abshare" && $7 != "" { found = 1 } END { exit !found }' "$JAR_SH"
 
 log "a. detection"
 FLOG=$(ab_log_folder "$T/venue-logs" "$T/app/smokeapp")
@@ -407,6 +511,8 @@ check "a. one unchanged scan summary, with all four tools" \
 
 check "a. the scan summary is on the console only: not in the supervisor log, not on the server" \
     eval 'grep -rqaF "supervisor started" "$DATA" && ! grep -rqaF "remote desktop scan: " "$T/venue-logs" "$DATA"'
+
+rd_visibility a 123456789
 
 log "c. hostile IDs"
 RD_EVENTS=$(rd_events)
@@ -488,15 +594,12 @@ check "c. scan log contains no ID or long digit run" \
     eval '! grep -qE "123456789|987654321|1122334455|998877665|222333444|555666777|9{10}|7{10}" "$S_LOG"'
 
 log "g. IDs stay in the panel"
+rd_visibility g 222333444
 HIST=$(curl -s -b "$JAR_OP" "$URL/api/history/smoke")
 check "g. heartbeat history has entries but no report" \
     eval '[ "$(jq length <<<"$HIST")" -gt 0 ] && ! grep -q -e remoteDesktop -e 222333444 -e 987654321 -e rd.example.net <<<"$HIST"'
 check "g. no heartbeat file holds an ID" \
     eval '! grep -rqa -e remoteDesktop -e 222333444 -e rd.example.net "$DATA"/apps/smoke/heartbeat-* 2>/dev/null && ls "$DATA"/apps/smoke/heartbeat-* > /dev/null 2>&1'
-mcp() {  # $1 = tool, $2 = arguments JSON
-    curl -s -H "Authorization: Bearer $OP" -X POST -H 'Content-Type: application/json' \
-        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$URL/mcp"
-}
 MH=$(mcp get_health_history '{"app":"smoke"}'); ME=$(mcp get_events '{"app":"smoke"}'); ML=$(mcp list_apps '{}')
 check "g. fleet MCP (health history, events, list_apps) answers without IDs" \
     eval 'grep -q "RustDesk ID changed" <<<"$ME" && grep -q fps <<<"$MH" && ! grep -q -e 222333444 -e 123456789 -e 987654321 -e 1122334455 -e rd.example.net <<<"$MH$ME$ML"'
@@ -653,6 +756,34 @@ sleep 5
 check "f. no tool was run" [ "$(ab_count < "$RD_FAKE/calls.log")" = "$CALLS0" ]
 stop_start
 stop_serve
+
+log "i. open mode without operators"
+OPEN_DATA=$T/open-data
+OPEN_URL=http://127.0.0.1:$OPEN_PORT
+OPEN_TOKEN=$("$SBIN" token agent new smoke --data "$OPEN_DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+[ -n "$OPEN_TOKEN" ] || { result FAIL "i. open-mode agent token minted"; exit 1; }
+"$SBIN" serve --open --data "$OPEN_DATA" --port "$OPEN_PORT" --bind 127.0.0.1 > "$T/open-serve.log" 2>&1 &
+OPEN_PID=$!; ab_track_pid "$OPEN_PID"
+open_ready() {
+    kill -0 "$OPEN_PID" 2>/dev/null && curl -sf --max-time 2 -o /dev/null "$OPEN_URL/"
+}
+ab_wait_until 30 open_ready || { result FAIL "i. open server ready"; exit 1; }
+NOW=$(ab_date now ms)
+python3 -I "$(dirname "$0")/abwire.py" frames "$T/open-rec.bin" \
+    '{'"$AB_PROTO_JSON"',"version":"'"$VER"'","spool":"rdopen","from":1,"sentAt":'$NOW'}' \
+    '{"seq":1,"at":'$NOW',"kind":"remote-desktop"}' 'json:[{"tool":"rustdesk","id":"123456789"}]'
+CODE=$(curl -s --max-time 10 -o "$T/open-reply.json" -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer $OPEN_TOKEN" -H 'Content-Type: application/vnd.anchorbolt.frames' \
+    --data-binary @"$T/open-rec.bin" "$OPEN_URL/api/v/smoke/records")
+check "i. open server accepts a remote-desktop record: HTTP 200" [ "$CODE" = 200 ]
+check "i. open server stores the remote-desktop record" rd_json '.ok == true' "$T/open-reply.json"
+CODE=$(curl -s --max-time 10 -o "$T/open-apps.json" -w '%{http_code}' "$OPEN_URL/api/apps")
+check "i. open /api/apps without a cookie: HTTP 200" [ "$CODE" = 200 ]
+check "i. open /api/apps without a cookie shows the RustDesk ID" \
+    rd_json 'any(.[]; .id == "smoke" and .remoteDesktop == [{tool:"rustdesk", id:"123456789"}])' "$T/open-apps.json"
+kill -TERM "$OPEN_PID" 2>/dev/null
+ab_wait_or_fail "$OPEN_PID" 20; wait "$OPEN_PID" 2>/dev/null
+
 echo
 echo "summary:"
 for r in ${RESULTS[@]+"${RESULTS[@]}"}; do echo "  $r"; done

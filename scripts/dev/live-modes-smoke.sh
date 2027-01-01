@@ -415,7 +415,7 @@ set_mode() { view "{\"v\":\"setter\",\"idle\":0,\"mode\":\"$1\"}" > /dev/null; }
 
 # The stream reader: records until the stream ends or <secs> pass.
 cat > "$T/stream.py" <<'PY'
-import http.client, json, struct, sys, time
+import http.client, json, os, struct, sys, time
 port, query, secs = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
 c.request("GET", "/api/live/smoke/stream?" + query)
@@ -430,8 +430,10 @@ try:
         win = h.get("window")
         n += 1
         if progress:
-            with open(progress, "w") as f:
+            # Renamed into place: a reader never finds the file empty.
+            with open(progress + ".tmp", "w") as f:
                 f.write(str(n))
+            os.replace(progress + ".tmp", progress)
 except Exception:
     pass
 print(json.dumps({"status": r.status, "n": n, "opened": t0, "ended": time.time(), "window": win}))
@@ -690,13 +692,17 @@ STOPS=$(grep -c 'live stream stopped' "$T/start.log")
 stream "w=960&v=e1&idle=0" 60 "$T/e1.progress" > "$T/e1.json" &
 SP1=$!; ab_track_pid "$SP1"; WATCH_PIDS+=("$SP1")
 stream_has_frames() { [ "$(cat "$T/e1.progress" 2>/dev/null)" -gt 5 ] 2>/dev/null; }
+E1_READY= E1_STATE="still open" E1_T0=$SECONDS
 DEADLINE=$((SECONDS + 30))
 while [ "$SECONDS" -lt "$DEADLINE" ]; do
-    kill -0 "$SP1" 2>/dev/null || break
-    stream_has_frames && break
+    kill -0 "$SP1" 2>/dev/null || { E1_STATE=ended; break; }
+    stream_has_frames && { E1_READY=1; break; }
     sleep 0.1
 done
-stream_has_frames || { result FAIL "precondition: idle-test stream did not deliver frames within 30 s; see $T/e1.json and $T/start.log"; exit 1; }
+[ -n "$E1_READY" ] || {
+    result FAIL "precondition: idle-test stream $E1_STATE after about $((SECONDS - E1_T0)) s with $(cat "$T/e1.progress" 2>/dev/null || echo 0) frames, more than 5 wanted; see $T/e1.json and $T/start.log"
+    exit 1
+}
 python3 -I - "$PORT" > "$T/e1-view.json" <<'PYVIEW'
 import http.client, json, sys, time
 c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=30)

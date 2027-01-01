@@ -801,7 +801,7 @@ systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
 
 ## 12. Remote desktop の link と description
 
-**Remote desktop。** venue のマシンに RustDesk、AnyDesk、TeamViewer、Chrome Remote Desktop のどれかが入っていれば、`anchorbolt start` が見つけて（起動時と10分ごと）、アプリの詳細ビューに **remote desktop** の欄を出します：ID と **Copy ID**、手元の client を開く button（`rustdesk://<ID>`、`anydesk:<ID>`、Chrome Remote Desktop の page）。TeamViewer は **Copy command** で `TeamViewer -i <ID>` を copy できます。設定は要りません。AnchorBolt は tool に（command があれば tool 自身の command で）ID を聞くだけで、自分では設定を変えず、password は読まず送らず、link には ID しか入れません（聞かれた tool が自分の file に書くかどうかは tool しだいで、RustDesk は `start` を動かす user の `RustDesk.toml`（ID、password、key pair の入った file）に書く事があり、RustDesk を使った事のない user ならその file を作ります。`start` はその file を開きません）。ID が読めない（または形がおかしい）tool は「installed, ID unknown」と出て、link は出ません。理由は `start` の console の `remote desktop scan:` の行に出ます。
+**Remote desktop。** venue のマシンに RustDesk、AnyDesk、TeamViewer、Chrome Remote Desktop のどれかが入っていれば、`anchorbolt start` が見つけて（起動時と10分ごと）、アプリの詳細ビューに **remote desktop** の欄を出します：ID と **Copy ID**、手元の client を開く button（`rustdesk://<ID>`、`anydesk:<ID>`、Chrome Remote Desktop の page）。TeamViewer は Windows、macOS、Linux 用の **Copy command** があり、手元のマシンで貼り付けて実行します（手元の TeamViewer が既定の folder に入っている事が前提です。違う場所なら path を直してください）。設定は要りません。ID、link、command が出るのは operator と admin だけで、viewer と share link には、どの tool が入っているかだけが見えます。AnchorBolt は tool に（command があれば tool 自身の command で）ID を聞くだけで、自分では設定を変えず、password は読まず送らず、link には ID しか入れません（聞かれた tool が自分の file に書くかどうかは tool しだいで、RustDesk は `start` を動かす user の `RustDesk.toml`（ID、password、key pair の入った file）に書く事があり、RustDesk を使った事のない user ならその file を作ります。`start` はその file を開きません）。ID が読めない（または形がおかしい）tool は「installed, ID unknown」と出て、link は出ません。理由は `start` の console の `remote desktop scan:` の行に出ます。
 
 使う前に：
 
@@ -811,4 +811,4 @@ systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
 
 dashboard に ID と link を出したくなければ `anchorbolt-server serve --remote-desktop-links off`（既定は `on`）。
 
-**Description。** アプリの詳細ビューに **description** が、wall には server 全体の1つ（「about this server」）があります。平文で2000文字まで。マシンの場所、venue の連絡先、使っている remote desktop の tool などを書きます。operator と admin が **Edit** で書き換えられ、そのアプリが見える人は全員（viewer と share link を含む）読めるので、**password は書かないでください**。変更は誰が変えたかと一緒に event 一覧に残ります。
+**Description。** アプリの詳細ビューに **description** が、wall には server 全体の1つ（「about this server」）があります。平文で2000文字まで。マシンの場所、venue の連絡先、使っている remote desktop の tool などを書きます。operator と admin が **Edit** で書き換えられ、そのアプリが見える人は全員（viewer と share link を含む）読めるので、**password は書かないでください**。viewer に見せたくない remote desktop の ID も書かないでください。変更は誰が変えたかと一緒に event 一覧に残ります。
