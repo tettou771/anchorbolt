@@ -157,6 +157,35 @@ void clearSelftest(Check& c) {
         expect(result.status == 200 && !result.cleared && !fs::exists(appContentDir(temp.path, empty)) &&
                emptyIngest->files.gen == 0, "empty known app writes nothing");
 
+        auto emptyDir = appContentDir(temp.path, empty);
+        fs::create_directories(emptyDir);
+        auto oversized = plan(initial, "app", at, 1234, {limit + 1}, 0, 0, limit);
+        expect(!oversized.stored && oversized.closes, "oversized first line closes without storing a line");
+        string onlyMarker = dumpSafeRow(reached(oversized, "app", at));
+        expect(fileutil::writeAtomic(emptyDir / name, onlyMarker), "seed marker-only closed day");
+        emptyIngest->cap = oversized.next;
+        emptyIngest->files.sizes[name] = onlyMarker.size();
+        expect(saveLogPos(emptyDir, *emptyIngest, PosSync::Dir), "checkpoint marker-only closed day");
+        result = clearTodaysLog(temp.path, empty, date, "alice");
+        Json emptyRow = jsafe::parse(read(emptyDir / name));
+        expect(result.status == 200 && result.cleared && !result.lines && !result.bytes &&
+               !emptyIngest->cap.day.app.full && !emptyIngest->cap.day.sup.full && !emptyIngest->cap.day.since &&
+               emptyRow.is_object() && emptyRow["cap"]["kind"] == "clear" &&
+               emptyRow["cap"]["cleared"]["lines"] == 0, "clear reopens marker-only day with zero lines");
+        auto emptyEvents = emptyDir / ("alert-" + date + ".jsonl");
+        string emptyEvent = read(emptyEvents);
+        expect(jsafe::parse(emptyEvent).value("event", "") == "log-clear" &&
+               g_apps.at(empty).logs.size() == 1 && g_apps.at(empty).logs.front().cap == emptyRow["cap"],
+               "marker-only clear writes a row and event");
+        auto fitting = plan(emptyIngest->cap, "app", at, 1400, {lastSize}, 0,
+                            emptyIngest->files.sizes[name], limit);
+        expect(fitting.stored == 1 && !fitting.alert, "fitting line can be stored after marker-only clear");
+        auto emptyGen = emptyIngest->files.gen;
+        result = clearTodaysLog(temp.path, empty, date, "alice");
+        expect(result.status == 200 && !result.cleared && !result.lines &&
+               read(emptyDir / name) == dumpSafeRow(emptyRow) && read(emptyEvents) == emptyEvent &&
+               emptyIngest->files.gen == emptyGen, "another marker-only clear changes nothing");
+
         // Step 4 alone, then step 5 alone, using the same writes as the action.
         for (const string stage : {"before", "after", "tiny", "equal"}) {
             auto crashDir = temp.path / stage;
@@ -201,7 +230,8 @@ void clearSelftest(Check& c) {
         expect(preview.lines == 2 && preview.bytes == stored.size(), "preview counts both parts using uncompressed bytes");
         result = clearTodaysLog(temp.path, id, date, "bob");
         expect(result.status == 200 && result.cleared && result.lines == 2 && result.bytes == stored.size() &&
-               !fs::exists(path.string() + ".lz4") && ing->pos == beforePos,
+               !fs::exists(path.string() + ".lz4") && !fs::exists(path.string() + ".lz4.tmpclear") &&
+               ing->pos == beforePos,
                "clear works below cap and removes today's packed part");
         expect(fileutil::writeAtomic(path, small), "seed one small plain row below cap");
         ing->files.sizes[name] = small.size();
@@ -224,6 +254,21 @@ void clearSelftest(Check& c) {
                "failed checkpoint restores cap and deletes nothing");
         fs::remove(dir / "logpos.checkpoint.json");
         expect(saveLogPos(dir, *ing, PosSync::Dir), "repair checkpoint after failure test");
+        // A non-empty directory prevents moving the packed part aside.
+        fs::path packedPath = path.string() + ".lz4", aside = packedPath.string() + ".tmpclear";
+        expect(fileutil::writeAtomic(packedPath, compressed), "seed packed part for failed clears");
+        fs::create_directory(aside);
+        expect(fileutil::writeAtomic(aside / "keep", "collision"), "block packed rename with a non-empty directory");
+        result = clearTodaysLog(temp.path, id, date, "alice");
+        expect(result.status == 500 && !result.cleared && read(path) == oldData && read(packedPath) == compressed &&
+               read(aside / "keep") == "collision" && toJson(ing->cap) == toJson(beforeCap) &&
+               ing->pos == beforePos && ing->files.sizes[name] == oldData.size() && read(events) == oldEvents,
+               "failed packed rename restores cap, keeps both files and writes no event");
+        LogIngest renameFailed;
+        loadLogPos(dir, id, renameFailed);
+        expect(renameFailed.pos == beforePos && toJson(renameFailed.cap) == toJson(beforeCap),
+               "failed packed rename restores durable position copies");
+        fs::remove_all(aside);
         // A deterministic collision fails only the day-file replacement.
         struct TempNames {
             function<uint32_t()> previous = fileutil::detail::tempNameForTest;
@@ -233,8 +278,9 @@ void clearSelftest(Check& c) {
         expect(fileutil::writeAtomic(path.string() + ".tmp12345", "collision"), "seed day temp collision");
         result = clearTodaysLog(temp.path, id, date, "alice");
         expect(result.status == 500 && !result.cleared && read(path) == oldData &&
+               read(packedPath) == compressed && !fs::exists(aside) &&
                toJson(ing->cap) == toJson(beforeCap) && ing->pos == beforePos && read(events) == oldEvents,
-               "failed replacement restores cap and deletes nothing");
+               "failed replacement restores packed name and cap, and deletes nothing");
         LogIngest failed;
         loadLogPos(dir, id, failed);
         expect(failed.pos == beforePos && toJson(failed.cap) == toJson(beforeCap),

@@ -1018,9 +1018,10 @@ an app that is not at its cap. It cannot be undone.
   `POST`. When the server's date has changed meanwhile, the answer is 409 with
   `{"ok": false, "error": "day_changed", "day": <today>}` and nothing is deleted.
 - The `POST` answers `ok`, `day`, `cleared`, `bytes` (the size of the day's
-  file) and `lines` (the venue's lines in it). With no line stored today,
-  `cleared` is false and nothing changes, so the second of two clears at the
-  same moment does nothing.
+  file) and `lines` (the venue's lines in it). With no line stored today
+  and the app not closed, `cleared` is false and nothing changes, so the second
+  of two clears at the same moment does nothing. An app closed by a first line
+  that did not fit has 0 `lines` and is opened again.
 - The new day file starts with a server row (`cap.kind: "clear"`) that says who
   cleared and how much, and a `log-clear` event says the same. The event stays in
   the event file; it does not count on the badge and is notified like other events.
@@ -2930,7 +2931,8 @@ CLI keeps working against the queue file even while serve is down). Note the
 pointer is per-user: run the CLI as the same user as the serve process.
 
 `serve --auto-approve` restores direct execution (e.g. a trusted LAN where the
-20 s wait is not worth it). Each such call is then logged: what, on which app and
+20 s wait is not worth it). With it, an AI client with the operator role can also
+clear today's stored log (`clear_today_log`) with no person in between. Each such call is then logged: what, on which app and
 by whom, without the arguments.
 
 A request made through `/mcp` with operator `bob`'s token cannot be approved by

@@ -446,7 +446,7 @@ LogClear clearTodaysLog(const fs::path& dataDir, const string& id, const string&
     finishLogDay(dir, id, *ing, out.day);
     if (day != out.day) { out.status = 409; out.error = "day_changed"; return out; }
     out = countTodaysLog(dir, out.day);
-    if (out.status != 200 || !out.lines) return out;
+    if (out.status != 200 || (!out.lines && !ing->cap.day.app.full && !ing->cap.day.sup.full)) return out;
 
     string name = "log-" + out.day + ".jsonl";
     fs::path path = dir / name;
@@ -468,17 +468,31 @@ LogClear clearTodaysLog(const fs::path& dataDir, const string& id, const string&
     string data = dumpSafeRow(row);
     if (!saveLogPos(dir, *ing, ing->files.any ? PosSync::File : PosSync::Dir))
         return fail("could not checkpoint log positions before clearing");
-    // A crash here leaves the old file with an open cap; the next batch closes it
-    // again. A crash after the replacement leaves a copy with the size of the old
-    // file: it has the positions and the open cap already, and reading the clear
-    // row back (whole, when the old file was bigger) changes neither.
-    if (!fileutil::writeAtomic(path, data)) return fail("could not clear today's log");
+    // A crash leaves the positions and open cap checkpointed. Before replacement,
+    // remaining plain rows may close the cap again; after it, replaying the clear
+    // row changes neither. A packed part moved aside stays hidden until retention.
+    fs::path packed = path.string() + ".lz4", aside = packed.string() + ".tmpclear";
+    bool hasPacked = fs::exists(packed, ec);
+    if (ec) return fail("could not check today's packed log");
+    if (hasPacked) {
+        fs::rename(packed, aside, ec);
+        if (ec) return fail("could not move today's packed log before clearing");
+    }
+    if (!fileutil::writeAtomic(path, data)) {
+        if (hasPacked) {
+            fs::rename(aside, packed, ec);
+            if (ec) logWarning("anchorbolt") << "could not restore " << packed.string() << " after failed clear";
+        }
+        return fail("could not clear today's log");
+    }
     if (perms != fs::perms::unknown) {
         fs::permissions(path, perms, ec);
         if (ec) logWarning("anchorbolt") << "could not restore permissions on " << path.string();
     }
-    fs::remove(path.string() + ".lz4", ec);
-    if (ec) logWarning("anchorbolt") << "could not remove " << path.string() << ".lz4 after clearing";
+    if (hasPacked) {
+        fs::remove(aside, ec);
+        if (ec) logWarning("anchorbolt") << "could not remove " << aside.string() << " after clearing";
+    }
     ing->files.sizes[name] = data.size();
     if (!saveLogPos(dir, *ing, PosSync::Dir))
         logWarning("anchorbolt") << "could not write " << (dir / "logpos.json").string();

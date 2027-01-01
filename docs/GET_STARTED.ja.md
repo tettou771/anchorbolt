@@ -327,7 +327,7 @@ anchorbolt-server approvals approve 3f      # id は一意なプレフィック�
 anchorbolt-server approvals deny            # pending が1件だけなら id は省略可能
 ```
 
-`--data` は不要です——CLI が実行中の serve のデータディレクトリを自分で見つけます。pending のエントリは `--approval-ttl`（デフォルト 900 秒）を過ぎると失効します。待ち時間が割に合わない信頼できる LAN では、`serve --auto-approve` で従来の直接実行に戻せます。
+`--data` は不要です——CLI が実行中の serve のデータディレクトリを自分で見つけます。pending のエントリは `--approval-ttl`（デフォルト 900 秒）を過ぎると失効します。待ち時間が割に合わない信頼できる LAN では、`serve --auto-approve` で従来の直接実行に戻せます。その場合、operator の role を持つ AI クライアントは、app の restart や今日保存した log の clear を、人を挟まずに実行できます。
 
 ---
 

@@ -613,7 +613,8 @@ anchorbolt-server approvals deny            # id optional when only one is pendi
 No `--data` needed — the CLI finds the running serve's data directory by
 itself. A pending entry expires after `--approval-ttl` (default 900 s). On a
 trusted LAN where the wait isn't worth it, `serve --auto-approve` restores
-direct execution.
+direct execution; an AI client with the operator role can then restart an app or
+clear its stored log of today with no person in between.
 
 ---
 

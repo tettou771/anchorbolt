@@ -113,6 +113,8 @@ static void printHelp(bool verbose) {
         "                     queue for human approval - dashboard Approvals badge, or here:\n"
         "                     'anchorbolt-server approvals list|approve [id]|deny [id]'\n"
         "                     (unique id prefixes ok; id optional when one pending).\n"
+        "                     With it an AI client with the operator role can also clear\n"
+        "                     an app's log stored today with no person in between.\n"
         "  --approval-ttl <sec>  pending approvals expire after this (default 900)\n"
         "  --offline-after <sec> silence from the venue before an app counts as\n"
         "                     offline - fires the offline notification AND turns the\n"
