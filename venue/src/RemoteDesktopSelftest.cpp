@@ -161,6 +161,12 @@ int cmdSelftest(const vector<string>&) {
         }
     }
     expect("noIdReason empty", noIdReason(ok, "") == "no output");
+    const string capped(kRunOutputCap, '7');
+    expect("noIdReason output at the cap", noIdReason(ok, capped) == "more output than expected" &&
+           noIdReason({RunResult::TimedOut, 0}, capped) == "more output than expected");
+    expect("noIdReason output below the cap", noIdReason(ok, capped.substr(1)) == "no valid ID in its output" &&
+           noIdReason({RunResult::TimedOut, 0}, capped.substr(1)) == "timed out");
+    expect("noIdReason failed run at the cap", noIdReason({RunResult::Exited, 1}, capped) == "exit status 1");
     expect("noIdReason blank", noIdReason(ok, "\n \t\r\n") == "no output");
     expect("scanSummary mixed", scanSummary({
                {kRustDesk, true, true, "ignored"}, {kAnyDesk, false, false, "ignored"},

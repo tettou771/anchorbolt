@@ -4,6 +4,7 @@
 // a registry value to an ID (sanitize() then checks its pattern), and the line
 // start logs about a scan. Checked by `anchorbolt remote-desktop-selftest`.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -13,6 +14,8 @@ namespace rdesk {
 std::string trim(std::string s);
 std::string firstLine(const std::string& out);
 std::string stripAnsi(const std::string& s);
+
+constexpr std::size_t kRunOutputCap = 16 * 1024;   // bytes kept from a command's stdout
 
 // How one command of a tool ended.
 struct RunResult {

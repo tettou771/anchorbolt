@@ -91,6 +91,10 @@ string teamViewerRegistryId(unsigned long type, uint32_t value) {
 }
 
 string noIdReason(const RunResult& result, const string& out) {
+    // Reading stopped at the cap. The tool then ends well or blocks until the
+    // timeout, depending on how much the pipe holds: the same reason for both.
+    if (out.size() >= kRunOutputCap && (result.ok() || result.kind == RunResult::TimedOut))
+        return "more output than expected";
     switch (result.kind) {
     case RunResult::TimedOut: return "timed out";
     case RunResult::Signaled: return "ended by signal " + to_string(result.code);

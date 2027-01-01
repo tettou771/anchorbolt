@@ -47,7 +47,6 @@ namespace rdesk {
 namespace {
 
 constexpr int kRunTimeoutMs = 5000;        // per command
-constexpr size_t kRunOutputCap = 16 * 1024; // bytes kept from stdout
 
 // The environment snapshot of the scan running on this thread (set by scan()).
 thread_local const Env* t_env = nullptr;

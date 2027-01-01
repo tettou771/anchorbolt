@@ -148,7 +148,8 @@ cat > "$R/usr/bin/rustdesk" <<EOF
 $fake_head
 case "\$*" in
   --get-id)  mkdir -p get-id && echo log > get-id/rustdesk_rfake.log; pwd >> "\$RD_FAKE/cwd.log"
-             cat "\$RD_FAKE/rustdesk.id" ;;
+             cat "\$RD_FAKE/rustdesk.id" || exit 1
+             [ ! -e "\$RD_FAKE/hang" ] || exec sleep 30 ;;
   --version) echo 1.4.6 ;;
   *) exit 3 ;;
 esac
@@ -429,9 +430,16 @@ SCAN_TARGET=$(( $(scan_count) + 2 ))
 require_scans "$SCAN_TARGET"
 check "c. a 100 KB answer -> ID unknown, start still running" \
     eval 'wait_rd rustdesk "has(\"id\") | not" && kill -0 $START_PID'
-# The output cap stops reading; 100 KB fills the pipe and the child times out.
-check "c. 100 KB scan explains the timeout" ab_wait_until 30 scan_reason "timed out"
+# Whether the tool ends or blocks on the full pipe depends on the pipe's size
+# and the cat installed; the reason is the same.
+check "c. 100 KB scan explains the output cap" ab_wait_until 30 scan_reason "more output than expected"
+# A tool that answers but never ends: killed at the timeout, its answer dropped.
+touch "$RD_FAKE/hang"
+echo 222333444 > "$RD_FAKE/rustdesk.id"
+check "c. a tool that never ends: the scan explains the timeout" ab_wait_until 30 scan_reason "timed out"
+check "c. a tool that never ends -> ID unknown" wait_rd rustdesk 'has("id") | not'
 rm "$RD_FAKE/rustdesk.id"
+rm "$RD_FAKE/hang"
 check "c. missing ID file explains the failed cat" ab_wait_until 30 scan_reason "exit status 1"
 echo 'bad alias"><b>x</b>@ad' > "$RD_FAKE/anydesk.alias"
 echo '1 2' > "$RD_FAKE/anydesk.id"

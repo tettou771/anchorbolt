@@ -919,7 +919,7 @@ void tcApp::setup() {
 
 venue のマシンに remote desktop の tool がすでに入っていれば、アプリの詳細ビューにその ID を copy の button と、operator の手元の client を開く link つきで出します。AnchorBolt は remote desktop の server を持たず、自分では何にも接続しません。**検知して link を出すだけ**です。全部のプランで使えます。
 
-**検知（`start`）。** server が求めたときだけ動きます：serve は link を出している間（`--remote-desktop-links on`）、control の返事に `"want": {"remoteDesktop": true}` を入れます。link を off にした serve は求めないので、ID を受け取る事はなく、venue でも何も実行しません。`--no-disk` でも動きません（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。求められている間、専用の thread がすぐと10分ごとに調べます。監視のループや live view とは別で、main thread で取った環境変数の写しを使い、start の終了時に join します（実行中の tool は kill）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します（Windows は job object、POSIX は専用の process group に入れるので、timeout で tool が起こした物も終わる）。timeout は5秒、出力は16 KB までしか読まず、それ以上書く tool は詰まって timeout で kill されます。start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`、大文字小文字を問わない）は環境変数から外して渡します。
+**検知（`start`）。** server が求めたときだけ動きます：serve は link を出している間（`--remote-desktop-links on`）、control の返事に `"want": {"remoteDesktop": true}` を入れます。link を off にした serve は求めないので、ID を受け取る事はなく、venue でも何も実行しません。`--no-disk` でも動きません（tool は自分の log を書くため。RustDesk は `--get-id` のたびに書く）。求められている間、専用の thread がすぐと10分ごとに調べます。監視のループや live view とは別で、main thread で取った環境変数の写しを使い、start の終了時に join します（実行中の tool は kill）。tool は OS ごとの決まった install 先を見てから `PATH` を探し、shell を通さずに直接実行します（Windows は job object、POSIX は専用の process group に入れるので、timeout で tool が起こした物も終わる）。timeout は5秒、出力は16 KB までしか読みません（いっぱいの pipe で止まった tool は timeout で kill）。start 自身の秘密（`ANCHORBOLT_*`、`TRUSSC_MCP_TOKEN`、大文字小文字を問わない）は環境変数から外して渡します。
 
 | tool | 入っているかの判断 | ID の読み方 | 一緒に読む物 |
 |---|---|---|---|
@@ -936,7 +936,7 @@ TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は
 remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
 ```
 
-理由は command の exit status、`timed out`、`no output`、`no valid ID in its output`、`not executable by this user` などです。ID、tool の出力、path は書きません。出るのは console だけで（systemd の user unit が `start` を動かしているなら journal）、supervisor log には書かないので、server には送りません。ID が別の ID に変わっただけなら行は増えません（serve が event に残します。下の「ID が出る場所」）。答えの読み取りは `anchorbolt remote-desktop-selftest`（help には出ない）で確かめます。
+理由は command の exit status、`timed out`、`no output`、`no valid ID in its output`、`more output than expected`（16 KB を超えた）、`not executable by this user` などです。ID、tool の出力、path は書きません。出るのは console だけで（systemd の user unit が `start` を動かしているなら journal）、supervisor log には書かないので、server には送りません。ID が別の ID に変わっただけなら行は増えません（serve が event に残します。下の「ID が出る場所」）。答えの読み取りは `anchorbolt remote-desktop-selftest`（help には出ない）で確かめます。
 
 **しない事。** `start` 自身は tool の設定を変えません。tool 自身の command で ID と version を聞くだけで、`--get-id`、`--get-alias`、`--version`、`info` 以外の引数で tool を実行しない。聞かれた tool が自分の file に書くかどうかは tool の動作です：RustDesk の `--get-id` は、実行した user の `RustDesk.toml`（ID、salt、password、key pair の入った file）に書く事があり、RustDesk を使った事のない user（`start` だけを動かす専用の user など）ならその file を作ります。秘密の入った file（RustDesk の `RustDesk.toml`、AnyDesk の `service.conf` / `system.conf`、TeamViewer の `global.conf`、Chrome Remote Desktop の host の設定）を `start` が開く事はない。`RustDesk2.toml` からは上の2つの key だけを取り、他の行は捨てます。server は、これらの tool の password、key、token を受け取らず、持ちません。
 

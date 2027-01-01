@@ -2899,8 +2899,9 @@ the environment taken on the main thread, and start joins it on exit (a
 running tool is killed). Each tool is looked for at its known install paths
 for the OS, then on `PATH`; it is run directly (no shell; on Windows in a job
 object, on POSIX in its own process group, so a timeout also ends what it
-started), with a 5 s timeout, and at most 16 KB of its output read — a tool
-that writes more blocks and is killed at the timeout. Its working directory
+started), with a 5 s timeout, and at most 16 KB of its output read — of a tool
+that writes more the rest is not read (if it blocks on the full pipe, the
+timeout kills it). Its working directory
 is a private temp dir, `<state dir>/<id>/tmp/rd-scan-<pid>`, made for each
 scan and removed after it with whatever the tools left there, never start's
 own cwd: RustDesk's `--get-id` on Windows writes `get-id\rustdesk_r*.log`
@@ -2926,12 +2927,13 @@ remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but it
 ```
 
 The reason is the command's exit status, `timed out`, `no output`, `no valid ID
-in its output`, `not executable by this user` or the like; the line never has
-an ID, a tool's output or a path. It is on the console only (the journal when
-the systemd user unit runs `start`), not in the supervisor log, so it is not
-sent to the server. An ID that changes to another one is not a new line (serve
-records that as an event, below). `anchorbolt remote-desktop-selftest` (not in
-the help) checks how the answers are read.
+in its output`, `more output than expected` (past the 16 KB), `not executable
+by this user` or the like; the line never has an ID, a tool's output or a path.
+It is on the console only (the journal when the systemd user unit runs
+`start`), not in the supervisor log, so it is not sent to the server. An ID
+that changes to another one is not a new line (serve records that as an event,
+below). `anchorbolt remote-desktop-selftest` (not in the help) checks how the
+answers are read.
 
 **What it never does.** It changes no setting of a tool itself: it only asks
 each tool for its ID and version with the tool's own command, and never runs
