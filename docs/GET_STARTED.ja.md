@@ -24,7 +24,7 @@
 > `venue/bin/anchorbolt.app/Contents/MacOS/anchorbolt` と
 > `server/bin/anchorbolt-server.app/Contents/MacOS/anchorbolt-server` を実行してください。
 > ユーザーごとの state とログは `~/Library/Logs/anchorbolt` に置かれます。macOS では
-> `XDG_STATE_HOME` は使いません。`reboot` と `autostart` は未対応です（venue は
+> `XDG_STATE_HOME` は使いません。`reboot` と `setup-autostart` は未対応です（venue は
 > `caps.reboot` を false として報告し、reboot を拒否します）。Apple の libc++ に
 > time-zone database がないため、macOS ビルドでは scheduled hours も使えません。
 
@@ -256,7 +256,7 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 
 > リモートアップデートはデフォルトで operator に許可されています——詳細ビューの **Update** ボタンが、venue のマシン上で `git pull` ＋リビルドを実行します。ビルドする物があれば、ビルドの間はアプリを止め、終わるとまた起動します。ビルドが失敗した時は前のバイナリで起動します。絶対に遠隔更新されたくないアプリは `--deny-update` でオプトアウトします。
 >
-> **Reboot machine** は venue のマシンそのものを再起動します（Linux：`systemctl reboot`。Windows：`shutdown /r /f /t 0`。macOS は対応していません）。アプリが `--deny-reboot` か `--monitor-only`（後述）で起動されていなければ、頼まれたとおりに実行します。先にアプリを止めてからマシンを再起動します。Windows ではリブートは強制で、そのマシンの他のプログラムは保存せずに閉じられます。再起動コマンドが失敗したら失敗内容を表示してアプリを起動し直します。**再起動の後にアプリがまた動くかどうかは、そのマシンがアプリをどう起動するように設定したかで決まります。** `anchorbolt autostart on` は1つの方法で、そのユーザーのデスクトップへのログインが要り、誰もいないなら自動ログインも要ります（ステップ11）。`start` を動かすユーザーに再起動をシステムが許す事も必要です：マシンのデスクトップにログインしていればできますが、SSH のログインやサービスからはふつうできません。
+> **Reboot machine** は venue のマシンそのものを再起動します（Linux：`systemctl reboot`。Windows：`shutdown /r /f /t 0`。macOS は対応していません）。アプリが `--deny-reboot` か `--monitor-only`（後述）で起動されていなければ、頼まれたとおりに実行します。先にアプリを止めてからマシンを再起動します。Windows ではリブートは強制で、そのマシンの他のプログラムは保存せずに閉じられます。再起動コマンドが失敗したら失敗内容を表示してアプリを起動し直します。**再起動の後にアプリがまた動くかどうかは、そのマシンがアプリをどう起動するように設定したかで決まります。** `anchorbolt setup-autostart` は1つの方法で、そのユーザーのデスクトップへのログインが要り、誰もいないなら自動ログインも要ります（ステップ11）。`start` を動かすユーザーに再起動をシステムが許す事も必要です：マシンのデスクトップにログインしていればできますが、SSH のログインやサービスからはふつうできません。
 >
 > venue 側はリモートの **Restart** を60秒に1回までしか受け付けません。ダブルクリックしてもアプリの再起動は1回です。クラッシュやハングによる自前の再起動は制限されません。
 >
@@ -278,7 +278,7 @@ live の bar の **Speed / Balanced / Detail** で、回線が遅い時に何を
 >
 > 1台のマシンに複数のアプリがある時は、全部のアプリに設定してください。1つのアプリで断っても、別のアプリの `start`（別のフリートサーバーにつながっている事もあります）を通してリブートが届き、全部のアプリが一緒に再起動します。または、OS の側でそのユーザーから再起動の権限を外してください。
 >
-> `anchorbolt autostart` のエントリが引き継ぐのはファイルの設定だけです（`autostart on -p` に渡したフォルダの物。バイナリを渡したなら、それがあるフォルダか、それが `bin` なら1つ上のフォルダの物）。今効いている設定がそこに無ければ、`start` が起動するたびに、書くキーを添えて知らせます。前回より断る物が減った `start` は、それをログとダッシュボードのイベント一覧で知らせます。どちらも知らせるだけで、これを理由に何かを断る事はありません。
+> `anchorbolt setup-autostart` が書いたエントリが引き継ぐのはファイルの設定だけです（`-p` に渡したフォルダの物。バイナリを渡したなら、それがあるフォルダか、それが `bin` なら1つ上のフォルダの物）。今効いている設定がそこに無ければ、`start` が起動するたびに、書くキーを添えて知らせます。前回より断る物が減った `start` は、それをログとダッシュボードのイベント一覧で知らせます。どちらも知らせるだけで、これを理由に何かを断る事はありません。
 >
 > ヘルス、ログ、グラフ、サムネイル、ライブの画像はそのまま動きます（画像は `--no-screenshots`、ステップ2）。ダッシュボードは venue が断る操作のボタンを出しません。`start` は、何を断るかと、それを決めているオプションやキーをログに書きます。
 >
@@ -350,9 +350,9 @@ anchorbolt-server approvals deny            # pending が1件だけなら id は
 
 `-p` がある時は、そのフォルダの `anchorbolt.json` だけを見ます。`start` を実行したディレクトリにある物は読みません（警告に名前が出ます）。別の場所のファイルを使うには `--config <file>` で渡してください。どれを読んだかは `config loaded: ...` の行に出ます（[どの設定ファイルを読むか](ARCHITECTURE.ja.md#2つのバイナリ1つのコードベース)）。
 
-ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<binary>-<hash>/logs/`、Linux では `$XDG_STATE_HOME/anchorbolt/<binary>-<hash>/logs/`、Windows では `%LOCALAPPDATA%\anchorbolt\<binary>-<hash>\logs\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`--log-dir <dir>`（設定では `"log": {"dir": "..."}`）を渡すと `<dir>/<binary>-<hash>/logs/` に出力されるので、1つのディレクトリを複数のアプリで使えます。別の token か server で起動すると folder は `logs-2/`、フリートサーバーを使わない時は `logs-local/` で、起動のたびに `supervising …` の行に path が出ます（[log folder](ARCHITECTURE.ja.md#log-folders)）。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt autostart on` がそのユニットを書いてくれます（ステップ11）。
+ログはデフォルトでプラットフォーム慣例の場所に出力されます（macOS では `~/Library/Logs/anchorbolt/<binary>-<hash>/logs/`、Linux では `$XDG_STATE_HOME/anchorbolt/<binary>-<hash>/logs/`、Windows では `%LOCALAPPDATA%\anchorbolt\<binary>-<hash>\logs\`）——これは launchd/systemd 下で作業ディレクトリが `/` になっても問題ありません。`--log-dir <dir>`（設定では `"log": {"dir": "..."}`）を渡すと `<dir>/<binary>-<hash>/logs/` に出力されるので、1つのディレクトリを複数のアプリで使えます。別の token か server で起動すると folder は `logs-2/`、フリートサーバーを使わない時は `logs-local/` で、起動のたびに `supervising …` の行に path が出ます（[log folder](ARCHITECTURE.ja.md#log-folders)）。`anchorbolt start` を launchd の plist か systemd のユニットで包めば完成です。AnchorBolt がアプリの面倒を見て、launchd/systemd が AnchorBolt の面倒を見ます。Linux のデスクトップなら、`anchorbolt setup-autostart` がそのユニットを書いてくれます（ステップ11）。
 
-Windows にはまだ `autostart` がありません。タスク スケジューラから `anchorbolt start` を起動する場合は、新しいタスクの既定の設定を 3 つ外してください。外さないと、何も問題が無いのにタスクが（そしてアプリも）終わらされます（`stop … asked to close` イベントとして残ります）：*Conditions → Stop if the computer switches to battery power*（USB でつないだ UPS はバッテリとして見えるので、停電した瞬間に終わり、電源が戻っても起動し直されません）、*Conditions → Start the task only if the computer is on AC power*（バッテリ電源でサインインすると起動されません）、*Settings → Stop the task if it runs longer than*（3 days）。表記は英語版 Windows のもので、日本語版では同じ位置にある同じ意味の項目です。始まった後で取り消したシャットダウンでも venue は止まったままになるので、起動し直してください。シャットダウンのとき各プラットフォームがスーパーバイザーに何を伝えるか、休止状態や強制シャットダウンが dashboard でどう見えるかは [アーキテクチャ](ARCHITECTURE.ja.md#プラットフォームごとのシャットダウン) を見てください。
+Windows にはまだ `setup-autostart` がありません。タスク スケジューラから `anchorbolt start` を起動する場合は、新しいタスクの既定の設定を 3 つ外してください。外さないと、何も問題が無いのにタスクが（そしてアプリも）終わらされます（`stop … asked to close` イベントとして残ります）：*Conditions → Stop if the computer switches to battery power*（USB でつないだ UPS はバッテリとして見えるので、停電した瞬間に終わり、電源が戻っても起動し直されません）、*Conditions → Start the task only if the computer is on AC power*（バッテリ電源でサインインすると起動されません）、*Settings → Stop the task if it runs longer than*（3 days）。表記は英語版 Windows のもので、日本語版では同じ位置にある同じ意味の項目です。始まった後で取り消したシャットダウンでも venue は止まったままになるので、起動し直してください。シャットダウンのとき各プラットフォームがスーパーバイザーに何を伝えるか、休止状態や強制シャットダウンが dashboard でどう見えるかは [アーキテクチャ](ARCHITECTURE.ja.md#プラットフォームごとのシャットダウン) を見てください。
 
 ### serve を専用のシステムユーザーで動かす（systemd）
 
@@ -657,7 +657,7 @@ Windows では、古い AnchorBolt が作ったクローンで、`git status` �
 **最後に2つの質問。** ビルドの後、`deploy` は次の2つを聞きます：
 
 1. `Set up this Ubuntu machine for exhibition use? [y/n]` — GNOME の Ubuntu の場合のみ。yes なら `anchorbolt kiosk`（後述）を実行します。
-2. `Start this app automatically at login? [y/n]` — その直前に、yes で書き込まれる内容（ユニットファイルのパス、その `ExecStart` と `WorkingDirectory` の行）が表示されます。yes なら `anchorbolt autostart on`（後述）を実行します。
+2. `Start this app automatically at login? [y/n]` — その直前に、yes で書き込まれる内容（ユニットファイルのパス、その `ExecStart` と `WorkingDirectory` の行）が表示されます。yes なら登録します。後から見る・変える・削除するのは `anchorbolt setup-autostart`（後述）です。
 
 どちらにもデフォルトはありません：Enter だけでは同じ質問がもう一度出ます。`--kiosk` / `--no-kiosk`（`--kiosk` は自動ログイン以外の全項目を聞かずに適用）と `--autostart` / `--no-autostart` で先に答えておくこともできます。ターミナルが無く、これらのフラグも無い場合、`deploy` は何も聞かず、何も変えず、後で実行するコマンドを表示します。どちらのコマンドも、いつでも単独で使えます。
 
@@ -678,19 +678,35 @@ someone/tcxSomething@v1.2.0
 cd myApp && anchorbolt start --server https://ops.example.com --pair 483201
 ```
 
-**ログイン時に起動する：`anchorbolt autostart`。**
+**ログイン時に起動する：`anchorbolt setup-autostart`。**
 
 ```bash
-anchorbolt autostart on -p myApp       # 登録
-anchorbolt autostart status -p myApp   # 登録内容と動いているかを表示
-anchorbolt autostart off -p myApp      # 削除
+anchorbolt setup-autostart -p myApp          # 状態を表示して、何をするか聞く
+anchorbolt setup-autostart status -p myApp   # 状態を表示するだけ
 ```
 
-`-p` は `start -p` と同じものを受け付けます（デフォルトはカレントディレクトリ）。`on` はまず書き込む内容——ファイルのパス、コマンドライン、作業ディレクトリ——を表示し、このユーザーがデスクトップにログインしたときに `anchorbolt start -p <app>` が動くよう登録します。サーバーの URL とトークンは手動でペアリングしたときに保存された ID から取られるので、先にペアリングしておきます。`on` はその場では**何も起動しません**：今回は手で起動してください。同じアプリに対する2つ目の `anchorbolt start` は起動を拒否する（終了ステータス 3）ので、ログイン時のエントリが手で起動したものと二重になることはありません。
+`-p` は `start -p` と同じものを受け付けます（デフォルトはカレントディレクトリ）。まず、このアプリの登録——ファイル、コマンドライン、作業ディレクトリ、`start` が読む config、動いているか——を表示し、何をするかを聞きます：登録、削除、ファイルの表示、終了。登録なら起動の方法を聞き、書き込むファイルの中身を全部表示します。最後の `[y/n]` に答えるまで、何も書き込みません。最初と最後の質問にはデフォルトが無く、Enter だけでは同じ質問がもう一度出ます。方法の質問は、どれが合うかを判断できる時だけデフォルトがあり、その理由も表示します。
 
-Linux では、エントリは systemd のユーザーユニット（`~/.config/systemd/user/`）で、グラフィカルセッションと一緒に起動し、AnchorBolt がエラーで終了すれば再起動します——たとえばアップデート中でアプリのバイナリが無いとき。最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。`on` は書き込むポリシーを表示します。systemd のユーザーセッションに接続できない場合や `--desktop-file` を付けた場合は、代わりに `~/.config/autostart/` の自動起動エントリになります。root は不要です。他の OS にはまだ対応していません。
+登録するのは、このユーザーがデスクトップにログインしたときの `anchorbolt start -p <app>` です。サーバーの URL とトークンは手動でペアリングしたときに保存された ID から取られるので、先にペアリングしておきます。その場では**何も起動しません**：今回は手で起動してください。同じアプリに対する2つ目の `anchorbolt start` は起動を拒否する（終了ステータス 3）ので、ログイン時のエントリが手で起動したものと二重になることはありません。エントリを削除しても、動いている `start` は止まりません。止めるコマンドを表示します。
 
-このエントリが動くのはログイン時で、電源投入時ではありません。ひとりでに立ち上がってほしいマシンでは、このユーザーの自動ログインも有効にします：`anchorbolt kiosk` の `autologin` 項目（後述）、または *設定 → システム → ユーザー → 自動ログイン*。`on` は `/etc/gdm3/custom.conf` を読んで、すでに有効かどうかを表示します。
+Linux での方法は2つで、どちらも root は不要です。他の OS にはまだ対応していません。
+
+| 方法 | ファイル | デフォルトになる時 |
+|---|---|---|
+| systemd のユーザーユニット | `~/.config/systemd/user/` | デスクトップが `graphical-session.target` に達している |
+| デスクトップの自動起動エントリ | `~/.config/autostart/` | デスクトップのセッションの中なのにその target が active でない（ユニットを書いても起動されない）、または `systemctl --user` が応答しない |
+
+すでに登録してあるアプリでは、今の方法がデフォルトです。デスクトップの無い SSH のログインからは、デスクトップがその target に達するかを判断できないので、デフォルトはありません。
+
+ユニットはグラフィカルセッションと一緒に起動し、AnchorBolt がエラーで終了すれば再起動します——たとえばアップデート中でアプリのバイナリが無いとき。最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。デスクトップの自動起動エントリはログインごとに1回起動するだけで、エラーの後の再起動はありません。
+
+エントリが手で編集されていたり、別の場所の `anchorbolt` を指していたりする時は、違う行ごとに、今の内容と新しく書く内容を並べて表示します。見るのはこのコマンドが書いたエントリだけです：自分で用意した別の起動方法は、探しも変えもしません。
+
+ターミナルが無い時は、状態を表示し、何も書き込まずに終了ステータス 1 で終わります。質問なしで登録するには `anchorbolt deploy <repo-url> --autostart` でデプロイします：ユニットを、`systemctl --user` が応答しない所ではデスクトップのエントリを書きます。
+
+以前のバージョンでは `anchorbolt autostart on|off|status` でした。その名前は今は新しい名前を案内するだけです。それで書いたエントリはそのまま使えます。
+
+このエントリが動くのはログイン時で、電源投入時ではありません。ひとりでに立ち上がってほしいマシンでは、このユーザーの自動ログインも有効にします：`anchorbolt kiosk` の `autologin` 項目（後述）、または *設定 → システム → ユーザー → 自動ログイン*。`setup-autostart` は `/etc/gdm3/custom.conf` を読んで、すでに有効かどうかを表示します。
 
 **デスクトップを展示用に整える：`anchorbolt kiosk`。** すべての項目を、その仕組みと一緒に一覧表示します——キーごとに、スキーマまたはファイル、今の値、変更後の値。例：
 
@@ -730,7 +746,7 @@ Linux では、エントリは systemd のユーザーユニット（`~/.config/
 
 ### レンタルしたマシンを返却する
 
-1. AnchorBolt を止め、自動起動のエントリを削除し（`anchorbolt autostart off -p myApp`。自分で作った systemd のユニットがあればそれも）、アプリのフォルダを削除する。
+1. AnchorBolt を止め、自動起動のエントリを削除し（`anchorbolt setup-autostart -p myApp` で `d`。自分で作った systemd のユニットがあればそれも）、アプリのフォルダを削除する。
 2. `anchorbolt kiosk undo` でデスクトップの設定を元に戻す（`kiosk` で有効にした自動ログインもこれで無効になる。設定画面で有効にした場合は手で無効にする）。
 3. リポジトリの設定から Deploy key を削除する。
 4. ダッシュボード（歯車アイコン →**Apps** タブ → その行の revoke ボタン）、またはサーバー上で `anchorbolt-server token agent revoke <app-id>` を実行して、アプリのトークンを失効させる（ディスクが変更を確認しなかったために終了ステータス 1 で終わったら、もう一度実行する。そこで `no agent token registered for ...` と出れば、失効は済んでいる）。
