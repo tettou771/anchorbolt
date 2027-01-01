@@ -376,10 +376,11 @@ bool replaceRunningBinary(const fs::path& tmp, const fs::path& target, string& r
                           const RollbackRename& rename);
 
 // StartConfig.cpp
+const map<string, bool>& startFlags();
 bool configArgument(const vector<string>& args, fs::path& path);
+bool pathArgument(const vector<string>& args, fs::path& path);
 bool parseArgs(const vector<string>& args, StartOptions& opt);
 bool loadConfig(const fs::path& path, StartOptions& opt);
-fs::path pathArgument(const vector<string>& args);
 bool loadStartConfig(const vector<string>& args, StartOptions& opt);
 fs::path configAppInFolder(const StartOptions& opt);
 string installFolderName(const fs::path& runPath);

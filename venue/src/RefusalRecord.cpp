@@ -72,8 +72,9 @@ void join(string& out, const string& text, const string& sep = ", ") {
 }
 Json readConfig(const fs::path& file, string& error, bool& exists) {
     error_code ec;
-    exists = fs::exists(file, ec);
-    if (ec || (exists && !fs::is_regular_file(file, ec))) {
+    auto status = fs::symlink_status(file, ec);   // a link that leads nowhere is there, too
+    exists = fs::exists(status);
+    if (!fs::status_known(status) || (exists && !fs::is_regular_file(file, ec))) {
         error = "cannot open file";
         return Json::object();
     }
@@ -368,6 +369,13 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         write(file, "{broken");
         expect("broken record", !readRefusalRecord(file).usable());
         error_code ec;
+        fs::create_symlink(temp.path / "nowhere", temp.path / "hanging.json", ec);
+        if (!ec) {
+            string error;
+            bool exists;
+            readConfig(temp.path / "hanging.json", error, exists);
+            expect("plan config link that leads nowhere", exists && error == "cannot open file");
+        } else skip(1, "config links", "no symlinks");
         fs::create_symlink(app, temp.path / "alias", ec);
         if (!ec) expect("same app through symlink", sameApp(app, temp.path / "alias"));
         else skip(2, "record symlinks", "no symlinks");

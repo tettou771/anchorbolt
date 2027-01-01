@@ -111,13 +111,14 @@ vector<AutostartMissing> autostartMissingOptions(const RefusalSettings& settings
     if (app.empty() || refusalConfig(settings).empty()) return missing;
     for (const auto& entry : entries) {
         if (!autostartEntryCoversApp(entry.app, app)) continue;
-        fs::path path = findConfig(entry.app).file;
+        auto choice = findConfig(entry.app);
+        fs::path path = choice.file;
         Json config;
         string invalidReason;
         try {
             error_code ec;
             if (!fs::is_regular_file(path, ec)) {
-                if (fs::exists(path, ec) || ec) invalidReason = "cannot open file";
+                if (choice.found || !choice.error.empty()) invalidReason = "cannot open file";
             } else {
                 string text;
                 invalidReason = readConfigFile(path, text);

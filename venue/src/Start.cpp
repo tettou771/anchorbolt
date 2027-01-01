@@ -325,7 +325,8 @@ static int runStart(const vector<string>& args) {
     // one counts as not set.
     if (envToken && !envToken->empty()) opt.token = *envToken;
     if (!parseArgs(args, opt)) return 1;
-    for (const auto& warning : unreadConfigWarning(opt.runPath, opt.configPath))
+    string unreadInCurrent;
+    for (const auto& warning : unreadConfigWarning(opt.runPath, opt.configPath, &unreadInCurrent))
         configWarning(opt, warning);
     if (string err = proto::testRangeError(); !err.empty()) {
         cerr << "anchorbolt start: " << err << endl;
@@ -768,6 +769,8 @@ static int runStart(const vector<string>& args) {
         } catch (...) {} // Even a logging failure must not stop startup.
     }
     if (push && !logFallbackNote.empty()) push->alert("note", logFallbackNote);
+    // With -p, settings of the current folder may have been meant: on the dashboard, too.
+    if (push && opt.runPathSet && !unreadInCurrent.empty()) push->alert("note", unreadInCurrent);
     try {
         beginRefusalRecord(opt, push.get());
     } catch (...) {

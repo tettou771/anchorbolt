@@ -47,7 +47,8 @@ struct ConfigChoice {
     string error;            // why its folder cannot be looked into
 };
 ConfigChoice findConfig(const filesystem::path& app);
-vector<string> unreadConfigWarning(const filesystem::path& app, const string& loaded);
+// inCurrent gets the line about the file in the current folder, if that one is not read.
+vector<string> unreadConfigWarning(const filesystem::path& app, const string& loaded, string* inCurrent = nullptr);
 string configTemplate();
 int cmdConfigSelftest(const vector<string>& args);
 } // namespace startimpl

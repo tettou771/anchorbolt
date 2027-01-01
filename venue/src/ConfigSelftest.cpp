@@ -112,9 +112,9 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
         r.errors = errors.str();
         return r;
     };
-    auto reads = [&](const vector<string>& args, const fs::path& file) {
+    auto reads = [&](const vector<string>& args, fs::path file) {
         auto r = run(args);
-        return r.ok && r.opt.configPath == file.string();
+        return r.ok && r.opt.configPath == file.make_preferred().string();
     };
     const string name = "anchorbolt.json";
     const fs::path home = root / "home", app = root / "app", other = root / "other", bare = root / "bare";
@@ -131,6 +131,12 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     write(home / name, R"({"denyUpdate":true})");
     r = run(withApp);
     expect("-p folder config wins over the current folder", r.ok && r.opt.denyCall && !r.opt.denyUpdate);
+    string here;
+    unreadConfigWarning(r.opt.runPath, r.opt.configPath, &here);
+    expect("the line about the current folder's config is given apart", here.find((home / name).string() + " is not read") == 0);
+    here.clear();
+    unreadConfigWarning(app, "", &here);
+    expect("the line about another config is not", here.find((app / name).string()) == string::npos);
     expect("the losing config is warned about once", unreadConfigWarning(r.opt.runPath, r.opt.configPath) == vector<string>{
         (home / name).string() + " is not read (config: " + (app / name).string() + "); to use it, pass --config " +
         (home / name).string()});
@@ -269,7 +275,57 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     skipped += 4;   // fs::absolute takes the "." and ".." out there
     cout << "SKIP 4 spelled paths of install folders (POSIX only)" << endl;
 #endif
+    for (const string folder : {"bin", "Bin", "BIN"}) {
+        fs::path project = root / ("case-" + folder);
+        write(project / folder / "x", "fixture");
+        write(project / name, "{}");
+        bool above = folder == "bin";
+#ifdef _WIN32
+        above = true;
+#endif
+        r = run({"-p", (project / folder / "x").string()});
+        expect("the folder above " + folder, r.ok && r.opt.configPath == (above ? (project / name).string() : ""));
+    }
+
     error_code ec;
+    fs::create_symlink(root / "nowhere", root / "probe", ec);
+    if (!ec) {
+        fs::path hanging = root / "hanging", real = root / "real";
+        write(hanging / "bin/hanging", "fixture");
+        fs::create_symlink(root / "nowhere", hanging / name);
+        auto refused = [&](const vector<string>& args, const fs::path& link) {
+            auto got = run(args);
+            return !got.ok && got.errors.find("anchorbolt start: cannot read config " + link.string() + ": ") == 0;
+        };
+        fs::current_path(home);
+        expect("a config link that leads nowhere stops start, -p folder", refused({"-p", hanging.string()}, hanging / name));
+        expect("a config link that leads nowhere stops start, above bin",
+            refused({"-p", (hanging / "bin/hanging").string()}, hanging / name));
+        expect("a config link that leads nowhere stops start, --config",
+            refused({"--config", (hanging / name).string()}, hanging / name));
+        fs::current_path(hanging);
+        expect("a config link that leads nowhere stops start, current folder", refused({}, hanging / name));
+        string here;
+        r = run({"-p", bare.string()});
+        expect("a config link that leads nowhere is named when it is not read", r.ok &&
+            unreadConfigWarning(r.opt.runPath, r.opt.configPath, &here) == vector<string>{(hanging / name).string() +
+                " is not read (config: none); to use it, pass --config " + (hanging / name).string()} && !here.empty());
+        expect("a config link that leads nowhere is named once", unreadConfigWarning(hanging, "").size() == 1);
+        fs::current_path(home);
+        write(real / "bin/real", "fixture");
+        write(real / name, "{}");
+        fs::create_symlink(real / "bin/real", bare / "tool");
+        auto found = unreadConfigWarning(bare / "tool", "");
+        expect("the config above the bin of a linked binary is named", any_of(found.begin(), found.end(),
+            [&](const string& w) { return w.find((real / name).string() + " is not read") == 0; }));
+        fs::remove(bare / "tool");
+        fs::remove_all(hanging);
+    } else {
+        skipped += 7;
+        cout << "SKIP 7 config links (no symlinks)" << endl;
+    }
+    ec.clear();
+    fs::current_path(root);
     fs::create_directory_symlink(root, root / "link", ec);
     if (!ec) {
         keeps("through a symlink", {"-p", "link/app"}, root / "link/app/bin/app");
@@ -978,6 +1034,39 @@ int cmdConfigSelftest(const vector<string>&) {
             expect("config argument " + row.second, !ok && errors.str() == "anchorbolt start: " + row.second + "\n");
             StartOptions invalid;
             expect("parseArgs rejects " + row.second, !parseArgs(row.first, invalid));
+        }
+        // The options read before parseArgs must see the same arguments as parseArgs does:
+        // every option alone, and the forms that decide where an option ends.
+        auto agree = [&](const vector<string>& args) {
+            ostringstream errors;
+            auto* saved = cerr.rdbuf(errors.rdbuf());
+            StartOptions parsed;
+            fs::path path, config;
+            bool early = pathArgument(args, path) && configArgument(args, config), ok = parseArgs(args, parsed);
+            cerr.rdbuf(saved);
+            return early && ok && path == fs::path(parsed.runPath) ? path.string() : "no";
+        };
+        write(temp.path / "1", "fixture-token\n");
+        for (const auto& [flag, value] : startFlags()) {
+            vector<string> args{"-p", "first", flag};
+            if (value) args.push_back(flag == "--token-file" ? (temp.path / "1").string() : "1");
+            args.insert(args.end(), {"-p", "last"});
+            expect("arguments are read alike after " + flag, agree(args) == "last");
+        }
+        expect("arguments are read alike, --path", agree({"-p", "one", "--path", "two"}) == "two");
+        expect("arguments are read alike, separator", agree({"-p", "one", "--", "-p", "two", "-p"}) == "one");
+        expect("arguments are read alike, no -p", agree({"--no-server", "--", "-p", "two"}).empty());
+        expect("arguments are read alike, -p as a value", agree({"-p", "one", "--cwd", "-p"}) == "one" &&
+            agree({"--config", "-p", "-p", "two"}) == "two" && agree({"-p", "--config", "--no-server"}) == "--config");
+        for (const string flag : {"-p", "--path"}) {
+            write(file, "{broken");
+            ostringstream errors;
+            auto* saved = cerr.rdbuf(errors.rdbuf());
+            StartOptions unread, parsed;
+            bool loads = loadStartConfig({"--config", file.string(), flag}, unread), parses = parseArgs({flag}, parsed);
+            cerr.rdbuf(saved);
+            expect(flag + " without a value reads no config", !loads && !parses &&
+                errors.str().find("anchorbolt start: " + flag + " needs a value\n") == 0);
         }
         StartOptions timeout;
         expect("update timeout default", timeout.updateTimeoutSec == 0);

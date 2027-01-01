@@ -8,30 +8,42 @@ using namespace tc;
 
 namespace startimpl {
 
-bool configArgument(const vector<string>& args, fs::path& path) {
+// Every option of start and whether a value follows. parseArgs knows no other, and the
+// options read before it find their way with the same list.
+const map<string, bool>& startFlags() {
+    static const map<string, bool> flags = {
+        {"-p", true}, {"--path", true}, {"--config", true}, {"--cwd", true}, {"--log-dir", true},
+        {"--port", true}, {"--grace", true}, {"--watchdog-timeout", true}, {"--update-timeout", true},
+        {"--log-keep", true}, {"--spool-keep", true}, {"--spool-max-mb", true}, {"--no-disk", false},
+        {"--server", true}, {"--no-server", false}, {"--token", true}, {"--token-file", true},
+        {"--pair", true}, {"--ws-port", true}, {"--ws-url", true}, {"--deny-update", false},
+        {"--deny-reboot", false}, {"--deny-call", false}, {"--deny-restart", false},
+        {"--monitor-only", false}, {"--no-screenshots", false}, {"--mcp-token", false},
+        {"--thumb-interval", true}, {"--thumb-width", true}, {"--thumb-quality", true}};
+    return flags;
+}
+
+// The last value of an option that is needed before parseArgs (empty = not given).
+static bool earlyArgument(const vector<string>& args, const vector<string>& names, fs::path& path) {
     path.clear();
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--") break;
-        if (args[i] != "--config") continue;
+        auto flag = startFlags().find(args[i]);
+        if (flag == startFlags().end() || !flag->second) continue;
+        bool wanted = find(names.begin(), names.end(), args[i]) != names.end();
         if (i + 1 == args.size()) {
-            cerr << "anchorbolt start: --config needs a value" << endl;
+            if (!wanted) break;
+            cerr << "anchorbolt start: " << args[i] << " needs a value" << endl;
             return false;
         }
-        path = args[++i];
+        ++i;
+        if (wanted) path = args[i];
     }
     return true;
 }
 
-// The last -p (empty = none), before parseArgs: it decides where the config is.
-fs::path pathArgument(const vector<string>& args) {
-    fs::path path;
-    for (size_t i = 0; i + 1 < args.size(); ++i) {
-        if (args[i] == "--") break;
-        if (args[i] == "--config") ++i;
-        else if (args[i] == "-p" || args[i] == "--path") path = args[++i];
-    }
-    return path;
-}
+bool configArgument(const vector<string>& args, fs::path& path) { return earlyArgument(args, {"--config"}, path); }
+bool pathArgument(const vector<string>& args, fs::path& path) { return earlyArgument(args, {"-p", "--path"}, path); }
 
 bool parseArgs(const vector<string>& args, StartOptions& opt) {
     fs::path config;
@@ -39,13 +51,19 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
     int configs = 0;
     for (size_t i = 0; i < args.size(); ++i) {
         const string& a = args[i];
+        const auto known = startFlags().find(a);
         auto next = [&](const char* flag) -> optional<string> {
-            if (i + 1 >= args.size()) {
+            if (!known->second || i + 1 >= args.size()) {
                 cerr << "anchorbolt agent: " << flag << " needs a value" << endl;
                 return nullopt;
             }
             return args[++i];
         };
+        if (known == startFlags().end() && a != "--") {
+            cerr << "anchorbolt start: unexpected argument '" << a
+                 << "' (use -p <path> for the app, app arguments go after --)" << endl;
+            return false;
+        }
         if      (a == "--cwd")      { auto v = next("--cwd");      if (!v) return false; opt.cwd = *v; }
         else if (a == "--log-dir")  { auto v = next("--log-dir");  if (!v) return false; opt.logDir = *v; }
         else if (a == "--port")     { auto v = next("--port");     if (!v) return false; opt.port = stoi(*v); opt.portExplicit = true; }
@@ -101,8 +119,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
             break;
         }
         else {
-            cerr << "anchorbolt start: unexpected argument '" << a
-                 << "' (use -p <path> for the app, app arguments go after --)" << endl;
+            cerr << "anchorbolt start: " << a << " is not handled" << endl;   // only in startFlags()
             return false;
         }
     }
@@ -219,10 +236,10 @@ bool loadConfig(const fs::path& given, StartOptions& opt) {
 // Exactly one file is read: --config, else with -p the anchorbolt.json of that folder and
 // no other, else the one in the current folder.
 bool loadStartConfig(const vector<string>& args, StartOptions& opt) {
-    fs::path config;
-    if (!configArgument(args, config)) return false;
+    fs::path config, app;
+    if (!configArgument(args, config) || !pathArgument(args, app)) return false;
     if (!config.empty()) return loadConfig(config, opt);
-    auto choice = findConfig(pathArgument(args));
+    auto choice = findConfig(app);
     if (!choice.error.empty()) {
         cerr << "anchorbolt start: " << choice.error << endl;
         return false;

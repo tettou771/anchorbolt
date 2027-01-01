@@ -86,6 +86,19 @@ string typeName(ConfigType type) {
     }
     return "";
 }
+bool binFolder(const fs::path& folder) {
+    string name = folder.filename().string();
+#ifdef _WIN32
+    for (char& c : name) c = (char)tolower((unsigned char)c);   // as the file system compares
+#endif
+    return name == "bin";
+}
+// A link that leads nowhere is there, too: it cannot be read.
+bool isThere(const fs::path& file, error_code& ec) {
+    auto status = fs::symlink_status(file, ec);
+    if (fs::status_known(status)) ec.clear();
+    return fs::exists(status);
+}
 // The folders whose anchorbolt.json counts for -p, in order: a folder itself; for a binary
 // or a .app the folder it is in, then the one above a "bin". A binary inside a bundle counts
 // as the .app. Only these paths lose "." and "..": the app keeps its spelling, which names
@@ -102,7 +115,7 @@ vector<fs::path> configFolders(const fs::path& app) {
     fs::path contents = folder.parent_path(), bundle = contents.parent_path();
     if (binary && folder.filename() == "MacOS" && contents.filename() == "Contents" && bundle.extension() == ".app")
         folder = bundle.parent_path();
-    if (binary && folder.filename() == "bin") return {folder, folder.parent_path()};
+    if (binary && binFolder(folder)) return {folder, folder.parent_path()};
     return {folder};
 }
 } // namespace
@@ -542,40 +555,47 @@ ConfigChoice findConfig(const fs::path& app) {
     if (ec || folders.empty()) return {{}, false, "cannot tell the current directory"};
     for (const auto& folder : folders) {
         fs::path file = folder / "anchorbolt.json";
-        if (fs::exists(file, ec)) return {file, true, ""};
+        if (isThere(file, ec)) return {file, true, ""};
         if (ec) return {file, false, "cannot look for " + file.string() + ": " + ec.message()};
     }
     return {folders.back() / "anchorbolt.json", false, ""};   // the project, not its bin
 }
 
-vector<string> unreadConfigWarning(const fs::path& app, const string& loaded) {
+vector<string> unreadConfigWarning(const fs::path& app, const string& loaded, string* inCurrent) {
     vector<string> warnings;
     vector<fs::path> seen;
     if (!loaded.empty()) seen.emplace_back(loaded);
+    auto same = [](const fs::path& a, const fs::path& b) {
+        error_code ec;
+        if (fs::equivalent(a, b, ec) && !ec) return true;
+        // Two paths of one link that leads nowhere.
+        return a.filename() == b.filename() && fs::equivalent(a.parent_path(), b.parent_path(), ec) && !ec;
+    };
     // The folder given, the current one, and where the binary itself is.
     vector<string> tried;
     error_code resolveError;
     fs::path binary = resolveApp(app, tried);
     vector<fs::path> folders;
     if (!app.empty()) folders = configFolders(app);
-    folders.push_back(fs::current_path(resolveError));
+    const fs::path current = fs::current_path(resolveError);
+    folders.push_back(current);
     if (!binary.empty()) {
-        folders.push_back(binary.parent_path());
-        folders.push_back(fs::weakly_canonical(binary, resolveError).parent_path());
+        for (const auto& path : {binary, fs::weakly_canonical(binary, resolveError)}) {
+            folders.push_back(path.parent_path());
+            if (path.empty()) continue;
+            for (const auto& folder : configFolders(path)) folders.push_back(folder);
+        }
     }
     for (const auto& folder : folders) {
         if (folder.empty()) continue;
         error_code ec;
         fs::path file = folder / "anchorbolt.json";
-        if (!fs::exists(file, ec) || ec) continue;
-        bool duplicate = any_of(seen.begin(), seen.end(), [&](const fs::path& other) {
-            error_code equivalentError;
-            return fs::equivalent(file, other, equivalentError) && !equivalentError;
-        });
-        if (duplicate) continue;
+        if (!isThere(file, ec)) continue;
+        if (any_of(seen.begin(), seen.end(), [&](const fs::path& other) { return same(file, other); })) continue;
         seen.push_back(file);
         warnings.push_back(file.string() + " is not read (config: " + (loaded.empty() ? "none" : loaded) +
             "); to use it, pass --config " + file.string());
+        if (inCurrent && !current.empty() && same(file, current / "anchorbolt.json")) *inCurrent = warnings.back();
     }
     return warnings;
 }
