@@ -203,6 +203,7 @@ void pruneData(const fs::path& dataDir, const limits::Retention& retention) {
     for (auto& appDir : fs::directory_iterator(contentRoot, ec)) {
         error_code e2;
         if (!appDir.is_directory(e2)) continue;
+        pruneLogCap(appDir.path());
         if (dropDays) {
             // Daily JSONL (heartbeat-YYYY-MM-DD.jsonl / log-... / alert-...,
             // plain or .lz4): compare the date embedded in the name against
