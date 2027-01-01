@@ -375,17 +375,18 @@ static int runStart(const vector<string>& args) {
         }
         return {};
     };
+    // As spelled first: the spelling names the state folder.
     fs::path runPath = resolve(opt.runPath);
+    if (runPath.empty()) {
+        fs::path trimmed = withoutTrailingSeparator(opt.runPath);
+        if (trimmed.string() != opt.runPath) runPath = resolve(trimmed);
+    }
     if (runPath.empty()) {
         if (fs::path app = configAppInFolder(opt); !app.empty()) runPath = resolve(app);
         if (!runPath.empty())
             logNotice("anchorbolt") << "app: " << runPath.string() << " (\"app\" in the config; "
                                     << fs::path(opt.configPath).parent_path().string()
                                     << " has no app of its own name)";
-    }
-    if (runPath.empty()) {   // last: what was found as spelled stays the same app
-        fs::path trimmed = withoutTrailingSeparator(opt.runPath);
-        if (trimmed.string() != opt.runPath) runPath = resolve(trimmed);
     }
     if (runPath.empty()) {
         cerr << "anchorbolt start: no app found. Looked for:" << endl;

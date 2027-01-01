@@ -85,11 +85,11 @@ neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
 
 So `start -p <folder>` has the same settings from wherever it is run. When no app is
 found with a path that ends in a separator (`<folder>/`, `X.app/`), `start` looks again
-without it. An `anchorbolt.json` in the current directory is not read when `-p` is given; `--config` is the way to use it.
-The line `config loaded: ...` names the file, and a file that is there but is not read
-is named in a warning; with `-p`, the line about the one in the current directory is also
-sent as a `note` event, once per start. The current directory of `start` itself stays as
-it is.
+without it, before it uses the `app` of the config. An `anchorbolt.json` in the current
+directory is not read when `-p` is given; `--config` is the way to use it. The line
+`config loaded: ...` names the file, and a file that is there but is not read is named
+in a warning; with `-p`, the line about the one in the current directory is also sent as
+a `note` event, once per start. The current directory of `start` itself stays as it is.
 
 Relative paths in the file (`app`, `cwd`, `log.dir`, `tokenFile`, `urlFile`) count from
 the folder of the file; those on the command line (`--cwd` and `--log-dir` too) from the

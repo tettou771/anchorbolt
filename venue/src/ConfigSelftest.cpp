@@ -302,11 +302,19 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     expect("config app in the -p folder keeps the install folder name",
         installFolderName(resolveApp(configAppInFolder(r.opt), tried)) == inFolder);
     r = run({"-p", (other / "").string()});
-    expect("config app with a trailing separator keeps its priority and install folder name", r.ok &&
-        resolveApp(r.opt.runPath, tried).empty() &&
+    expect("config app with a trailing separator keeps the install folder name", r.ok &&
+        resolveApp(r.opt.runPath, tried).empty() && resolveApp(withoutTrailingSeparator(r.opt.runPath), tried).empty() &&
         installFolderName(resolveApp(configAppInFolder(r.opt), tried)) == inFolder);
     r = run(withApp);
     expect("-p app wins over config app", r.ok && resolveApp(r.opt.runPath, tried) == app / "bin/app");
+    const fs::path both = root / "both";
+    write(both / name, R"({"app":"./bin/player"})");
+    write(both / "bin/player", "fixture");
+    write(both / "bin/both", "fixture");
+    r = run({"-p", (both / "").string()});
+    expect("-p folder with a trailing separator has an app of its own besides the config's", r.ok &&
+        !configAppInFolder(r.opt).empty() && resolveApp(r.opt.runPath, tried).empty() &&
+        resolveApp(withoutTrailingSeparator(r.opt.runPath), tried) == both / "bin/both");
     r = run({"-p", bare.string(), "--config", (other / name).string()});
     expect("config app of another folder is not used for the -p folder", r.ok && configAppInFolder(r.opt).empty());
     r = run({"--config", (other / name).string()});
@@ -327,16 +335,30 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     };
     fs::current_path(root);
     keeps("plain", {"-p", "app"}, root / "app/bin/app");
-    fs::path cached = root / "cached";
-    write(cached / "build-linux/CMakeCache.txt", "TC_APP_OUTPUT_NAME:INTERNAL=player\n");
-    write(cached / "bin/player", "fixture");
-    fs::path cachedSlash = "cached/";
-    keeps("build cache with trailing separator", {"-p", cachedSlash.make_preferred().string()}, root / "cached/bin/player");
+    // With a separator at the end an app is found by the name in the build cache or as the
+    // only .app in bin, not by the folder name. Two separators stay in the spelling.
+    const string cache = "build-linux/CMakeCache.txt", bundle = "bin/N.app/Contents/MacOS/N";
+    write(root / "cached" / cache, "TC_APP_OUTPUT_NAME:INTERNAL=player\n");
+    write(root / "cached/bin/player", "fixture");
+    write(root / "only" / bundle, "fixture");
+    write(root / "mixed/bin/mixed", "fixture");
+    write(root / "mixed" / bundle, "fixture");
+    write(root / "stale" / cache, "TC_APP_OUTPUT_NAME:INTERNAL=gone\n");
+    write(root / "stale/bin/stale", "fixture");
+    write(root / "stale" / bundle, "fixture");
+    for (const auto& [folder, plain, slash] : vector<array<string, 3>>{
+             {"cached", "bin/player", "bin/player"}, {"only", bundle, bundle},
+             {"mixed", "bin/mixed", bundle}, {"stale", "bin/stale", bundle}}) {
+        keeps(folder, {"-p", folder}, root / folder / plain);
+        fs::path spelled = folder + "/";
+        keeps(folder + "/", {"-p", spelled.make_preferred().string()}, root / folder / slash);
 #ifndef _WIN32
-    keeps("build cache with two trailing separators", {"-p", "cached//"}, root / "cached//bin/player");
-#else
-    ++skipped;
-    cout << "SKIP 1 build cache with two trailing separators (POSIX only)" << endl;
+        keeps(folder + "//", {"-p", folder + "//"}, root / (folder + "//") / slash);
+#endif
+    }
+#ifdef _WIN32
+    skipped += 4;
+    cout << "SKIP 4 install folders of a path with two separators at its end (POSIX only)" << endl;
 #endif
     keeps("binary inside a bundle", {"-p", "app/bin/x.app/Contents/MacOS/x"}, root / "app/bin/x.app/Contents/MacOS/x");
 #ifndef _WIN32
