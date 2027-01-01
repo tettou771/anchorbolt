@@ -99,7 +99,7 @@ bool autostartEntryCoversApp(const string& app, const string& runPath) {
     fs::path self = fs::weakly_canonical(runPath, ec);
     if (ec) return false;
     vector<string> tried;
-    fs::path p = resolveApp(app, tried);
+    fs::path p = startResolveApp(app, tried);
     if (p.empty()) return false;
     fs::path resolved = fs::weakly_canonical(p, ec);
     return !ec && resolved == self;
@@ -1147,7 +1147,7 @@ int cmdDenySelftest(const vector<string>&) {
         StartOptions elsewhere;
         expect("elsewhere config", load({{"denyCall", true}}, elsewhere) && parseArgs({}, elsewhere));
         expect("elsewhere is not entry config", !missingRefusalOptions(elsewhere, Json::object()).empty());
-        constexpr int entryChecks = 184;
+        constexpr int entryChecks = 186;
 #ifdef __linux__
         int entryBefore = checks;
         struct ConfigHome {
@@ -1189,6 +1189,12 @@ int cmdDenySelftest(const vector<string>&) {
         projectCall.runPath = (project / "bin/project").string();
         auto projectMissing = autostartMissingOptions(projectCall);
         expect("project directory resolves bin/name", projectMissing.size() == 1 && projectMissing.front().config == project / "anchorbolt.json");
+        fs::path named = temp.path / "named";
+        fs::create_directories(named / "bin");
+        write(named / "bin/player", "fixture");
+        expect("entry of a folder without an app", !autostartEntryCoversApp(named.string(), (named / "bin/player").string()));
+        write(named / "anchorbolt.json", R"({"app":"bin/player"})");
+        expect("entry of a folder whose config names the app", autostartEntryCoversApp(named.string(), (named / "bin/player").string()));
         call.runPath = binary.string();
         expect("missing entry config", autostartMissingOptions(call).size() == 3);
         fs::path entryConfig = appDir / "anchorbolt.json";

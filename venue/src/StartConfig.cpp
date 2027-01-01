@@ -552,7 +552,20 @@ void printConfigTemplate() { cout << configTemplate(); }
 using namespace startimpl;
 
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {
-    return resolveApp(input, tried);
+    fs::path found = resolveApp(input, tried);
+    if (!found.empty()) return found;
+    const auto choice = findConfig(input);
+    string text;
+    if (!choice.found || !readConfigFile(choice.file, text).empty()) return {};
+    const auto config = parseConfig(text);
+    if (!config.error.empty()) return {};
+    StartOptions opt;
+    opt.runPath = input.string();
+    opt.runPathSet = true;
+    opt.configPath = choice.file.string();
+    opt.configApp = jsafe::str(config.json, "app");
+    const fs::path app = configAppInFolder(opt);
+    return app.empty() ? fs::path() : resolveApp(app, tried);
 }
 
 fs::path startIdentityFile(const fs::path& runPath) {
