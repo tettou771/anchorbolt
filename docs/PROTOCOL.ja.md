@@ -505,7 +505,8 @@ server は、保存する log の量を app ごと・1日ごとに制限でき�
 （`serve --max-log-mb-per-day`、[上限](#上限) を参照）。上限を超える batch も
 いつも通り受け取ります：返事は同じ `200`、`pos` は batch 全体の終わりで、venue は
 そこから続け、行を送り直しません。保存するのは入る最後の行までで、その source の
-行は、その日はもう保存しません。返事にその印はありません。server の側で分かります：
+行は、その日はもう保存しません（operator が server でその日の log を clear すると、
+その後の行からまた保存します。位置は変わりません）。返事にその印はありません。server の側で分かります：
 その日の log に残る marker の行（止まった所と、その日の最後の行にある、保存しなかった
 行の合計）、`/api/log/<app>?date=` と `/api/apps` の `notStored`、1日1回の `alert`
 event です。venue の log の file には何もしません。

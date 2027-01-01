@@ -319,7 +319,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 > **ツール呼び出しの行き先。** フリート MCP（`app_call`、`app_list_tools`、`restart_app`、`reboot_machine`）や、ダッシュボードのツールコンソールとリモートコントロールからのツール呼び出しとその結果（スクリーンショットやアプリのステータスを含む）は、平文のままサーバーを通ります。通信路で守っているのは接続の TLS（HTTPS で接続している場合）だけです。サーバーはそれらを届けるまでメモリに置くだけで、ディスクには書きません。承認キューに入った呼び出しは、誰が、どの app の、どのツールを、いつ求めたかと決定が `state/approvals.json` に残ります。引数と結果はメモリにだけ置き、リクエストが終わってから長くて24時間です。信頼できるサーバーでだけ使ってください。
 
-読み取りツールは直接実行されます。**変更を伴う呼び出し**——`restart_app`、`reboot_machine`、および `tc_get_*` 以外への `app_call`——はそうではなく、人間の承認を待つキューに入ります。承認／拒否は、ダッシュボードのヘッダーに現れる黄色い **`approvals N`** カプセルから、あるいはサーバーマシン上で行えます：
+読み取りツールは直接実行されます。**変更を伴う呼び出し**——`restart_app`、`reboot_machine`、`clear_today_log`、および `tc_get_*` 以外への `app_call`——はそうではなく、人間の承認を待つキューに入ります。承認／拒否は、ダッシュボードのヘッダーに現れる黄色い **`approvals N`** カプセルから、あるいはサーバーマシン上で行えます：
 
 ```bash
 anchorbolt-server approvals list
@@ -327,7 +327,7 @@ anchorbolt-server approvals approve 3f      # id は一意なプレフィック�
 anchorbolt-server approvals deny            # pending が1件だけなら id は省略可能
 ```
 
-`--data` は不要です——CLI が実行中の serve のデータディレクトリを自分で見つけます。pending のエントリは `--approval-ttl`（デフォルト 900 秒）を過ぎると失効します。待ち時間が割に合わない信頼できる LAN では、`serve --auto-approve` で従来の直接実行に戻せます。
+`--data` は不要です——CLI が実行中の serve のデータディレクトリを自分で見つけます。pending のエントリは `--approval-ttl`（デフォルト 900 秒）を過ぎると失効します。待ち時間が割に合わない信頼できる LAN では、`serve --auto-approve` で従来の直接実行に戻せます。その場合、operator の role を持つ AI クライアントは、app の restart や今日保存した log の clear を、人を挟まずに実行できます。
 
 ---
 

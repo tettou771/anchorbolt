@@ -60,6 +60,11 @@ void readMarker(State& st, const tc::Json& row, int64_t now);
 tc::Json reached(const Plan& p, const std::string& src, const std::string& at);
 // Marker for a reopening batch that stores at least one line.
 tc::Json again(const Day& day, const std::string& at);
+// Open both sources without forgetting the day's limit or dropped totals.
+void reopen(Day& day);
+// Marker for clearing today's stored rows.
+tc::Json cleared(const Day& day, const std::string& at, const std::string& by,
+                 uint64_t bytes, uint64_t lines);
 // Final dropped-line summary for an ended day.
 tc::Json total(const Day& day);
 // API summary of a day's dropped lines, or null when none were dropped.
@@ -70,6 +75,9 @@ std::string countText(uint64_t n);
 std::string amountText(uint64_t bytes);
 // Human-readable cap, using whole MB when possible.
 std::string limitText(uint64_t bytes);
+// A time zone for a text, from strftime's %Z and %z: "UTC" at offset 0, a name of
+// 3 to 5 capital letters ("JST"; not UTC or GMT, which mean offset 0), else the offset ("UTC+05:30").
+std::string zoneText(const std::string& abbreviation, const std::string& offset);
 
 // `anchorbolt-server log-day-cap-selftest` (not in the help).
 int cmdSelftest(const std::vector<std::string>& args);

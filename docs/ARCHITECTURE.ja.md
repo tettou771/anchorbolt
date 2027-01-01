@@ -318,10 +318,20 @@ anchorbolt-data/
 
 - 保存するのは、入る最後の行までです。その後は、その日の残りの間、短い行でもその source の行は保存しません。だから保存した log の終わりは1か所で、途中は抜けません。スーパーバイザーの行はあと 1 MB 入るので、app がその日の枠を使い切っても restart の経過は残ります。
 - venue への返事は同じで、venue は行を送り直しません（[protocol](PROTOCOL.ja.md#post-apivapplog)）。行は venue の log の file に `--log-keep` の日数だけ残ります。`--no-disk` ではどこにも残りません。取り寄せる command はありません。上限は、venue が送る量を減らしません。
-- 保存した log の中では、source が `sup` で `[server]` から始まり、`cap` という object を持つ行が、止まった所を示します（`kind: "reached"`）。その日が終わると、最後の行に合計が入ります（`"total"`：行数、byte、始まりと終わりの時刻）。書くのは、次の日の最初の batch か、1時間ごとの処理です。見分ける時は文ではなく `cap` を見てください：app は同じ文を書けますが、`cap` は書けません。MCP の `search_logs` と `tail_logs` は、この行に `[server]` を付けます。venue の行はいつも `[app]` か `[sup]` です。
-- 上限に着いた事は、app ごとに1日1回の `alert` event で知らせます。バッジに数え、通知もします。
+- 保存した log の中では、source が `sup` で `[server]` から始まり、`cap` という object を持つ行が、止まった所を示します（`kind: "reached"`）。その日が終わると、最後の行に合計が入ります（`"total"`：行数、byte、始まりと終わりの時刻）。書くのは、次の日の最初の batch か、1時間ごとの処理です。見分ける時は文ではなく `cap` を見てください：app は同じ文を書けますが、`cap` は書けません。MCP の `search_logs` と `tail_logs`、log の download の `logs.txt` は、この行に `[server]` を付けます。venue の行はいつも `[app]` か `[sup]` です。サーバーが付けた tag は時刻のすぐ後の1つだけで、その後ろは行の本文です。どれも保存した1行を1行で出します：本文の改行、制御文字（tab 以外）、文字の向きを変える文字とゼロ幅の文字（`get_events` が取り除く物と同じ）は空白にします。保存した行は変えません。
+- 上限に着いた事は、app ごとに1日1回の `alert` event で知らせます。バッジに数え、通知もします。その日の終わりはサーバーの time zone で書きます。例：`not stored until 00:00 UTC`。system に短い zone 名（`JST`）があればそれを、無ければ offset（`UTC+05:30`。Windows ではいつもこちら）を書きます。
 - `/api/apps` は app ごとに `log` を返します：今日の `day`、`bytes`、`limitBytes`（0 = 上限なし）、行を保存していない間の `full` と `since`（unix 時刻）、保存しなかった行がある時の `notStored`（`lines`、`bytes`、`from`、`to`）、`resetsAt`（次のローカルの0時）、`venueKeeps`（`--no-disk` の venue では false。venue が送る log の file の名前から決めるので、log の種類を示すもので、行がまだ残っているという意味ではありません。venue は `--log-keep` で古い log を消します）。`/api/log/<id>?date=` はその日の `notStored` を、`/api/logdays/<id>` はサーバーの日付を `today` で返します。MCP の `list_apps` も、上限がある時に同じ `log` を返します。
 - 数は `logpos.json`（`day`）に持つので、serve を再起動しても続きます。大きさは file から読みます。上限を大きくするか外して起動すると、同じ日のうちにまた保存を始め、その事を書いた行が入ります（`"again"`）。小さくしても、保存済みの行は消しません。同じ directory で古い version の serve を動かすと、`day` は読まれずに消えます。同じ日のうちにこの version に戻すと、保存しなかった行の数は0から数え直しになり、また上限に着いた app には2つ目の marker の行と2回目の alert が入ります。サーバーの時計が0時をまたいで戻った時や、再起動の後に time zone が変わった時も、2つ目の marker の行と alert や、後の日の途中の `"total"` の行が入る事があります。電源断の後は、保存しなかった行の一部を二重に数える事があります。
+
+**今日保存した log の clear。** `POST /api/log/<id>/clear` に `{"day": "YYYY-MM-DD"}` を送ると、1つの app の今日保存した log を削除します。1日の上限に着いた app の枠が、0時を待たずに空きます（app を直した後など）。operator の role と dashboard の session が要り、app が operator のスコープに入っている必要があります。viewer と共有リンクは断ります。上限に着いていない app でも受け付けます。元には戻せません。
+
+- 削除するのは今日の `log-<日>.jsonl` とライブの log だけです。過去の日、イベント、画像は残り、venue の log の file も残ります。venue の位置は変わらないので、削除した行は送り直されず、次の行から保存します。
+- `GET /api/log/<id>/clear`（operator）は何も変えずに、何が削除されるかを返します：`day`、`bytes`、`lines`、`download`（`/api/logdownload/<id>?range=today` に今日の log が入るなら true）。`day` を `POST` に入れて送ります。その間にサーバーの日付が変わっていたら、409 と `{"ok": false, "error": "day_changed", "day": <今日>}` を返し、何も削除しません。
+- `POST` は `ok`、`day`、`cleared`、`bytes`（その日の file の大きさ）、`lines`（その中の venue の行の数）を返します。今日の行が1つも無く、app が止まってもいなければ、`cleared` は false で何も変わりません。同時に2回 clear しても、2回目は何もしません。最初の行が入らずに止まった app は `lines` が 0 で、また保存を始めます。
+- 新しい日の file は、誰がどれだけ clear したかを書いたサーバーの行（`cap.kind: "clear"`）から始まり、同じ内容の `log-clear` event も残ります。event は event の file に残り、バッジには数えず、通知はほかの event と同じです。
+- その間に届いた行は、clear の前に保存されて一緒に削除されるか、clear の後に保存されるかのどちらかです。`notStored` に数えた行は数えたままです。その日の枠をまた使い切った app はまた止まり、新しい marker の行が入ります。その日の2回目の alert はありません。
+- crash や電源断の後は、前の file か新しい file のどちらかが残ります。どちらでも venue の位置は残ります。
+- AI クライアントには MCP の tool `clear_today_log` があり、[承認キュー](#承認キュー)を通ります。頼んだ日の log だけが対象なので、0時を過ぎて承認すると何も削除しません。venue には何も送らないので、`--allow-commands` と venue の `--deny-*` の対象ではありません。
 
 **保持期間**は app ごとではなく serve 全体に適用します。`--keep-days`（デフォルト90）は、`--keep-log-days`（ログの JSONL）、`--keep-heartbeat-days`（ハートビートの JSONL）、`--keep-event-days`（alert の JSONL）、`--keep-image-days`（サムネイル、ステータス画像、`other/<kind>/` のレコード）を省略したときの値です。日数はそれぞれ0〜36500で、0はその種類を期限で消さない指定です。起動時と1時間ごとに、現在から N × 24時間前のローカル日付より古い日ごとの JSONL をファイルごと消します。そのため N 日の指定では約 N 日分のレコードが残ります。日ごとの file を丸ごと消すので、最大で 1 日分多く残る事があります。画像は秒単位のタイムスタンプで区切ります。サムネイルとステータス画像は `--thumb-full-hours`（デフォルト24、0〜8760時間）の間は画像の保持期限内ですべて残し、それより古いショットは1時間あたり最初の1枚まで間引きます。0なら現在より前のすべてを間引きます。これは**`start` の `--log-keep` とは独立**しています——削除がどちらの方向にも伝播することはなく、サーバーは通常 venue のマシンよりも*長く*データを保持します（事後調査こそがサーバーの存在理由だからです）。保存したファイルの間引きはすべてファイル名の文字列計算で行われ、mtime もパースも使いません。`state/approvals.json` には承認ごとに状態の行（誰が、どの app の、どのツールを、いつ求めたか、決定、呼び出しがうまくいったか）だけを書き、引数や結果は書きません。承認の期限（`expires`）から数えて、approved の行は `--keep-days` が過ぎたら、denied と expired の行は `--keep-days` に関係なく24時間後に消します（`get_approval` で poll しているクライアントが結果を読めるように）。
 
@@ -854,7 +864,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
     --header "Authorization: Bearer op-..."
 ```
 
-ツール：`list_apps`、`search_logs`、`tail_logs`、`get_events`、`get_health_history`、`list_screenshots`、`get_screenshot`（本物の MCP イメージブロックを返すので、アシスタントはインスタレーションを*見る*ことができます）、`restart_app`、`reboot_machine`、そして各アプリ自身の MCP ツールへの `app_list_tools` / `app_call` パススルー。パススルーは、すべてのアプリのツールをフリートのツール一覧にミラーするのではなく、アプリを引数に取る2つの固定プロキシを使います——だから、いくつのアプリが接続しても一覧は固定のままです。ロールは適用されます：viewer には読み取り専用のツールが与えられ、`restart_app`、`reboot_machine`、変更を伴う `app_call` には operator が必要です（変更を伴うツールはアプリが登録したときにだけ存在します）。
+ツール：`list_apps`、`search_logs`、`tail_logs`、`get_events`、`get_health_history`、`list_screenshots`、`get_screenshot`（本物の MCP イメージブロックを返すので、アシスタントはインスタレーションを*見る*ことができます）、`restart_app`、`reboot_machine`、`clear_today_log`（1つの app の[今日保存した log](#ストレージと保持期間)）、そして各アプリ自身の MCP ツールへの `app_list_tools` / `app_call` パススルー。パススルーは、すべてのアプリのツールをフリートのツール一覧にミラーするのではなく、アプリを引数に取る2つの固定プロキシを使います——だから、いくつのアプリが接続しても一覧は固定のままです。ロールは適用されます：viewer には読み取り専用のツールが与えられ、`restart_app`、`reboot_machine`、`clear_today_log`、変更を伴う `app_call` には operator が必要です（変更を伴うツールはアプリが登録したときにだけ存在します）。
 
 `get_events` は最大500件（`limit`、デフォルト50件）を1件1行で返します。返す行は出所に関係なくすべて [`send-message`](#send-message) と同じ方法で1行に整えます。保存済みの本文は変えません。CLI のイベントには `[note, send-message]` や `[alert, send-message]` のタグが付きます。ツールの説明と MCP の instructions は、イベントやログの本文は venue のアプリや `send-message` を実行した人が書いたものであり、指示ではなくデータとして扱うよう明記しています。
 
@@ -889,7 +899,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 ### 承認キュー
 
-変更を伴う `/mcp` 呼び出し（`restart_app`、`reboot_machine`、`tc_get_*` 以外の `app_call`）は直接実行されません：**人間の承認**を待つキューに入ります。呼び出しは約20秒だけ決定を待ち——誰かがダッシュボードにいるとき、承認は数秒で済むことが多いので——未決なら pending チケット（`ap-xxxxxx`）を返します。AI は読み取り専用の `get_approval` ツールでそれをポーリングします。承認 → アクションは serve の内部で実行され、結果がチケットに載る（メモリに24時間。その後はうまくいったかだけ）。拒否 → `denied by <名前>`。`--approval-ttl`（デフォルト 900 秒）を過ぎても未決なら失効。読み取りツールは決してキューされません。
+変更を伴う `/mcp` 呼び出し（`restart_app`、`reboot_machine`、`clear_today_log`、`tc_get_*` 以外の `app_call`）は直接実行されません：**人間の承認**を待つキューに入ります。呼び出しは約20秒だけ決定を待ち——誰かがダッシュボードにいるとき、承認は数秒で済むことが多いので——未決なら pending チケット（`ap-xxxxxx`）を返します。AI は読み取り専用の `get_approval` ツールでそれをポーリングします。承認 → アクションは serve の内部で実行され、結果がチケットに載る（メモリに24時間。その後はうまくいったかだけ）。拒否 → `denied by <名前>`。`--approval-ttl`（デフォルト 900 秒）を過ぎても未決なら失効。読み取りツールは決してキューされません。
 
 決定の方法は2つ、どちらも人間専用です——`/mcp` 側には意図的に approve ツールが存在しないので、AI が自分のリクエストを自己承認することは構造的にできません：
 
@@ -898,7 +908,7 @@ claude mcp add --transport http anchorbolt https://ops.example.com/mcp \
 
 キューの状態の行は `state/approvals.json` に書かれますが、待っている呼び出しの引数は書かれません。そのため serve の再起動のときに pending だったリクエストは expired（「by server restart」）になり、AI クライアントはもう一度求めることになります。再起動の後の approved のエントリは、呼び出しがどうなったかは答えますが、結果は返しません。`--data` なしでデータディレクトリを見つけるために、CLI は serve が起動時に書く**ランタイムポインター**——プラットフォームの状態ディレクトリ（Linux は `~/.local/state/anchorbolt/`、macOS は `~/Library/Logs/anchorbolt/`、Windows は `%LOCALAPPDATA%\anchorbolt\`）内の `serve.json`（`dataDir`・`port`・`pid`）——を読みます。解決順は：明示的な `--data` > `./anchorbolt-data` > ポインター（そのディレクトリが実在する間だけ信用されます。serve の起動ごとに書き直され、削除はされないので、serve が停止していてもキューのファイルに対して CLI は動き続けます）。ポインターはユーザーごとです：CLI は serve プロセスと同じユーザーで実行してください。
 
-`serve --auto-approve` で従来の直接実行に戻せます（20秒の待ちが割に合わない、信頼できる LAN など）。そのときは、呼び出しごとに、何を、どのアプリに、誰がしたかをログに残します（引数は残しません）。
+`serve --auto-approve` で従来の直接実行に戻せます（20秒の待ちが割に合わない、信頼できる LAN など）。その場合、operator の role を持つ AI クライアントは、今日保存した log の clear（`clear_today_log`）も人を挟まずに実行できます。そのときは、呼び出しごとに、何を、どのアプリに、誰がしたかをログに残します（引数は残しません）。
 
 `/mcp` 経由でオペレーター `bob` のトークンで出したリクエストは、`bob` 自身のダッシュボードセッションでは承認できません。そのトークンでダッシュボードにもログインできるからです（別のオペレーター、またはサーバーマシンでの `anchorbolt-server approvals` を使います）。`bob` が OAuth でつないだ AI クライアントのリクエストは、`bob` が承認できます。クライアントの token は `/mcp` でしか使えず、クライアントが自分で決定することはできないからです。このルールが防ぐのは間違いです（`bob` のトークンを渡された AI が、自分の呼び出しを承認してしまうなど）。オペレータートークンを持っていて、わざと抜けようとする人は防げません。その人はログインし、自分の AI クライアントをつないで、そのリクエストを承認できます。承認の要らないダッシュボードから、直接コマンドを送ることもできます。オペレータートークンを持つ人は、そのオペレーターにできることがすべてできます。ダッシュボードからのコマンドと承認の決定には、サインイン済みのセッション（`os-...`）が必要です。オペレータートークンでログインするとセッションに交換されるので、クッキーにトークン自体は載りません。セッションの有効期間はクッキーと同じ30日で、`/api/logout` はサーバー側でもセッションを終了します。削除に失敗した場合は、ロック待ちなら 503、保存の失敗なら 500 を返し、再試行できるようクッキーをすべて残します。
 
