@@ -339,6 +339,9 @@ jqe() { jq -e "$@" > /dev/null; }
 venue() { python3 -I "$T/venue.py" "$URL" "$T" "$DATA" "$@"; }
 apps_log() { curl -s "$URL/api/apps" | jq -c --arg a "$1" '.[] | select(.id == $a) | .log'; }
 cap_alerts() { cat "$DATA/apps/$1"/alert-*.jsonl 2>/dev/null | jq -c 'select(.event == "alert" and (.text | startswith("daily log limit reached")))' | ab_count; }
+alert_until() {  # the time that the alert names
+    cat "$DATA/apps/$1"/alert-*.jsonl | jq -r 'select(.event == "alert") | .text | sub(".* not stored until "; "")'
+}
 one_alert() { [ "$(cap_alerts "$1")" = 1 ]; }
 mint() {  # app ...
     local a
@@ -517,6 +520,7 @@ else
     LATE_PID=$!
     check "6. before midnight: a clear waits for approval" ab_wait_until 10 pending_id late
     LATE=$(pending_id late)
+    check "6. the alert names the time and the zone" test "$(alert_until night)" = "00:00 ABT"
     LOST=$(apps_log night | jq .notStored.lines)
     RESET=$(apps_log night | jq .resetsAt)
     check "6. still $DAY1" test "$(zdate %Y-%m-%d)" = "$DAY1"
@@ -577,6 +581,18 @@ check "7. ...and all of it stored" venue nocap check dropped=0 markers= full=0 l
 check "7. logpos.json has the keys it always had" \
     jqe 'keys == ["app", "gen", "sizes"]' "$DATA/apps/nocap/logpos.json"
 stop_serve TERM
+
+# TZ strings of POSIX: the sign is the other way round; a name in <> is no word.
+for z in "UTC0 UTC" "<+0530>-5:30 UTC+05:30" "<-03>3 UTC-03:00" "XST-9 XST"; do
+    DATA=$T/data-zone-${z##* } SERVE_TZ=${z% *}
+    start_serve "$SBIN" "$CAP"
+    mint zone
+    venue zone send app 12 30 60 || result FAIL "7. past the cap with TZ=$SERVE_TZ is accepted"
+    check "7. with TZ=$SERVE_TZ the alert says 00:00 ${z##* }" \
+        test "$(alert_until zone)" = "00:00 ${z##* }"
+    stop_serve TERM
+done
+SERVE_TZ=
 
 stay_in_one_day
 log "8. a real venue with a flooding app"

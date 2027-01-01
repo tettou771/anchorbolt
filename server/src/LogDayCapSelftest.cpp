@@ -429,6 +429,17 @@ int cmdSelftest(const vector<string>& args) {
     c.expect(amountText(169 * kMiB) == "169.0 MB" && amountText(6758) == "6.6 KB" && amountText(0) == "0.0 KB",
              "amount formatting");
     c.expect(limitText(40 * kMiB) == "40 MB" && limitText(kMiB + kMiB / 2) == "1.5 MB", "limit formatting");
+    const vector<vector<string>> zones = {
+        {"UTC", "+0000", "UTC"}, {"GMT", "+0000", "UTC"}, {"JST", "+0900", "JST"},
+        {"PST", "-0800", "PST"}, {"+09", "+0900", "UTC+09:00"}, {"-03", "-0300", "UTC-03:00"},
+        {"", "+0530", "UTC+05:30"}, {"", "-0330", "UTC-03:30"},
+        {"Tokyo Standard Time", "+0900", "UTC+09:00"}, {"JST", "+09:00", "server time"},
+        {"GMT", "-0000", "UTC"}, {"ABCDE", "+0100", "ABCDE"}, {"ABCDEF", "+0100", "UTC+01:00"},
+        {"Jst", "+0900", "UTC+09:00"}, {"JST", "x0900", "server time"},
+        {"JST", "+09x0", "server time"}, {"JST", "", "server time"}
+    };
+    for (const auto& zone : zones)
+        c.expect(zoneText(zone[0], zone[1]) == zone[2], "zone text: " + zone[0] + " / " + zone[1]);
     auto singular = batch(fresh(), {100});
     c.expect(total(singular.next.day)["text"].get<string>().find("1 line (0.1 KB) was") != string::npos,
              "singular total text");

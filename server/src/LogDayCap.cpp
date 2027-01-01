@@ -104,6 +104,17 @@ string limitText(uint64_t bytes) {
     return bytes % kMiB == 0 ? to_string(bytes / kMiB) + " MB" : amountText(bytes);
 }
 
+string zoneText(const string& abbreviation, const string& offset) {
+    if (offset.size() != 5 || (offset[0] != '+' && offset[0] != '-') ||
+        !all_of(offset.begin() + 1, offset.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return "server time";
+    if (offset.substr(1) == "0000") return "UTC";
+    if (abbreviation.size() >= 3 && abbreviation.size() <= 5 &&
+        all_of(abbreviation.begin(), abbreviation.end(), [](char c) { return c >= 'A' && c <= 'Z'; }))
+        return abbreviation;
+    return "UTC" + offset.substr(0, 3) + ":" + offset.substr(3);
+}
+
 namespace {
 Json droppedJson(const Dropped& d) {
     return {{"full", d.full}, {"lines", d.lines}, {"bytes", d.bytes}, {"from", d.from}, {"to", d.to}};

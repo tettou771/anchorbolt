@@ -2216,7 +2216,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         ingLock.unlock();
         if (plan.alert)
             serveEvent(dataDir, id, "alert", "daily log limit reached (" + logcap::limitText(g_maxLogBytesPerDay) +
-                       "): new log lines are not stored until 00:00 server time", "server");
+                       "): new log lines are not stored until " + logDayEndText(arrival), "server");
     });
 
     // Log lines newer than ?after=<seq> (0 = everything buffered).

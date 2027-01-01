@@ -884,6 +884,7 @@ void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing);
 void copyLogCap(AppState& st, const LogIngest& ing, const string& date);
 void seedLogCaps(const fs::path& dataDir);
 Json logCapJson(const AppState& st, chrono::system_clock::time_point now);
+string logDayEndText(int64_t now);
 void finishLogDay(const fs::path& appDir, const string& id, LogIngest& ing, const string& date);
 void pruneLogCap(const fs::path& appDir);
 void appendLogRing(AppState& st, const vector<Json>& rows);

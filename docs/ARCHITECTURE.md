@@ -979,7 +979,10 @@ new day starts at the server's local midnight.
   text (all but the tab) become spaces, and so do direction marks and zero-width
   characters (the ones `get_events` removes). The stored rows are not changed.
 - One `alert` event per app and day says that the cap was reached; it counts on
-  the badge and is notified.
+  the badge and is notified. It names the end of the day in the server's time
+  zone, for example `not stored until 00:00 UTC`: by the zone's short name
+  (`JST`) where the system has one, else by the offset (`UTC+05:30`; always so
+  on Windows).
 - `/api/apps` has `log` per app: `day`, `bytes` and `limitBytes` (0 = no cap)
   for today, `full` and `since` (unix time) while lines are not being stored,
   `notStored` (`lines`, `bytes`, `from`, `to`) once some were not, `resetsAt`

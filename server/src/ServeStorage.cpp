@@ -592,14 +592,8 @@ void seedLogCaps(const fs::path& dataDir) {
     }
 }
 
-// Describe today's cap from the app snapshot without touching disk.
-Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
-    string date = fmtTimePoint(now, "%Y-%m-%d");
-    const auto& view = st.logCap;
-    const auto& day = view.state.day;
-    bool current = day.date == date;
-    bool closed = current && logcap::full(day, g_maxLogBytesPerDay);
-    time_t wall = chrono::system_clock::to_time_t(now);
+namespace {
+time_t nextLocalMidnight(time_t wall) {
     tm next{};
 #ifdef _WIN32
     localtime_s(&next, &wall);
@@ -609,8 +603,31 @@ Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
     ++next.tm_mday;
     next.tm_hour = next.tm_min = next.tm_sec = 0;
     next.tm_isdst = -1;
+    return mktime(&next);
+}
+}
+
+// When today's log ends, for a text: "00:00 JST". The zone is the one in force
+// at that midnight; Windows' zone names are long and localized, so no name there.
+string logDayEndText(int64_t now) {
+    int64_t midnight = (int64_t)nextLocalMidnight((time_t)(now / 1000)) * 1000;
+    string abbreviation;
+#ifndef _WIN32
+    abbreviation = localStampMs(midnight, "%Z");
+#endif
+    return "00:00 " + logcap::zoneText(abbreviation, localStampMs(midnight, "%z"));
+}
+
+// Describe today's cap from the app snapshot without touching disk.
+Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
+    string date = fmtTimePoint(now, "%Y-%m-%d");
+    const auto& view = st.logCap;
+    const auto& day = view.state.day;
+    bool current = day.date == date;
+    bool closed = current && logcap::full(day, g_maxLogBytesPerDay);
     Json j = {{"day", date}, {"bytes", view.date == date ? view.bytes : 0},
-              {"limitBytes", g_maxLogBytesPerDay}, {"full", closed}, {"resetsAt", (int64_t)mktime(&next)}};
+              {"limitBytes", g_maxLogBytesPerDay}, {"full", closed},
+              {"resetsAt", (int64_t)nextLocalMidnight(chrono::system_clock::to_time_t(now))}};
     if (closed) j["since"] = day.since;
     if (current) {
         Json dropped = logcap::notStored(day);
