@@ -314,7 +314,7 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
         fs::current_path(home);
         write(real / "bin/real", "fixture");
         write(real / name, "{}");
-        fs::create_symlink(real / "bin/real", bare / "tool");
+        fs::create_symlink(real / "bin" / "real", bare / "tool");
         auto found = unreadConfigWarning(bare / "tool", "");
         expect("the config above the bin of a linked binary is named", any_of(found.begin(), found.end(),
             [&](const string& w) { return w.find((real / name).string() + " is not read") == 0; }));
