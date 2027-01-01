@@ -500,13 +500,23 @@ server が batch を足すのは、`src` の位置をまだ持っていない時
 行は server の現地時刻（`HH:MM:SS`）を付けて `log-<server の日>.jsonl` に保存
 します。
 
+**1日の上限がある時、`200` は全部の行を保存したという意味ではありません。**
+server は、保存する log の量を app ごと・1日ごとに制限できます
+（`serve --max-log-mb-per-day`、[上限](#上限) を参照）。上限を超える batch も
+いつも通り受け取ります：返事は同じ `200`、`pos` は batch 全体の終わりで、venue は
+そこから続け、行を送り直しません。保存するのは入る最後の行までで、その source の
+行は、その日はもう保存しません。返事にその印はありません。server の側で分かります：
+その日の log に残る marker の行（止まった所と、その日の最後の行にある、保存しなかった
+行の合計）、`/api/log/<app>?date=` と `/api/apps` の `notStored`、1日1回の `alert`
+event です。venue の log の file には何もしません。
+
 返事 `200`：
 
 | 項目 | 型 | 中身 |
 |---|---|---|
 | `ok` | bool | true |
 | `proto`、`protoMin`、`protoMax` | string | [protocol の番号](#protocol-の番号) を参照 |
-| `pos` | `{file, end}` か `null` | `src` の、今の server の位置 |
+| `pos` | `{file, end}` か `null` | `src` の、今の server の位置：保存した分も、1日の上限を超えた分も含めて、受け取った所 |
 
 error：`log_moved`（409、`pos` 付き：venue は cursor をそこへ動かします）、
 `storage_full`（507：何も足さず、位置もそのまま）、`unknown_log_source`、
@@ -690,7 +700,8 @@ crop の `too_large`。
 「ゆっくり」= 60秒後にその request（同じ batch）をもう一度試す、の意味です。
 data はその場に残ります。venue は error で data を捨てません：保存せずに済みに
 するのは server が `refused` で名指しした record と `--messages-per-min` を
-超えた message、log の行は下の 413 の場合だけです。
+超えた message、log の行は下の 413 の場合だけです。server の1日の上限を超えた
+log の行は、`200` が返り、server には保存されません。venue にとっては届いた行です。
 
 返事の「正しい `proto`」とは、`proto`、`protoMin`、`protoMax` が正しい番号で、
 `protoMin` ≤ `proto` ≤ `protoMax` で、`proto` が venue 自身の範囲に入る事です。
@@ -775,6 +786,7 @@ event log に1回だけこう書きます：
 | 待たせる control の poll | app ごとに1本、全体で `serve --max-held-polls <n>`（0〜2048、既定 256、0 = 持たない）。1本は25秒まで。request（header と body）は 64 KiB まで（超えたらすぐ返す、`waitSec: 0`） |
 | pairing の code | 6桁、600秒、1回限り。10分に10回の失敗で引き換えを止める |
 | log の batch（venue） | 500行、file の文で 256 KiB |
+| 保存する log、app ごと・server の1日ごと | `serve --max-log-mb-per-day <n>`（0〜100000、1 MB は 1,048,576 byte、デフォルト0 = 上限なし）。`sup` の行はあと 1 MB 入る。残りは `200` を返して保存しない |
 | live | 毎秒30枚まで。`maxWidth` は 320〜3840 |
 | venue の request の timeout | records と log 10秒（終了時の吐き出し 3秒）。control 10秒、結果付きは30秒（終了時 2秒）。live 5秒（detail 30秒）。pair と whoami 5秒 |
 | venue の whoami の間隔 | id がまだ分からない間：返事無し、5xx、429、408 は 5、10、20、40、以後60秒。それ以外は60秒。分かっている id で拒否された後：全 channel を合わせて多くて1分に1回 |
@@ -790,6 +802,11 @@ app の alert（`tc_get_alerts`）、`send-message`、supervisor 自身のまれ
 alert が1件でも含まれれば `alert`、そうでなければ `note` です。event の型が
 `restart`、`up`、`down`、`update`、`stop` のものと、server が作る event は
 制限しません。件数は memory にだけ持ちます。
+
+`--max-log-mb-per-day` は、2つの source の保存した行を合わせて、その日の file の
+大きさで数えます。日は、行の中の時刻に関わらず、batch が届いた時の server の現地の
+日付です：venue が offline だった後に届いたたまった行は、届いた日に数えます。
+枠は server の現地の0時から、1日ごとに新しくなります。
 
 ## id と時刻
 

@@ -200,6 +200,8 @@ jobs:
           "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
+          # The server's per-app daily log cap.
+          "$server" log-day-cap-selftest
           # The venue's reading of odd MCP replies from the app.
           "$venue" appreply-selftest
           # The venue's durable record sequences and restart gaps.
@@ -413,6 +415,7 @@ jobs:
           - ingest-recovery
           - keepalive
           - live-modes
+          - log-day-cap
           - log-folders
           - log-resend
           - long-poll
@@ -594,7 +597,7 @@ jobs:
           path: outcome
       - name: All smokes passed
         env:
-          EXPECTED: 30
+          EXPECTED: 31
         run: |
           cat outcome/*.txt | sort
           n=$(cat outcome/*.txt | wc -l)
@@ -726,6 +729,8 @@ jobs:
           "$venue" environment-selftest
           # The server's per-app message limit windows.
           "$server" message-limit-selftest
+          # The server's per-app daily log cap.
+          "$server" log-day-cap-selftest
           # The venue's reading of odd MCP replies from the app.
           "$venue" appreply-selftest
           # The venue's durable record sequences and restart gaps.

@@ -2076,7 +2076,6 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         optional<pair<string, int64_t>> prev;
         if (const Json& pj = jsafe::object(body, "prev"); !jsafe::str(pj, "file").empty())
             prev = pair<string, int64_t>{jsafe::str(pj, "file"), jsafe::i64(pj, "end")};
-        string now = getTimestampString("%H:%M:%S");
         fs::path dir = appContentDir(dataDir, id);
 
         auto posJson = [](const pair<string, int64_t>* p) -> Json {
@@ -2090,7 +2089,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // One app's batches are serialized here; the disk work below holds
         // only this per-app lock, never g_appsMutex.
         auto ing = logIngestFor(id);
-        lock_guard<mutex> ingLock(ing->m);
+        unique_lock<mutex> ingLock(ing->m);
         loadLogPos(dir, id, *ing);
         auto stIt = ing->pos.find(src);
         const pair<string, int64_t>* stored = stIt != ing->pos.end() ? &stIt->second : nullptr;
@@ -2111,24 +2110,57 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             lock_guard<mutex> lock(g_appsMutex);
             preloadAppLogs(dataDir, id, g_apps[id]);
         }
+        int64_t arrival = nowUnixMs();
+        string now = localStampMs(arrival, "%H:%M:%S");
+        string date = localStampMs(arrival, "%Y-%m-%d");
+        finishLogDay(dir, id, *ing, date);
         vector<string> texts;
         for (auto& l : jsafe::array(body, "lines")) {
             if (l.is_string()) texts.push_back(l.get<string>());
         }
-        // The batch's last row carries its position, so a crash before the
-        // position file is written loses nothing (see "ingest positions").
+        string name = "log-" + date + ".jsonl";
+        vector<Json> ordinary;
+        vector<string> dumped;
+        vector<uint64_t> sizes;
+        for (const auto& text : texts) {
+            ordinary.push_back({{"at", now}, {"src", src}, {"text", text}});
+            dumped.push_back(dumpSafeRow(ordinary.back()));
+            sizes.push_back(dumped.back().size());
+        }
+        Json pos = {{"file", bfile}, {"end", bend}, {"lines", texts.size()}, {"n", ing->files.gen + 1}};
+        // Adding pos costs its JSON plus the comma, quoted key and colon.
+        uint64_t posSize = !ordinary.empty() && !bfile.empty() ? dumpSafeS(pos).size() + 7 : 0;
+        auto size = ing->files.sizes.find(name);
+        auto plan = logcap::plan(ing->cap, src, now, arrival / 1000, sizes, posSize,
+                                 size == ing->files.sizes.end() ? 0 : size->second, g_maxLogBytesPerDay);
+        vector<Json> kept;
         string rows;
-        for (size_t i = 0; i < texts.size(); ++i) {
-            Json row = {{"at", now}, {"src", src}, {"text", texts[i]}};
-            if (i + 1 == texts.size() && !bfile.empty())
-                row["pos"] = {{"file", bfile}, {"end", bend}, {"lines", texts.size()},
-                              {"n", ing->files.gen + 1}};
-            rows += dumpSafeRow(row);
+        if (plan.reopened) {
+            auto reopened = ing->cap.day;
+            reopened.limit = g_maxLogBytesPerDay;
+            kept.push_back(logcap::again(reopened, now));
+            rows += dumpSafeRow(kept.back());
+        }
+        // The batch's last stored row carries its position and stored line
+        // count, so a crash before the position file is written loses no
+        // stored lines (see "ingest positions").
+        for (size_t i = 0; i < plan.stored; ++i) {
+            if (i + 1 == plan.stored && !bfile.empty()) {
+                pos["lines"] = plan.stored;
+                ordinary[i]["pos"] = pos;
+                dumped[i] = dumpSafeRow(ordinary[i]);
+            }
+            rows += dumped[i];
+            kept.push_back(std::move(ordinary[i]));
+        }
+        if (plan.closes) {
+            kept.push_back(logcap::reached(plan, src, now));
+            rows += dumpSafeRow(kept.back());
         }
         if (!rows.empty()) {
             error_code ec;
             fs::create_directories(dir, ec);
-            fs::path logPath = dir / ("log-" + getTimestampString("%Y-%m-%d") + ".jsonl");
+            fs::path logPath = dir / name;
             uintmax_t end = 0;
             if (!fileutil::appendDurable(logPath, rows, &end)) {
                 if (!ing->writeFailing) {
@@ -2141,41 +2173,50 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                            "log append failed on the server (disk full or not writable)");
                 return;
             }
-            ing->files.sizes[logPath.filename().string()] = end;
+            ing->files.sizes[name] = end;
             ing->files.sinceCheckpoint += rows.size();
             if (ing->writeFailing) {
                 ing->writeFailing = false;
                 logNotice("anchorbolt") << "log from '" << id << "' is being stored again";
             }
         }
+        ing->cap = std::move(plan.next);
+        ing->files.sinceCheckpoint += plan.bytes;
+        if (plan.reopened)
+            logNotice("anchorbolt") << "'" << id << "': " << jsafe::str(kept.front(), "text");
+        if (plan.closes)
+            logWarning("anchorbolt") << "'" << id << "': " << jsafe::str(kept.back(), "text");
+        const bool firstPos = !stored;
         if (!bfile.empty()) {
-            const bool firstPos = !stored;
             ing->pos[src] = {bfile, bend};
             stored = &ing->pos[src];
-            // The lines are on disk, so the batch is acknowledged even if the
-            // position file cannot be written: a stale position only makes
-            // the agent resend (duplicates), never lose lines. A batch
-            // without lines has no row to carry its position, and a first
-            // position needs a copy that rows can be read back against:
-            // checkpoint.
+        }
+        // The lines are on disk, so the batch is acknowledged even if the
+        // position file cannot be written: a stale position only makes
+        // the agent resend. An empty batch with a position, a first copy,
+        // and closing a source need a checkpoint. Later dropped lines do
+        // not force one: resends are dropped again under the closed cap;
+        // their bytes still count toward the checkpoint interval.
+        if (!bfile.empty() || plan.lines || plan.reopened) {
             error_code ec;
             fs::create_directories(dir, ec);
-            PosSync sync = firstPos || !ing->files.any ? PosSync::Dir
-                         : rows.empty() || ing->files.sinceCheckpoint >= kCheckpointBytes ? PosSync::File
-                                                                                           : PosSync::None;
-            if (!saveLogPos(dir, *ing, sync)) {
+            PosSync sync = (!bfile.empty() && firstPos) || !ing->files.any ? PosSync::Dir
+                         : texts.empty() || plan.closes || ing->files.sinceCheckpoint >= kCheckpointBytes ? PosSync::File
+                                                                                                        : PosSync::None;
+            if (!saveLogPos(dir, *ing, sync))
                 logWarning("anchorbolt") << "could not write " << (dir / "logpos.json").string();
-            }
         }
-        if (!texts.empty()) {
+        {
             lock_guard<mutex> lock(g_appsMutex);
             auto& st = g_apps[id];
-            for (auto& t : texts) {
-                st.logs.push_back(LogLine{st.nextLogSeq++, now, src, std::move(t)});
-                if (st.logs.size() > kLogRingSize) st.logs.pop_front();
-            }
+            appendLogRing(st, kept);
+            copyLogCap(st, *ing, date);
         }
         reply(stored);
+        ingLock.unlock();
+        if (plan.alert)
+            serveEvent(dataDir, id, "alert", "daily log limit reached (" + logcap::limitText(g_maxLogBytesPerDay) +
+                       "): new log lines are not stored until 00:00 server time", "server");
     });
 
     // Log lines newer than ?after=<seq> (0 = everything buffered).
@@ -2195,7 +2236,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             string n = f.filename().string();          // log-YYYY-MM-DD.jsonl
             if (n.size() >= 20) dates.push_back(n.substr(4, 10));
         }
-        res.set_content(Json({{"dates", dates}}).dump(), "application/json");
+        res.set_content(Json({{"dates", dates}, {"today", getTimestampString("%Y-%m-%d")}}).dump(), "application/json");
     });
 
     // Bulk export as a ZIP: logs.txt (concatenated daily files, oldest first) +
@@ -2273,6 +2314,19 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             bool ok = date.size() == 10 && date[4] == '-' && date[7] == '-';
             for (char c : date) if (c != '-' && !isdigit((unsigned char)c)) ok = false;
             if (!ok) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+            LogCapView view;
+            {
+                lock_guard<mutex> lock(g_appsMutex);
+                auto app = g_apps.find(id);
+                view = app == g_apps.end() ? LogCapView{} : app->second.logCap;
+            }
+            // Copy before reading: a concurrently appended total replaces
+            // the matching pending day in this snapshot.
+            vector<logcap::Day> pending;
+            for (const auto* day : {&view.state.day, view.state.ended ? &*view.state.ended : nullptr})
+                if (day && day->date == date && logcap::totals(*day).lines) pending.push_back(*day);
+            logcap::Dropped dropped;
+            uint64_t limit = 0;
             istringstream in(lz4file::readDay(appContentDir(dataDir, id) / ("log-" + date + ".jsonl")));
             deque<Json> tail;
             string ln;
@@ -2282,13 +2336,37 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                     Json j = jsafe::parseOrThrow(ln, jsafe::kMaxStoredNesting);
                     tail.push_back({{"at", j.value("at", "")}, {"src", j.value("src", "app")},
                                     {"text", j.value("text", "")}});
+                    if (j.contains("cap")) {
+                        tail.back()["cap"] = j["cap"];
+                        const auto& cap = j["cap"];
+                        if (jsafe::str(cap, "kind") == "total") {
+                            logcap::Dropped total{false,
+                                (uint64_t)max<int64_t>(0, jsafe::i64(cap, "lines")),
+                                (uint64_t)max<int64_t>(0, jsafe::i64(cap, "bytes")),
+                                jsafe::str(cap, "from"), jsafe::str(cap, "to")};
+                            logcap::add(dropped, total);
+                            pending.erase(remove_if(pending.begin(), pending.end(), [&](const logcap::Day& day) {
+                                auto t = logcap::totals(day);
+                                return t.lines == total.lines && t.bytes == total.bytes &&
+                                       t.from == total.from && t.to == total.to;
+                            }), pending.end());
+                            limit = (uint64_t)max<int64_t>(0, jsafe::i64(cap, "limit"));
+                        }
+                    }
                     if (tail.size() > 8000) tail.pop_front();  // cap: keep the day's latest
                 } catch (...) {}
             }
+            for (const auto& day : pending) {
+                logcap::add(dropped, logcap::totals(day));
+                limit = day.limit;
+            }
             Json lines = Json::array();
             for (auto& l : tail) lines.push_back(std::move(l));
-            res.set_content(Json({{"next", 0}, {"lines", lines},
-                                  {"truncated", tail.size() >= 8000}}).dump(), "application/json");
+            Json out = {{"next", 0}, {"lines", lines}, {"truncated", tail.size() >= 8000}};
+            if (dropped.lines)
+                out["notStored"] = {{"lines", dropped.lines}, {"bytes", dropped.bytes},
+                                    {"from", dropped.from}, {"to", dropped.to}, {"limitBytes", limit}};
+            res.set_content(out.dump(), "application/json");
             return;
         }
         uint64_t after = 0;
@@ -2303,6 +2381,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             for (const auto& l : it->second.logs) {
                 if (l.seq <= after) continue;
                 lines.push_back({{"seq", l.seq}, {"at", l.at}, {"src", l.src}, {"text", l.text}});
+                if (!l.cap.is_null()) lines.back()["cap"] = l.cap;
                 next = l.seq;
             }
         }
@@ -2467,6 +2546,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             {"health", st.health},
                             // venue clock minus ours, only when it is off by 30 s or more
                             {"clockSkewSec", abs(st.clockSkewSec) >= 30 ? st.clockSkewSec : 0}});
+            list.back()["log"] = logCapJson(st, wallNow);
             if (!st.refuses.empty()) list.back()["refuses"] = st.refuses;
             // Thumbnail timing, for telling a late frame from a slow interval:
             // age of the newest thumbnail (record times are on our clock,
