@@ -57,8 +57,8 @@
 #
 # The machine is never rebooted: the venue's reboot command is replaced
 # through ANCHORBOLT_REBOOT_CMD (a test hook). Autostart is "set up" by
-# running autostart on --desktop-file with a temp XDG_CONFIG_HOME;
-# nothing is registered with systemd.
+# answering setup-autostart on a pseudo terminal with a temp XDG_CONFIG_HOME and
+# a systemctl that does not answer: a desktop entry, nothing in systemd.
 #
 #   scripts/dev/command-limits-smoke.sh <path to anchorbolt binary>
 #
@@ -165,10 +165,17 @@ exit 1
 EOF
 chmod +x "$T/reboot-ok" "$T/reboot-fail"
 
+mkdir -p "$T/no-systemd"
+printf '#!/bin/sh\nexit 1\n' > "$T/no-systemd/systemctl"
+chmod +x "$T/no-systemd/systemctl"
+desktop_entry() {  # APP
+    PATH=$T/no-systemd:$PATH python3 -I "$(dirname "$0")/lib/pty-answers.py" 'quit [q] :' r '[y/n]' y -- \
+        "$BIN" setup-autostart -p "$1"
+}
 autostart_on() {
     [ "$(ab_os)" = linux ] || return 0
     rm -f "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop
-    "$BIN" autostart on --desktop-file -p "${VENUE_APP:-$T/app/smokeapp}" >> "$T/autostart.log" 2>&1
+    desktop_entry "${VENUE_APP:-$T/app/smokeapp}" >> "$T/autostart.log" 2>&1
 }
 autostart_off() { rm -f "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop; }
 
@@ -1133,7 +1140,7 @@ if [ "$(ab_os)" != linux ]; then
     result SKIP "5g. autostart entries (Linux only)"
 else
     autostart_off
-    "$BIN" autostart on --desktop-file -p "$VENUE_APP" > "$T/autostart.log" 2>&1 || {
+    desktop_entry "$VENUE_APP" > "$T/autostart.log" 2>&1 || {
         result FAIL "could not write desktop entry"; exit 1;
     }
     entry_files=("$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop)
@@ -1252,8 +1259,8 @@ PYENTRY
     VENUE_APP=$ENTRY_PROJECT start_venue "$T/reboot-ok"   # the entry has no token: save the identity
     stop_venue
     autostart_off
-    "$BIN" autostart on --desktop-file -p "$ENTRY_PROJECT" > "$T/entry-on.log" 2>&1
-    check "5h. autostart on names the settings of the -p folder" grep -Fq \
+    desktop_entry "$ENTRY_PROJECT" > "$T/entry-on.log" 2>&1
+    check "5h. setup-autostart names the settings of the -p folder" grep -Fq \
         'refusal settings in it now: denyCall, denyUpdate' "$T/entry-on.log"
     python3 - "$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop > "$T/entry-exec" <<'PYEXEC'
 import shlex, sys
@@ -1416,9 +1423,9 @@ if [ "$(ab_os)" != linux ]; then
 else
     printf '%s\n' '{"noScreenshots":true}' > "$ENTRY_CONFIG"
     start_venue "$T/reboot-ok" --deny-call
-    "$BIN" autostart on --desktop-file -p "$VENUE_APP" > "$T/record-plan.log" 2>&1
-    check "6g. plan prints config refusal keys" grep -Fq 'refusal settings in it now: noScreenshots' "$T/record-plan.log"
-    check "6g. plan prints last start's missing refusal" grep -Fq \
+    "$BIN" setup-autostart status -p "$VENUE_APP" > "$T/record-plan.log" 2>&1
+    check "6g. status prints config refusal keys" grep -Fq 'refusal settings in it now: noScreenshots' "$T/record-plan.log"
+    check "6g. status prints last start's missing refusal" grep -Fq \
         'the last start of this app refused call (--deny-call), which that file does not have: started from this entry it would not be refused; to keep it, write "denyCall": true in ' "$T/record-plan.log"
     stop_venue
 
@@ -1436,7 +1443,7 @@ else
     check "6d. hand-edited entry accepts reboot" jq -e '.ok == true' <<<"$r"
     check "6d. edited entry runs marker" [ -e "$MARK" ]
     ab_wait_or_fail "$START_PID" 30; wait "$START_PID" 2>/dev/null; START_PID=
-    "$BIN" autostart on --desktop-file -p "$VENUE_APP" >> "$T/autostart.log" 2>&1
+    desktop_entry "$VENUE_APP" >> "$T/autostart.log" 2>&1
     rm -f "$MARK" "$ENTRY_CONFIG"
 fi
 

@@ -527,7 +527,7 @@ int refusalRecordSelftest(const function<void(const string&, bool)>& report) {
         expect("changed entry without refusals", autostartMissingOptions({}, binary.string(), {entry}).empty());
         if (checks + skipped - entryBefore != entryChecks) expect("written entry check count", false);
 #else
-        skip(entryChecks, "entries written by autostart on", "Linux only");
+        skip(entryChecks, "entries written by setup-autostart", "Linux only");
 #endif
     } catch (const exception& e) { expect(string("refusal record fixture: ") + e.what(), false); }
     return skipped;

@@ -5,13 +5,16 @@
 #include <string>
 #include <vector>
 
-// `anchorbolt autostart on|off|status [-p <dir>]` — start `anchorbolt start`
-// for an app when the user logs in to the desktop. Linux only for now (a
-// systemd user unit, or an XDG autostart entry where systemd is not
-// available); elsewhere the command says so and exits 1.
-int cmdAutostart(const std::vector<std::string>& args);
+// `anchorbolt setup-autostart [status] [-p <dir>]` — start `anchorbolt start`
+// for an app when the user logs in to the desktop: shows what is registered,
+// then asks (`status`: only shows). Linux only for now (a systemd user unit or
+// an XDG autostart entry); elsewhere the command says so and exits 1.
+int cmdSetupAutostart(const std::vector<std::string>& args);
 
-// True where `autostart on` can register something.
+// `anchorbolt autostart ...`, the earlier name: names the new one, exits 1.
+int cmdAutostartRenamed();
+
+// True where an autostart entry can be registered.
 bool autostartSupported();
 
 // True when an autostart entry exists for the app at `appPath` (as given to
@@ -25,18 +28,18 @@ struct AutostartEntry {
 };
 std::vector<AutostartEntry> autostartEntries();
 
-// The app paths (as given to `autostart on -p`) of every autostart entry
+// The app paths (as given to -p) of every autostart entry
 // anchorbolt has written for this user. Empty where autostart is unsupported.
 std::vector<std::string> autostartApps();
 
-// Print what `autostart on -p <appPath>` would write (file, command line,
+// Print what autostartRegister would write for `appPath` (file, command line,
 // working directory) without writing it. False (with the reason on stderr)
 // when nothing can be registered for that app.
 bool autostartPreview(const std::string& appPath);
 
-// What `autostart on -p <appPath>` does. showPlan prints the block that
-// autostartPreview prints first. Returns 0 on success.
-int autostartOn(const std::string& appPath, bool showPlan = true);
+// Register `start -p <appPath>` without asking (deploy). showPlan prints the
+// block that autostartPreview prints first. Returns 0 on success.
+int autostartRegister(const std::string& appPath, bool showPlan = true);
 
 // Print every autostart entry anchorbolt has written (for `anchorbolt where`).
 void autostartListForWhere(std::ostream& out);

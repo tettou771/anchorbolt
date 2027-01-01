@@ -70,6 +70,11 @@ string autostartInformation(const AutostartMissing& entry) {
 
 } // namespace
 
+string refusalKeyOfFlag(const string& flag) {
+    for (const auto& option : refusalOptions) if (flag == option.flag) return option.key;
+    return "";
+}
+
 vector<MissingOption> missingRefusalOptions(const RefusalSettings& settings, const Json& config) {
     bool valid = config.is_object();
     for (const auto& option : refusalOptions)

@@ -60,7 +60,7 @@ static void printHelp(bool verbose) {
             "                     port becomes admin; remove --open to stay closed.\n"
             "  --require-auth     accepted for older service files; a sign-in is the default\n"
             "\n"
-            "The venue side (start, deploy, autostart, " << kKioskCommand << ") is the separate binary anchorbolt.\n"
+            "The venue side (start, deploy, setup-autostart, " << kKioskCommand << ") is the separate binary anchorbolt.\n"
             "\n"
             "Run 'anchorbolt-server --help --verbose' for every option (retention, approvals,\n"
             "authentication, threads, live view, command groups, ...).\n";
@@ -86,7 +86,7 @@ static void printHelp(bool verbose) {
         "  anchorbolt-server token list               mint/revoke tokens\n"
         "  anchorbolt-server approvals [list|approve [id]|deny [id]] [--data <dir>]\n"
         "  anchorbolt-server where                    list what anchorbolt keeps on this machine\n"
-        "  The venue side (start, deploy, autostart, " << kKioskCommand << ") is the separate binary\n"
+        "  The venue side (start, deploy, setup-autostart, " << kKioskCommand << ") is the separate binary\n"
         "  anchorbolt; see 'anchorbolt --help'.\n"
         "\n"
         "SERVE OPTIONS\n"
