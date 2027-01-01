@@ -79,7 +79,8 @@ neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
 1. the file given with `--config`;
 2. else, with `-p`, the `anchorbolt.json` in that folder. When `-p` names a binary or a
    `.app`, that is the folder it is in and then, if that one is called `bin`, the folder
-   above it. Without a file there, no config is read;
+   above it. A binary inside a bundle (`X.app/Contents/MacOS/X`) counts as the `.app`.
+   Without a file there, no config is read;
 3. else, without `-p`, the `anchorbolt.json` in the current directory.
 
 So `start -p <folder>` has the same settings from wherever it is run. An `anchorbolt.json`
