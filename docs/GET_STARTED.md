@@ -599,8 +599,8 @@ own address.
 > after the request ended. Use only a server you trust.
 
 Read tools run directly. **Mutating calls** — `restart_app`, `reboot_machine`,
-or an `app_call` to anything that isn't `tc_get_*` — don't: they queue for
-human approval.
+`clear_today_log`, or an `app_call` to anything that isn't `tc_get_*` — don't:
+they queue for human approval.
 Approve or deny from the dashboard's yellow **`approvals N`** capsule in the
 header, or on the server machine:
 
