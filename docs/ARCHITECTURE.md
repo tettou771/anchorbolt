@@ -937,12 +937,13 @@ endpoints (`/mcp`, the dashboard API, and the venues' log and control requests)
 require `Content-Type: application/json`; `anchorbolt start` already sends it.
 
 **Daily log cap.** `serve --max-log-mb-per-day <n>` (0–100000, default 0 = no
-cap; 1 MB = 1,048,576 bytes) limits the log stored per app and day, the same
-for every app. What counts is the size of the day's `log-<day>.jsonl`: the
-stored JSON rows of the app and the supervisor, before compression. The day is
-the server's local date when the lines arrive, so a backlog sent after the
-venue was offline counts on the day it arrives, and the new day starts at the
-server's local midnight.
+cap; 1 MB = 1,048,576 bytes) covers only the log, and only when it is given:
+heartbeats, events and images are not counted or limited by it. It limits the
+log stored per app and day, the same for every app. What counts is the size of
+the day's `log-<day>.jsonl`: the stored JSON rows of the app and the supervisor,
+before compression. The day is the server's local date when the lines arrive, so
+a backlog sent after the venue was offline counts on the day it arrives, and the
+new day starts at the server's local midnight.
 
 - Lines are stored up to the last one that fits. After that no line of that
   source is stored for the rest of the day, also not a shorter one, so the
@@ -956,13 +957,18 @@ server's local midnight.
   a `cap` object marks where a source stopped (`kind: "reached"`). When the day
   is over, its last row has the totals (`"total"`: lines, bytes, from, to),
   written with the next day's first batch or by the hourly pass. Read `cap`,
-  not the text: an app can write the same text, but not `cap`.
+  not the text: an app can write the same text, but not `cap`. The MCP
+  `search_logs` and `tail_logs` tag these rows `[server]`; a venue's line is
+  always `[app]` or `[sup]`.
 - One `alert` event per app and day says that the cap was reached; it counts on
   the badge and is notified.
 - `/api/apps` has `log` per app: `day`, `bytes` and `limitBytes` (0 = no cap)
   for today, `full` and `since` (unix time) while lines are not being stored,
   `notStored` (`lines`, `bytes`, `from`, `to`) once some were not, `resetsAt`
-  (the next local midnight), and `venueKeeps` (false for a `--no-disk` venue).
+  (the next local midnight), and `venueKeeps` (false for a `--no-disk` venue;
+  taken from the name of the log file the venue sends, so it tells the kind of
+  log, not that the lines are still there: the venue deletes old ones by
+  `--log-keep`).
   `/api/log/<id>?date=` has `notStored` for that day, and `/api/logdays/<id>`
   has the server's date as `today`. The MCP `list_apps` gives the same `log`
   when there is a cap.
@@ -972,8 +978,11 @@ server's local midnight.
   (`"again"`); with a smaller one nothing already stored is removed. An older
   serve on the same directory ignores `day` and drops it: back on this version
   the same day, the count of lines not stored starts over, and an app that
-  reaches the cap again gets a second marker row and a second alert. After a
-  power loss some lines can be counted twice as not stored.
+  reaches the cap again gets a second marker row and a second alert. A server
+  clock that goes back across midnight, or another time zone after a restart,
+  can also give a second marker row and alert, and a `"total"` row in the middle
+  of the later day. After a power loss some lines can be counted twice as not
+  stored.
 
 **Retention** is serve-wide, not per app. `--keep-days` (default 90) is the
 fallback for `--keep-log-days` (log JSONL), `--keep-heartbeat-days` (heartbeat
