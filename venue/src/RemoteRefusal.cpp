@@ -447,6 +447,46 @@ static int rollbackSelftest(const fs::path& root, const function<void(const stri
     expect("rollback restores copy and keeps backup", restorePreviousBinary(binary, restoreReason) &&
         restoreReason.empty() && read(binary) == "previous" && read(prev) == "previous" && !fs::exists(tmp));
     expect("rollback keeps last write time", fs::last_write_time(binary) == time && fs::last_write_time(prev) == time);
+    // A directory at the binary's path: an error on every system, and nothing is touched.
+    const bool hadOld = fs::exists(old);
+    const string oldContents = hadOld ? read(old) : "";
+    fs::remove(old);
+    const auto prevMode = fs::status(prev).permissions();
+    auto untouched = [&] {
+        return !fs::exists(old) && read(tmp) == "untouched temp" && read(prev) == "previous" &&
+            fs::last_write_time(prev) == time && fs::status(prev).permissions() == prevMode;
+    };
+    for (bool occupied : {false, true}) {
+        fs::remove(binary);
+        fs::create_directory(binary);
+        if (occupied) write(binary / "kept", "occupied");
+        write(tmp, "untouched temp");
+        bool ok = restorePreviousBinary(binary, restoreReason);
+        expect(string("rollback refuses ") + (occupied ? "an occupied" : "an empty") + " directory without changes",
+            !ok && restoreReason.find("leads to a directory") != string::npos && fs::is_directory(binary) &&
+            (occupied ? read(binary / "kept") == "occupied" : fs::is_empty(binary)) && untouched());
+        fs::remove_all(binary);
+    }
+    fs::path target = dir / "directory-target";
+    fs::create_directory(target);
+    write(target / "kept", "occupied");
+    error_code linkError;
+    fs::create_directory_symlink(target.filename(), binary, linkError);
+    if (!linkError) {
+        write(tmp, "untouched temp");
+        bool ok = restorePreviousBinary(binary, restoreReason);
+        expect("rollback refuses a directory link without changes", !ok &&
+            restoreReason.find("leads to a directory") != string::npos && fs::is_symlink(binary) &&
+            fs::read_symlink(binary) == target.filename() && fs::is_directory(target) &&
+            read(target / "kept") == "occupied" && untouched());
+        fs::remove(binary);
+    } else skip(1, "directory link (no symlinks)");
+    fs::remove_all(target);
+    fs::remove(tmp);
+    write(binary, "previous");
+    fs::permissions(binary, prevMode);
+    fs::last_write_time(binary, time);
+    if (hadOld) write(old, oldContents);
 #ifndef _WIN32
     // Compare the complete file/link state with automatic rollback's copy_file.
     fs::path comparison = dir / "comparison";
