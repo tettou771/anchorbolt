@@ -393,10 +393,6 @@ int cmdSendMessage(const vector<string>& narrowArgs) try {
     vector<string> tried;
     fs::path runPath = startResolveApp(path, tried);
     if (runPath.empty()) {
-        fs::path trimmed = withoutTrailingSeparator(path);
-        if (trimmed.string() != path.string()) runPath = startResolveApp(trimmed, tried);
-    }
-    if (runPath.empty()) {
         cerr << "anchorbolt send-message: no app found. Looked for:" << endl;
         for (const auto& t : tried) cerr << "  " << t << endl;
         return 2;

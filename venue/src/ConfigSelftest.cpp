@@ -315,6 +315,12 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     expect("-p folder with a trailing separator has an app of its own besides the config's", r.ok &&
         !configAppInFolder(r.opt).empty() && resolveApp(r.opt.runPath, tried).empty() &&
         resolveApp(withoutTrailingSeparator(r.opt.runPath), tried) == both / "bin/both");
+    // As start -p does: as spelled, without the separator at its end, the config's app.
+    for (const auto& folder : {both, both / ""})
+        expect("own app before the config's: " + folder.string(), startResolveApp(folder, tried) == both / "bin/both");
+    for (const auto& folder : {other, other / ""})
+        expect("config's app without an own one: " + folder.string(),
+            installFolderName(startResolveApp(folder, tried)) == inFolder);
     r = run({"-p", bare.string(), "--config", (other / name).string()});
     expect("config app of another folder is not used for the -p folder", r.ok && configAppInFolder(r.opt).empty());
     r = run({"--config", (other / name).string()});
@@ -331,7 +337,8 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     auto keeps = [&](const string& what, const vector<string>& args, fs::path spelled) {
         auto got = run(args);
         expect("install folder name unchanged " + what, got.ok &&
-            installFolderName(resolveApp(got.opt.runPath, tried)) == folderName(spelled.make_preferred().string()));
+            installFolderName(resolveApp(got.opt.runPath, tried)) == folderName(spelled.make_preferred().string()) &&
+            (!got.opt.runPathSet || startResolveApp(got.opt.runPath, tried) == resolveApp(got.opt.runPath, tried)));
     };
     fs::current_path(root);
     keeps("plain", {"-p", "app"}, root / "app/bin/app");

@@ -555,6 +555,9 @@ using namespace startimpl;
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {
     fs::path found = resolveApp(input, tried);
     if (!found.empty()) return found;
+    const fs::path trimmed = withoutTrailingSeparator(input);
+    if (trimmed.string() != input.string()) found = resolveApp(trimmed, tried);
+    if (!found.empty()) return found;
     const auto choice = findConfig(input);
     string text;
     if (!choice.found || !readConfigFile(choice.file, text).empty()) return {};
