@@ -303,6 +303,7 @@ mutex g_serveNotifierMutex;
 
 int g_notifyWithinSec = 600;
 int g_messagesPerMin = kDefaultMessagesPerMin;
+uint64_t g_maxLogBytesPerDay = 0;   // --max-log-mb-per-day; 0 = no cap
 // ANCHORBOLT_TEST_MSG_WINDOW_SEC replaces the minute: a TEST HOOK ONLY.
 int64_t g_messageWindowMs = 60000;
 map<string, shared_ptr<RecIngest>> g_recIngest;
@@ -425,6 +426,14 @@ bool parseArgs(const vector<string>& args, ServeOptions& opt) {
             auto v = next(a.c_str()); if (!v) return false;
             if (!limits::parseCount(*v, 0, 10000, opt.messagesPerMin)) {
                 cerr << "anchorbolt-server serve: " << a << " needs a number from 0 to 10000 (0 = no limit)"
+                     << ", got '" << *v << "'" << endl;
+                return false;
+            }
+        }
+        else if (a == "--max-log-mb-per-day") {
+            auto v = next(a.c_str()); if (!v) return false;
+            if (!limits::parseCount(*v, 0, 100000, opt.maxLogMbPerDay)) {
+                cerr << "anchorbolt-server serve: " << a << " needs a number from 0 to 100000 (0 = no limit)"
                      << ", got '" << *v << "'" << endl;
                 return false;
             }
@@ -783,6 +792,13 @@ int cmdServe(const vector<string>& args) {
     g_autoApprove = opt.autoApprove;
     g_notifyWithinSec = opt.notifyWithinSec;
     g_messagesPerMin = opt.messagesPerMin;
+    g_maxLogBytesPerDay = (uint64_t)opt.maxLogMbPerDay * logcap::kMiB;
+    // The cap in bytes: a TEST HOOK ONLY.
+    if (const char* v = getenv("ANCHORBOLT_TEST_MAX_LOG_BYTES_PER_DAY")) {
+        int bytes = 0;
+        if (limits::parseCount(v, 1, 100000000, bytes)) g_maxLogBytesPerDay = (uint64_t)bytes;
+    }
+    seedLogCaps(dataDir);
     g_messageWindowMs = 60000;
     if (const char* v = getenv("ANCHORBOLT_TEST_MSG_WINDOW_SEC")) {
         int seconds = 0;

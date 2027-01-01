@@ -8,6 +8,7 @@
 #include "DashboardFiles.h"
 #include "HttpAuth.h"
 #include "MessageLimit.h"
+#include "LogDayCap.h"
 #include "Oidc.h"
 #include "RecordGaps.h"
 #include "ScheduledHours.h"
@@ -97,6 +98,7 @@ struct ServeOptions {
     int    notifyWithinSec = 600; // events older than this when they arrive are
                                   // stored only (one summary per resend burst)
     int    messagesPerMin = kDefaultMessagesPerMin;  // venue alert/note storage cap; 0 = no limit
+    int    maxLogMbPerDay = 0;  // stored log MB per app per local day; 0 = no limit
     string bindAddr;          // IPv4 address to listen on; empty = all interfaces
     bool e2ePreview = false;
     string e2eTenantId;
@@ -135,11 +137,21 @@ struct LogLine {
     string   src;   // "app" | "sup"
     string   text;
     string   origin = "";   // event source, when supplied (empty for log lines)
+    Json     cap;           // daily log cap marker rows only (else null)
 };
 
 constexpr size_t kThumbGapsKept = 5;   // AppState::thumbGaps
 
+// Read-only cap snapshot for app listings and log history.
+struct LogCapView {
+    string   date;
+    uint64_t bytes = 0;            // size of that date's log file
+    logcap::State state;
+    optional<bool> venueKeeps;     // the venue has log files (not --no-disk); unset = not known
+};
+
 struct AppState {
+    LogCapView logCap;                              // today's stored log and its cap
     Json     health;                                // newest heartbeat payload (by record time)
     int64_t  healthMs = 0;                          // its record time (unix ms)
     // The newest heartbeat's plaintext header fields (the server reads these,
@@ -296,6 +308,8 @@ struct LogIngest {
     bool writeFailing = false;                 // last append failed (log once)
     map<string, pair<string, int64_t>> pos;    // src -> (file, end)
     PosFiles files;
+    logcap::State cap;                         // daily log cap (LogDayCap.h)
+    bool totalFailing = false;                 // last totals row failed (log once)
 };
 
 // ---- approval queue -------------------------------------------------------
@@ -332,7 +346,8 @@ struct Approval {
 // request costs one fsync per data file it appended to: the rows themselves
 // carry the position — a record row its seq and a tag of its spool ("sp"),
 // the last row of a log batch the batch's (file, end), line count and
-// generation ("pos"). On first use of an app after a
+// generation ("pos"). Logpos's "day" holds daily cap state and an owed total;
+// cap marker rows restore it past the copy. On first use of an app after a
 // start, serve takes the newer readable copy and reads back the rows appended
 // past the sizes it lists (readBackRows), so the positions it reports always
 // match what the files hold:
@@ -350,9 +365,13 @@ struct Approval {
 //   as covered, and no checkpoint is written from that recovery.
 // - What has no row goes to the checkpoint before the reply: seqs settled
 //   without a row (images, refused records, records gone from the venue) and
-//   a log batch without lines. A new spool is checkpointed, with the folder
-//   fsynced, before its first row is written, so rows read back always belong
-//   to the spool of the copy they are read against.
+//   an empty log batch with a position. Dropped log bytes count toward the
+//   checkpoint interval; closing a source also checkpoints its cap state.
+//   Later drops need no checkpoint of their own: a resend is dropped again.
+//   Cap marker rows end a consecutive log batch run. A new spool is
+//   checkpointed, with the folder fsynced, before its first row is written,
+//   so rows read back always belong to the spool of the copy they are read
+//   against.
 // - Retention packs or drops plain days under the appender's lock, with a
 //   checkpoint before (it covers their rows) and after (it no longer lists
 //   them): recovery never reads a .lz4, and never takes a late-row file
@@ -450,6 +469,7 @@ extern shared_ptr<Notifier> g_serveNotifier;
 extern mutex g_serveNotifierMutex;
 extern int g_notifyWithinSec;
 extern int g_messagesPerMin;
+extern uint64_t g_maxLogBytesPerDay;
 extern int64_t g_messageWindowMs;
 extern map<string, shared_ptr<RecIngest>> g_recIngest;
 extern mutex g_recIngestMutex;
@@ -861,6 +881,12 @@ vector<fs::path> dailyFiles(const fs::path& dataDir, const string& app, const st
 fs::path sinksPath(const fs::path& dataDir);
 int loadServeSinks(const fs::path& dataDir);
 void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing);
+void copyLogCap(AppState& st, const LogIngest& ing, const string& date);
+void seedLogCaps(const fs::path& dataDir);
+Json logCapJson(const AppState& st, chrono::system_clock::time_point now);
+void finishLogDay(const fs::path& appDir, const string& id, LogIngest& ing, const string& date);
+void pruneLogCap(const fs::path& appDir);
+void appendLogRing(AppState& st, const vector<Json>& rows);
 void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st);
 int64_t nowUnixMs();
 string localStampMs(int64_t ms, const char* fmt);

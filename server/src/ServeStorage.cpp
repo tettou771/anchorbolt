@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <set>
@@ -277,6 +278,7 @@ void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing) {
         ing.loaded = true;
         return;
     }
+    ing.cap = logcap::fromJson(j.value("day", Json()));
     files.gen = (uint64_t)max<int64_t>(0, jsafe::i64(j, "gen"));
     for (const char* src : {"app", "sup"}) {
         const Json& s = jsafe::object(j, src);
@@ -295,6 +297,15 @@ void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing) {
     bool complete = true;
     files.sizes = readBackRows(appDir, kLogDayPrefixes, known, [&](const Json* r) {
         if (!r) { run = 0; runSrc.clear(); return; }
+        if (r->contains("cap")) {
+            run = 0; runSrc.clear();
+            tm time{};
+            time.tm_isdst = -1;
+            istringstream stamp(jsafe::str(jsafe::object(*r, "cap"), "day") + " " + jsafe::str(*r, "at"));
+            stamp >> get_time(&time, "%Y-%m-%d %H:%M:%S");
+            logcap::readMarker(ing.cap, *r, stamp.fail() ? 0 : (int64_t)mktime(&time));
+            return;
+        }
         string src = jsafe::str(*r, "src", "app");
         if (src != runSrc) { run = 0; runSrc = src; }
         ++run;
@@ -329,6 +340,8 @@ void loadLogPos(const fs::path& appDir, const string& id, LogIngest& ing) {
 bool saveLogPos(const fs::path& appDir, LogIngest& ing, PosSync sync) {
     Json j = Json::object();
     for (auto& [src, p] : ing.pos) j[src] = {{"file", p.first}, {"end", p.second}};
+    Json day = logcap::toJson(ing.cap);
+    if (!day.is_null()) j["day"] = std::move(day);
     return savePosCopies(appDir, "logpos", j, ing.files, sync);
 }
 
@@ -355,9 +368,147 @@ void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st) {
         try {
             Json j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting);
             st.logs.push_back(LogLine{st.nextLogSeq++, j.value("at", ""),
-                                      j.value("src", "app"), j.value("text", "")});
+                                      j.value("src", "app"), j.value("text", ""), "", j.value("cap", Json())});
         } catch (...) {}
     }
+}
+
+// Append stored rows to the bounded ring; caller holds g_appsMutex.
+void appendLogRing(AppState& st, const vector<Json>& rows) {
+    for (const auto& row : rows) {
+        st.logs.push_back(LogLine{st.nextLogSeq++, jsafe::str(row, "at"), jsafe::str(row, "src"),
+                                 jsafe::str(row, "text"), "", row.value("cap", Json())});
+        if (st.logs.size() > kLogRingSize) st.logs.pop_front();
+    }
+}
+
+// Refresh the app's read-only view; caller holds ingest and app locks.
+void copyLogCap(AppState& st, const LogIngest& ing, const string& date) {
+    st.logCap.date = date;
+    auto size = ing.files.sizes.find("log-" + date + ".jsonl");
+    st.logCap.bytes = size == ing.files.sizes.end() ? 0 : size->second;
+    st.logCap.state = ing.cap;
+    st.logCap.venueKeeps.reset();
+    for (auto& [src, pos] : ing.pos) {
+        if (!st.logCap.venueKeeps) st.logCap.venueKeeps = true;
+        if (pos.first.rfind(src == "app" ? "app-mem-" : "anchorbolt-mem-", 0) == 0)
+            st.logCap.venueKeeps = false;
+    }
+}
+
+// Startup only: read the position copy and today's size without recovery or writes.
+void seedLogCaps(const fs::path& dataDir) {
+    string date = getTimestampString("%Y-%m-%d");
+    for (auto& [id, st] : g_apps) {
+        auto dir = appContentDir(dataDir, id);
+        bool found = false;
+        Json j = loadPosCopies(dir, "logpos", found);
+        LogIngest ing;
+        if (j.is_object()) {
+            ing.cap = logcap::fromJson(j.value("day", Json()));
+            for (const char* src : {"app", "sup"}) {
+                string file = jsafe::str(jsafe::object(j, src), "file");
+                if (!file.empty()) ing.pos[src] = {file, 0};
+            }
+        }
+        error_code ec;
+        string name = "log-" + date + ".jsonl";
+        uint64_t size = fs::file_size(dir / name, ec);
+        if (!ec) ing.files.sizes[name] = size;
+        copyLogCap(st, ing, date);
+    }
+}
+
+// Describe today's cap from the app snapshot without touching disk.
+Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
+    string date = fmtTimePoint(now, "%Y-%m-%d");
+    const auto& view = st.logCap;
+    const auto& day = view.state.day;
+    bool current = day.date == date;
+    bool closed = current && logcap::full(day, g_maxLogBytesPerDay);
+    time_t wall = chrono::system_clock::to_time_t(now);
+    tm next{};
+#ifdef _WIN32
+    localtime_s(&next, &wall);
+#else
+    localtime_r(&wall, &next);
+#endif
+    ++next.tm_mday;
+    next.tm_hour = next.tm_min = next.tm_sec = 0;
+    next.tm_isdst = -1;
+    Json j = {{"day", date}, {"bytes", view.date == date ? view.bytes : 0},
+              {"limitBytes", g_maxLogBytesPerDay}, {"full", closed}, {"resetsAt", (int64_t)mktime(&next)}};
+    if (closed) j["since"] = day.since;
+    if (current) {
+        Json dropped = logcap::notStored(day);
+        if (!dropped.is_null()) { dropped.erase("limitBytes"); j["notStored"] = std::move(dropped); }
+    }
+    if (view.venueKeeps) j["venueKeeps"] = *view.venueKeeps;
+    return j;
+}
+
+// Finish and roll the day; caller holds the ingest lock with positions loaded.
+void finishLogDay(const fs::path& appDir, const string& id, LogIngest& ing, const string& date) {
+    vector<Json> rows;
+    auto writeTotal = [&] {
+        if (!ing.cap.ended) return;
+        Json row = logcap::total(*ing.cap.ended);
+        string name = "log-" + ing.cap.ended->date + ".jsonl";
+        string data = dumpSafeRow(row);
+        uintmax_t end = 0;
+        if (!fileutil::appendDurable(appDir / name, data, &end)) {
+            if (!ing.totalFailing)
+                logWarning("anchorbolt") << "'" << id << "': cannot append daily log total to " << name << "; will retry";
+            ing.totalFailing = true;
+            return;
+        }
+        ing.totalFailing = false;
+        ing.files.sizes[name] = end;
+        ing.files.sinceCheckpoint += data.size();
+        ing.cap.ended.reset();
+        logNotice("anchorbolt") << "'" << id << "': " << jsafe::str(row, "text");
+        rows.push_back(std::move(row));
+    };
+    writeTotal();
+    if (auto lost = logcap::roll(ing.cap, date)) {
+        logWarning("anchorbolt") << "'" << id << "': giving up unwritten daily log total for " << lost->date;
+        ing.totalFailing = false;
+    }
+    writeTotal();
+    if (!rows.empty() &&
+        !saveLogPos(appDir, ing, ing.files.sinceCheckpoint >= kCheckpointBytes ? PosSync::File : PosSync::None))
+        logWarning("anchorbolt") << "could not write " << (appDir / "logpos.json").string();
+    lock_guard<mutex> lock(g_appsMutex);
+    auto it = g_apps.find(id);
+    if (it != g_apps.end()) {
+        if (it->second.preloaded) appendLogRing(it->second, rows);
+        copyLogCap(it->second, ing, date);
+    }
+}
+
+// Finish quiet apps' days using a date sampled under their ingest lock.
+void pruneLogCap(const fs::path& appDir) {
+    string id = appDir.filename().string();
+    if (!validAppId(id)) return;
+    shared_ptr<LogIngest> ing;
+    {
+        lock_guard<mutex> lock(g_logIngestMutex);
+        auto it = g_logIngest.find(id);
+        if (it != g_logIngest.end()) ing = it->second;
+    }
+    unique_lock<mutex> lock;
+    if (ing) lock = unique_lock<mutex>(ing->m);
+    if (!ing || !ing->loaded) {
+        bool found = false;
+        Json j = loadPosCopies(appDir, "logpos", found);
+        if (!j.is_object() || !j.contains("day")) return;
+        if (!ing) {
+            ing = logIngestFor(id);
+            lock = unique_lock<mutex>(ing->m);
+        }
+    }
+    loadLogPos(appDir, id, *ing);
+    finishLogDay(appDir, id, *ing, getTimestampString("%Y-%m-%d"));
 }
 
 shared_ptr<RecIngest> recIngestFor(const string& id) {

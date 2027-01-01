@@ -14,6 +14,7 @@
 #include "Oidc.h"
 #include "StoreLimits.h"
 #include "MessageLimit.h"
+#include "LogDayCap.h"
 #include "RecordGaps.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
@@ -124,6 +125,11 @@ static void printHelp(bool verbose) {
         "                     listed or notified, and when the minute ends one summary\n"
         "                     event with the real counts is stored (and notified if it\n"
         "                     includes alerts) (default 1000; 0 = no limit)\n"
+        "  --max-log-mb-per-day <n>  log stored per app per day (this server's local\n"
+        "                     date), in MB of 1048576 bytes; over it lines are accepted\n"
+        "                     from the venue but not stored until midnight, the log says\n"
+        "                     where it stops and how many were not stored, and one alert\n"
+        "                     event is stored and notified (default 0 = no limit; 0-100000)\n"
         "  --bind <addr>      IPv4 address to listen on, for both the HTTP port and the\n"
         "                     command channel (default: all interfaces). E.g. 127.0.0.1\n"
         "                     behind a reverse proxy on the same machine.\n"
@@ -261,6 +267,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "host-selftest") return hostcheck::cmdSelftest(rest);
         // Not in the help either: the scheduled hours rules (ScheduledHours.h).
         if (cmd == "hours-selftest") return hours::cmdSelftest(rest);
+        // Not in the help either: daily stored-log limits (LogDayCap.h).
+        if (cmd == "log-day-cap-selftest") return logcap::cmdSelftest(rest);
         // Not in the help either: per-app venue message windows (MessageLimit.h).
         if (cmd == "message-limit-selftest") return msglimit::cmdSelftest(rest);
         // Not in the help either: the server retention limits (StoreLimits.h).

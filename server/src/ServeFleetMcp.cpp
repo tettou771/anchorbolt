@@ -94,7 +94,7 @@ Json fleetToolsList() {
     Json appArg = Json{{"app", {{"type", "string"}, {"description", "App id as shown by list_apps"}}}};
     Json tools = Json::array();
     tools.push_back(tool("list_apps",
-        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and the latest fps, uptime, memory and version from health.app, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit from health.venue (fields left out when absent). Output keys stay flat. hours says whether the app is inside its scheduled hours (in / out / unset, with nextFrom, the next start, when out); an offline app whose hours are out is expected to be off.",
+        "All apps this fleet server knows: id, live (venue reachable for commands), seconds since the venue last reported, unacked incident count, and the latest fps, uptime, memory and version from health.app, CPU % (cpuPercent: whole process, 100 = one busy core, can exceed 100; cpuThreadMaxPercent: busiest thread, at most 100) and git commit from health.venue (fields left out when absent). log.full means today's lines after log.since are not stored. hours says whether the app is inside its scheduled hours (in / out / unset, with nextFrom, the next start, when out); an offline app whose hours are out is expected to be off.",
         Json::object(), Json::array()));
     tools.push_back(tool("search_logs",
         "Case-insensitive substring search over an app's stored log lines (app log + supervisor events), newest day first. Great for 'what happened last night': try queries like ERROR, unresponsive, restarting, [update]. Lines start with the time this server got them; a time inside the text is the venue's own clock.",
@@ -241,6 +241,8 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
             hours::State hs = appHours(id, schedules, wallNow);
             e["hours"] = hours::kindName(hs.kind);
             if (hs.next) e["nextFrom"] = hours::momentJson(*hs.next);
+            Json log = logCapJson(st, wallNow);
+            if (g_maxLogBytesPerDay || log.contains("notStored")) e["log"] = std::move(log);
             list.push_back(e);
         }
         return mcpJson(list);
