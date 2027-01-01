@@ -3,8 +3,8 @@
 # `anchorbolt setup-autostart`, driven on a pseudo terminal (lib/pty-answers.py).
 #
 #   1. status and a run without a terminal: state only, nothing written.
-#   2. Registering: Enter asks again at the questions without a default, the
-#      default method follows the desktop session, the last [y/n] decides.
+#   2. Registering: no question has a default, the recommended method follows the
+#      desktop session, the last [y/n] decides.
 #   3. An entry changed by hand (a token in it is not shown), links and drop-ins,
 #      an entry written by an older version, both entries at once, a file of the same
 #      name that is not ours, a failing systemctl.
@@ -126,14 +126,14 @@ check '1. no terminal: the command to run' has "anchorbolt setup-autostart -p '$
 check '1. nothing was written' missing "$XDG_CONFIG_HOME"
 
 echo '--- 2. registering'
-check '2. no default at the menu and the last question' asks 0 "$MENU" '' "$MENU" r 'Method [1] :' '' '[y/n]' '' '[y/n]' n
+check '2. no default at any question' asks 0 "$MENU" '' "$MENU" r 'Method [1/2] :' '' 'Method [1/2] :' 1 '[y/n]' '' '[y/n]' n
 check '2. n writes nothing' eval 'has "Nothing changed." && missing "$UNIT" && missing "$DESK"'
-check '2. target active: the unit is the default, with the reason' has \
-    'Enter takes 1: graphical-session.target is active'
+check '2. target active: the unit is recommended, with the reason' eval \
+    'has "Recommended: 1 (systemd user unit)" && has "graphical-session.target is active, so"'
 check '2. quit' asks 0 "$MENU" q
 check '2. end of input' asks 0 "$MENU" ^D
 check '2. still nothing written' missing "$XDG_CONFIG_HOME"
-check '2. Enter takes the unit' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '2. register the unit' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '2. the file is named before the question' has "writes    $UNIT  (new file)"
 check '2. its whole content is shown' eval '! grep . "$UNIT" | sed "s/^/              /" | grep -Fvx -f "$T/out" | grep -q .'
 check '2. the unit runs start -p' grep -Fxq "ExecStart=$EXEC" "$UNIT"
@@ -149,28 +149,31 @@ check '2. status: state' has 'state        enabled, running now'
 check '2. status: how to stop it' has "systemctl --user stop $NAME.service"
 check '2. status: no difference' hasnt 'differs'
 cp "$UNIT" "$T/unit"
-check '2. again: nothing to change' asks 0 "$MENU" r 'Method [1] :' ''
+check '2. again: nothing to change' asks 0 "$MENU" r 'Method [1/2] :' '' 'Method [1/2] :' 1
+check '2. again: the one in use is recommended' eval 'has "Recommended: 1 (systemd user unit)" && has "it is used now."'
 check '2. again: says so' eval 'has "Already registered; nothing to change." && same_file "$UNIT" "$T/unit"'
 session up target
-check '2. a unit that is not enabled is enabled' asks 0 "$MENU" r 'Method [1] :' '' 'Enable it? [y/n]' y
+check '2. a unit that is not enabled is enabled' asks 0 "$MENU" r 'Method [1/2] :' 1 'Enable it? [y/n]' y
 check '2. enabled now, same file' eval '[ -e "$T/fake/enabled" ] && same_file "$UNIT" "$T/unit"'
 session up enabled running
 export DISPLAY=:99
 check '2. target not active: status says so' runs 0 setup-autostart status -p "$APP"
 check '2. target not active: the line' has 'graphical-session.target, which is not active now'
-check '2. to the desktop entry' asks 0 "$MENU" r 'Method [1] :' 2 '[y/n]' y
+check '2. to the desktop entry' asks 0 "$MENU" r 'Method [1/2] :' '' 'Method [1/2] :' 1 '[y/n]' y
+check '2. a unit in use that would not start here is not recommended' eval \
+    'has "Recommended: 1 (desktop autostart entry)" && has "the unit, used now, would not start on this desktop"'
 check '2. the removed file is named' has "removes   $UNIT"
 check '2. the running start is named' has "systemctl --user stop $NAME.service"
 check '2. one entry per app' eval '[ -f "$DESK" ] && missing "$UNIT" && missing "$T/fake/enabled"'
 check '2. the entry runs start -p' grep -Fxq "Exec=$EXEC" "$DESK"
 forget
-check '2. desktop without the target: the desktop entry is the default' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
-check '2. with the reason' has 'Enter takes 1: this desktop has not reached graphical-session.target'
+check '2. desktop without the target: the desktop entry' asks 0 "$MENU" r 'Method [1/2] :' '' 'Method [1/2] :' 1 '[y/n]' y
+check '2. with the reason' eval 'has "Recommended: 1 (desktop autostart entry)" && has "this desktop has not reached graphical-session.target"'
 check '2. desktop entry written' eval '[ -f "$DESK" ] && missing "$UNIT"'
 forget
 export SSH_CONNECTION='192.0.2.1 1 192.0.2.2 22'
 check '2. no desktop session: Enter asks again' asks 0 "$MENU" r 'Method [1/2] :' '' 'Method [1/2] :' 1 '[y/n]' y
-check '2. with the reason' has 'No default: no desktop session is seen from this terminal'
+check '2. with the reason' eval 'has "No recommendation: no desktop session is seen from this terminal" && hasnt "Recommended"'
 check '2. the chosen one is written' eval '[ -f "$UNIT" ] && missing "$DESK"'
 unset SSH_CONNECTION DISPLAY
 forget
@@ -205,6 +208,7 @@ mkdir -p "$(dirname "$UNIT")"
 cp "$T/unit" "$UNIT"
 session up target enabled
 check '3. both entries: no default' asks 0 "$MENU" r 'Method [1/2] :' '' 'Method [1/2] :' 1 '[y/n]' y
+check '3. both entries: said, with a recommendation' eval 'has "the one not chosen is removed" && has "Recommended: 1 (systemd user unit)"'
 check '3. both entries: one is left' eval '[ -f "$UNIT" ] && missing "$DESK"'
 mkdir -p "$UNIT.d"; printf '[Service]\n' > "$UNIT.d/more.conf"
 check '3. drop-in: shown' asks 0 "$MENU" s "$MENU" q
@@ -213,21 +217,21 @@ rm -r "${UNIT:?}.d"
 session up target enabled enable-fails
 sed 's/^RestartSec=.*/RestartSec=1/' "$T/unit" > "$UNIT"
 cp "$UNIT" "$T/before"
-check '3. enable fails: exit 1' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. enable fails: exit 1' asks 1 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. enable fails: the error' has 'fake enable error'
 check '3. enable fails: the file from before is back' same_file "$UNIT" "$T/before"
 check '3. enable fails: it says so' has 'is put back as it was.'
 check '3. enable fails: it was enabled and stays so' test -e "$T/fake/enabled"
 forget
-check '3. enable fails: new file' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. enable fails: new file' asks 1 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. enable fails: no file is left' missing "$UNIT"
 check '3. enable fails: it says so' has 'is removed again.'
 session up target enable-fails-late
-check '3. enable fails after making its link: new file' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. enable fails after making its link: new file' asks 1 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. neither file nor link is left' eval 'missing "$UNIT" && missing "$T/fake/enabled" && has "is removed again."'
 mkdir -p "$(dirname "$UNIT")"
 cp "$T/before" "$UNIT"
-check '3. enable fails after making its link: replaced file' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. enable fails after making its link: replaced file' asks 1 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. put back, and not enabled' eval 'same_file "$UNIT" "$T/before" && missing "$T/fake/enabled" && has "is put back as it was."'
 forget
 session up target
@@ -254,6 +258,24 @@ unset DISPLAY
 forget
 
 session up target enabled
+mkdir -p "$(dirname "$UNIT")"
+sed 's/^Environment=.*/Environment="PATH=\/elsewhere\/bin"/' "$T/unit" > "$UNIT"
+cp "$UNIT" "$T/path"
+check '3. only PATH differs: status' runs 0 setup-autostart status -p "$APP"
+check '3. only PATH differs: no difference said' eval 'hasnt differs && hasnt Environment && hasnt "by hand"'
+check '3. only PATH differs: no terminal' runs 1 setup-autostart -p "$APP"
+check '3. only PATH differs: not said there either' eval 'hasnt differs && hasnt Environment'
+check '3. only PATH differs: registering again' asks 0 "$MENU" r 'Method [1/2] :' 1 'Replace the file? [y/n]' n
+check '3. only PATH differs: shown before the question' eval \
+    'hasnt differs && has "now  \"PATH=/elsewhere/bin\"" && grep -Fq "new  \"PATH=$T/tools:" "$T/out" && same_file "$UNIT" "$T/path"'
+sed 's/^Restart=.*/Restart=always/' "$T/path" > "$UNIT"
+check '3. PATH and another line: status' runs 0 setup-autostart status -p "$APP"
+check '3. PATH and another line: only the other one' eval 'has differs && has "now  always" && hasnt Environment'
+sed '/^Environment=/d' "$T/unit" > "$UNIT"
+check '3. no PATH line at all: status' runs 0 setup-autostart status -p "$APP"
+check '3. no PATH line at all: a difference' eval 'has differs && has "now  (not there)"'
+forget
+session up target enabled
 SECRET=tc-0123456789abcdef
 mkdir -p "$(dirname "$UNIT")"
 sed "s/^ExecStart=.*/& --token $SECRET --pair $SECRET/; s/^Type=.*/&\nEnvironment=\"API_KEY=$SECRET x\" B=$SECRET\nExecStartPre=\/bin\/x \\\\\n  --token \\\\\n  $SECRET/" "$T/unit" > "$UNIT"
@@ -263,14 +285,14 @@ check '3. token: not in status' eval 'hasnt "$SECRET" && has "$EXEC --token *** 
 check '3. token: nor in the values of the environment' has 'now  "API_KEY=***" B=***'
 check '3. token: no terminal' runs 1 setup-autostart -p "$APP"
 check '3. token: not there either' hasnt "$SECRET"
-check '3. token: registering again' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' n
+check '3. token: registering again' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' n
 check '3. token: not in the plan' eval 'hasnt "$SECRET" && has "drops     --token *** --pair ***"'
 check '3. token: show the file' asks 0 "$MENU" s "$MENU" q
 check '3. token: shown as it is, and announced' eval 'has "$SECRET" && has "a token in it is not hidden here"'
 forget
 
 mkdir -p "$UNIT.d"; printf '[Service]\n' > "$UNIT.d/more.conf"
-check '3. drop-ins left from before: n' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' n
+check '3. drop-ins left from before: n' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' n
 check '3. drop-ins left from before: in the plan' has "leaves    $UNIT.d  (its drop-in files still apply)"
 forget
 
@@ -281,24 +303,24 @@ session up target enabled
 check '3. link: status' runs 0 setup-autostart status -p "$APP"
 check '3. link: said' has "a link to $T/elsewhere.service"
 session up target enabled enable-fails
-check '3. link: enable fails' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. link: enable fails' asks 1 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. link: in the plan' has 'the link is replaced, that file stays'
 check '3. link: put back as a link' [ "$(readlink "$UNIT")" = "$T/elsewhere.service" ]
 session up target enabled
-check '3. link: y' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. link: y' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. link: replaced, its file stays' eval '[ ! -L "$UNIT" ] && same_file "$UNIT" "$T/unit" && same_file "$T/elsewhere.service" "$T/before"'
 rm "${UNIT:?}"
 ln -s "$T/gone" "$UNIT"
 session up target
 check '3. dead link: status' runs 0 setup-autostart status -p "$APP"
 check '3. dead link: said' eval 'has "systemd user unit, but the file leads nowhere" && has "a link to $T/gone, which is not there" && hasnt "registered   no"'
-check '3. dead link: n' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' n
+check '3. dead link: n' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' n
 check '3. dead link: kept, and in the plan' eval '[ -L "$UNIT" ] && [ "$(grep -Fc "a link to $T/gone" "$T/out")" = 2 ]'
 session up target enable-fails
-check '3. dead link: enable fails' asks 1 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. dead link: enable fails' asks 1 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. dead link: put back' [ "$(readlink "$UNIT")" = "$T/gone" ]
 session up target
-check '3. dead link: y' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '3. dead link: y' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '3. dead link: replaced' eval '[ ! -L "$UNIT" ] && same_file "$UNIT" "$T/unit" && missing "$T/gone"'
 forget
 mkdir -p "$(dirname "$DESK")"
@@ -309,7 +331,7 @@ check '3. dead link: no link is left' [ ! -L "$DESK" ]
 echo '--- 4. removing, and an app from the config'
 forget
 session up target
-check '4. register' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '4. register' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '4. remove, n' asks 0 "$MENU" d '[y/n]' '' '[y/n]' n
 check '4. still there' eval 'has "deletes   $UNIT" && [ -f "$UNIT" ]'
 touch "$T/fake/running"
@@ -321,7 +343,7 @@ check '4. no app and no entry: exit 1' asks 1
 check '4. it lists where it looked' has "$APP/bin/myApp"
 mv "$T/myApp.away" "$APP/bin/player"
 printf '{"app":"bin/player"}\n' > "$APP/anchorbolt.json"
-check '4. app named by the config' asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+check '4. app named by the config' asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
 check '4. the entry names the folder' grep -Fxq "ExecStart=$EXEC" "$UNIT"
 forget
 
@@ -348,7 +370,7 @@ else
         mkdir -p "$APP"
         cp "$MAIN_APP/bin/player" "$APP/app"
         APP=$APP/app
-        check "5. $name: register" asks 0 "$MENU" r 'Method [1] :' '' '[y/n]' y
+        check "5. $name: register" asks 0 "$MENU" r 'Method [1/2] :' 1 '[y/n]' y
         unit=$(grep -Flx "X-AnchorBolt-App=$APP" "$XDG_CONFIG_HOME"/systemd/user/*.service)
         check "5. $name: systemd accepts the unit" verify "$unit"
         check "5. $name: status reads it back" runs 0 setup-autostart status -p "$APP"

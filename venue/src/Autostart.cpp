@@ -158,6 +158,23 @@ bool rawWords(const string& line, bool unit, vector<RawWord>& words) {
 
 const char* const kHidden = "***";
 
+// `value` with `mark` in place of each word from that character on (npos: all of it stays).
+string cutWords(const string& value, const vector<RawWord>& raw, const vector<size_t>& from, const string& mark) {
+    string out;
+    size_t done = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (from[i] == string::npos || (from[i] && from[i] >= raw[i].at.size())) continue;
+        const size_t cut = from[i] ? raw[i].at[from[i]] : raw[i].begin;
+        out += value.substr(done, cut - done) + mark;
+        // A quote opened before the cut is closed after it.
+        const char last = value[raw[i].end - 1];
+        if (from[i] && (last == '"' || last == '\'') &&
+            (value[raw[i].begin] == last || value[cut - 1] == last)) out += last;
+        done = raw[i].end;
+    }
+    return out + value.substr(done);
+}
+
 // From which character on each word is not shown (npos: all of it is). The values
 // of --token and --pair, also inside a word (sh -c "..."), and ANCHORBOLT_TOKEN.
 vector<size_t> secretFrom(const vector<string>& words) {
@@ -605,8 +622,22 @@ vector<pair<string, string>> settingsIn(const string& content, bool unit) {
     return out;
 }
 
-void printDifferences(const string& now, const string& next, bool unit) {
-    const auto a = settingsIn(now, unit), b = settingsIn(next, unit);
+// For the state only: PATH= is there, its value is not compared. It is the one of the
+// shell that registered the entry, so it differs in an SSH login without any edit.
+vector<pair<string, string>> settingsButPath(const string& content, bool unit) {
+    auto out = settingsIn(content, unit);
+    if (!unit) return out;
+    for (auto& [key, value] : out) {
+        vector<RawWord> raw;
+        if (trimWs(key) != "Environment" || !rawWords(value, unit, raw)) continue;
+        vector<size_t> from;
+        for (const auto& w : raw) from.push_back(w.text.rfind("PATH=", 0) == 0 ? 5 : string::npos);
+        value = cutWords(value, raw, from, "...");
+    }
+    return out;
+}
+
+void printDifferences(const vector<pair<string, string>>& a, const vector<pair<string, string>>& b, bool unit) {
     auto values = [](const vector<pair<string, string>>& from, const string& key) {
         vector<string> out;
         for (const auto& [k, v] : from) if (k == key) out.push_back(v);
@@ -697,9 +728,11 @@ void printState(const Target& t, const vector<Entry>& entries, const Session& se
         startimpl::printRefusalPlan(cout, runPath, startimpl::findConfig(t.path).file);
     for (const auto& e : entries) {
         Plan p;
-        if (e.dead || !makePlan(t, e.systemd, p) || settingsIn(e.content, e.systemd) == settingsIn(p.content, e.systemd)) continue;
+        if (e.dead || !makePlan(t, e.systemd, p)) continue;
+        const auto now = settingsButPath(e.content, e.systemd), next = settingsButPath(p.content, e.systemd);
+        if (now == next) continue;
         cout << "This entry differs from what would be written now (" << p.file.filename().string() << "):\n";
-        printDifferences(e.content, p.content, e.systemd);
+        printDifferences(now, next, e.systemd);
     }
 }
 
@@ -766,20 +799,8 @@ int writePlan(const Target& t, const Plan& p) {
     return 0;
 }
 
-// Enter takes the default (0 = there is none, asks again). 0 at end of input.
-int askMethod(int count, int preset) {
-    for (;;) {
-        cout << "Method [" << (preset ? to_string(preset) : "1/2") << "] : " << flush;
-        string line;
-        if (!getline(cin, line)) { cout << endl; return 0; }
-        line = trimWs(line);
-        if (line.empty() && preset) return preset;
-        for (int i = 1; i <= count; ++i) if (line == to_string(i)) return i;
-    }
-}
-
 // Which method: 1 = systemd user unit, 0 = desktop entry, -1 = no answer or none
-// possible. The default, and why it is the default, are on the screen.
+// possible. There is no default; which one is recommended, and why, is on the screen.
 int chooseMethod(const Target& t, const vector<Entry>& entries, const Session& session) {
     struct Method { bool systemd; string impossible, note; };
     Method unit{true, "", "started again after an error ("
@@ -794,19 +815,23 @@ int chooseMethod(const Target& t, const vector<Entry>& entries, const Session& s
         unit.note += "\n       starts only on a desktop that reaches graphical-session.target (not active now)";
     if (taken(desktopFile(t))) desktop.impossible = desktopFile(t).string() + " is not ours";
 
-    int preset = -1;   // as the result
+    int advised = -1;   // as the result
     string why;
     vector<const Entry*> used;
     for (const auto& e : entries) if (!e.dead) used.push_back(&e);
-    if (used.size() == 1) { preset = used[0]->systemd; why = "it is used now"; }
-    else if (used.size() > 1) why = "both are registered now; the one not chosen is removed";
-    else if (session.target) { preset = 1; why = "graphical-session.target is active, so this desktop starts the unit"; }
-    else if (session.desktop) { preset = 0; why = "this desktop has not reached graphical-session.target, which the unit waits for"; }
+    const bool unitWaits = session.desktop && !session.target;   // it would not start here
+    if (used.size() == 1 && !(used[0]->systemd && unitWaits)) { advised = used[0]->systemd; why = "it is used now"; }
+    else if (session.target) { advised = 1; why = "graphical-session.target is active, so this desktop starts the unit"; }
+    else if (session.desktop) {
+        advised = 0;
+        why = used.size() == 1 ? "the unit, used now, would not start on this desktop: graphical-session.target is not active"
+                               : "this desktop has not reached graphical-session.target, which the unit waits for";
+    }
     else why = "no desktop session is seen from this terminal, so it cannot be told\n"
                "whether the desktop reaches graphical-session.target, which the unit waits for";
 
     vector<Method> methods = {unit, desktop};
-    if (preset == 0) swap(methods[0], methods[1]);
+    if (advised == 0) swap(methods[0], methods[1]);
     vector<Method> possible;
     cout << "\nHow should it start?\n";
     for (const auto& m : methods) {
@@ -825,10 +850,12 @@ int chooseMethod(const Target& t, const vector<Entry>& entries, const Session& s
         cout << "Only one is possible, so it is not asked.\n";
         return possible[0].systemd;
     }
-    if (preset < 0) cout << "No default: " << why << ".\n";
-    else cout << "Enter takes 1: " << why << ".\n";
-    int answer = askMethod(2, preset < 0 ? 0 : 1);
-    return answer ? possible[answer - 1].systemd : -1;
+    if (used.size() > 1) cout << "Both are registered now; the one not chosen is removed.\n";
+    if (advised < 0) cout << "No recommendation: " << why << ".\n";
+    else cout << "Recommended: 1 (" << methodName(advised) << "), because\n" << why << ".\n";
+    cout << "No default here: Enter asks again.\n";
+    char answer = askChoice("Method [1/2] : ", "12");
+    return answer ? possible[answer - '1'].systemd : -1;
 }
 
 // Options someone added to the command of an entry, which a new one does not have.
@@ -893,7 +920,7 @@ int doRegister(const Target& t, const vector<Entry>& entries, const Session& ses
         printIndented(p.content);
         if (current && !current->dead) {
             cout << "  changes\n";
-            printDifferences(current->content, p.content, p.systemd);
+            printDifferences(settingsIn(current->content, p.systemd), settingsIn(p.content, p.systemd), p.systemd);
         }
     }
     const fs::path config = startimpl::findConfig(t.path).file;
@@ -1067,19 +1094,7 @@ string autostartShown(const string& key, const string& value, bool unit) {
             size_t eq = words[i].find('=');
             from[i] = eq == string::npos ? 0 : words[i].compare(0, eq, "PATH") == 0 ? string::npos : eq + 1;
         }
-    string out;
-    size_t done = 0;
-    for (size_t i = 0; i < raw.size(); ++i) {
-        if (from[i] == string::npos || (from[i] && from[i] >= raw[i].at.size())) continue;
-        const size_t cut = from[i] ? raw[i].at[from[i]] : raw[i].begin;
-        out += value.substr(done, cut - done) + kHidden;
-        // A quote opened before the cut is closed after it.
-        const char last = value[raw[i].end - 1];
-        if (from[i] && (last == '"' || last == '\'') &&
-            (value[raw[i].begin] == last || value[cut - 1] == last)) out += last;
-        done = raw[i].end;
-    }
-    return out + value.substr(done);
+    return cutWords(value, raw, from, kHidden);
 }
 
 string autostartContent(const fs::path& app, const fs::path& program, bool unit) {
