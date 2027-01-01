@@ -1369,16 +1369,18 @@ guarantee needs an OS reinstall.
 
 **Remote desktop.** If the venue machine has RustDesk, AnyDesk, TeamViewer or
 Chrome Remote Desktop installed, `anchorbolt start` finds it (at startup and
-every 10 minutes) and the app's detail view shows a **remote desktop** box:
-the ID with **Copy ID**, and a button that opens your own client —
+every 10 minutes) and the app's detail view shows a **remote desktop** box: the
+ID with **Copy ID**, and a button that opens your own client —
 `rustdesk://<ID>`, `anydesk:<ID>`, Chrome Remote Desktop's page; for
 TeamViewer, **Copy command** gives `TeamViewer -i <ID>`. Nothing to configure.
 AnchorBolt only asks the tool for its ID, with the tool's own command where it
 has one: it changes no setting itself, never reads or sends a password, and the
 links carry the ID only. (Whether a tool writes files of its own when asked is
-up to the tool; RustDesk can save its ID to the user's RustDesk config.) A tool
-whose ID can't be read (or looks wrong) shows as "installed, ID unknown",
-without a link; the `remote desktop scan:` line in `start`'s log says why.
+up to the tool: RustDesk can write the `RustDesk.toml` of the user that runs
+`start`, the file with its ID, password and key pair, and creates it for a
+user that never ran RustDesk. `start` does not open that file.) A tool whose ID
+can't be read (or looks wrong) shows as "installed, ID unknown", without a
+link; the `remote desktop scan:` line on `start`'s console says why.
 
 Before you rely on it:
 

@@ -2918,8 +2918,8 @@ The TeamViewer ID on Windows and macOS and `teamviewer info` without root are
 unofficial paths; when they give nothing the tool shows as installed with the
 ID unknown.
 
-`start` logs what the scan found, one line whenever that changes (not every
-scan):
+`start` says on its console what the scan found, one line whenever that changes
+(not every scan):
 
 ```
 remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
@@ -2927,20 +2927,23 @@ remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but it
 
 The reason is the command's exit status, `timed out`, `no output`, `no valid ID
 in its output`, `not executable by this user` or the like; the line never has
-an ID, a tool's output or a path. An ID that changes to another one is not a
-new line (serve records that as an event, below). `anchorbolt
-remote-desktop-selftest` (not in the help) checks how the answers are read.
+an ID, a tool's output or a path. It is on the console only (the journal when
+the systemd user unit runs `start`), not in the supervisor log, so it is not
+sent to the server. An ID that changes to another one is not a new line (serve
+records that as an event, below). `anchorbolt remote-desktop-selftest` (not in
+the help) checks how the answers are read.
 
 **What it never does.** It changes no setting of a tool itself: it only asks
 each tool for its ID and version with the tool's own command, and never runs
 one with anything but `--get-id`, `--get-alias`, `--version` or `info`. Whether
 a tool writes files of its own when asked is the tool's behaviour: RustDesk's
-`--get-id` can save the ID to the calling user's RustDesk config, and makes one
-there when none exists. `start` itself never opens a file with secrets: RustDesk's `RustDesk.toml`
-(password, key pair), AnyDesk's `service.conf` / `system.conf`, TeamViewer's
-`global.conf`, Chrome Remote Desktop's host config. From `RustDesk2.toml` it
-keeps the two keys above and skips every other line. The server never
-receives or stores a password, key or token of these tools.
+`--get-id` can write the calling user's `RustDesk.toml`, the file that holds
+its ID, salt, password and key pair, and creates it for a user that never
+ran RustDesk (for example one that only runs `start`). `start` itself never
+opens a file with secrets: that `RustDesk.toml`, AnyDesk's `service.conf` /
+`system.conf`, TeamViewer's `global.conf`, Chrome Remote Desktop's host config.
+From `RustDesk2.toml` it keeps the two keys above and skips every other line.
+The server never receives or stores a password, key or token of these tools.
 
 **The report.** A record of its own, kind `remote-desktop`, carries
 `[{tool, id?, alias?, version?, config?, server?, apiServer?}]` when the scan
