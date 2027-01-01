@@ -1263,6 +1263,11 @@ PYEXEC
     ENTRY_EXEC=()
     while IFS= read -r word; do ENTRY_EXEC+=("$word"); done < "$T/entry-exec"
     check "5h. the entry runs start -p <folder>" [ "${ENTRY_EXEC[*]}" = "$BIN start -p $ENTRY_PROJECT" ]
+    unread_notes() {  # notes about a config that is not read, since $ENTRY_AFTER
+        curl -sf --max-time 2 "$URL/api/alert/$APP_ID?after=$ENTRY_AFTER" |
+            jq -r '.alerts[] | select(.event == "note" and (.text | contains(" is not read "))) | .text'
+    }
+    unread_note_once() { [ "$(unread_notes)" = "$left_out" ]; }
     start_entry_home() {  # the entry's command, run from $ENTRY_HOME
         rm -f "$T/app.pid"
         : > "$T/entry-start.log"
@@ -1286,9 +1291,11 @@ PYEXEC
         check "5h. $1: the app runs in the folder next to the config" \
             [ "$(readlink "/proc/$(app_pid)/cwd")" = "$ENTRY_PROJECT/work" ]
     }
+    ENTRY_AFTER=$(start_event_cursor)
     start_entry_home
     entry_home_refuses "empty folder"
     check "5h. empty folder: no config is left out" [ "$(grep -Fc 'is not read' "$T/entry-start.log")" = 0 ]
+    check "5h. empty folder: no note about it" eval 'heartbeats_continue && [ -z "$(unread_notes)" ]'
     stop_venue
     printf '%s\n' '{"denyReboot":true}' > "$ENTRY_HOME/anchorbolt.json"
     start_entry_home
@@ -1297,6 +1304,9 @@ PYEXEC
     left_out="$ENTRY_HOME/anchorbolt.json is not read (config: $ENTRY_PROJECT/anchorbolt.json); to use it, pass --config $ENTRY_HOME/anchorbolt.json"
     check "5h. the config left out is named once" [ "$(grep -Fc 'is not read' "$T/entry-start.log")" = 1 ]
     check "5h. it is named with the way to use it" grep -Fq "$left_out" "$T/entry-start.log"
+    check "5h. the same line arrives as a note" ab_wait_until 30 unread_note_once
+    check "5h. a later heartbeat" heartbeats_continue
+    check "5h. the note stays one" unread_note_once
     stop_venue
     rm -f "$ENTRY_PROJECT/anchorbolt.json"
     LOSS='this start refuses less than the last one: call is not refused any more (was set by config "denyCall": true)'
