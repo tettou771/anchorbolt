@@ -19,7 +19,11 @@
 #
 #   scripts/dev/setup-autostart-smoke.sh <path to anchorbolt binary>
 #
-# Needs python3 and git. Takes about 30 seconds. KEEP=1 keeps the temp dir.
+# Needs python3 and git. Takes about 15 seconds. KEEP=1 keeps the temp dir.
+#
+# Checks that print a SKIP line where something is not there: desktop-file-validate
+# reading the entries (3, 9), systemd-analyze reading the units (9), and the entries a
+# released binary writes (5), which run only with ANCHORBOLT_0_13_0=<path to v0.13.0>.
 set -u
 
 BIN=${1:-}
@@ -378,6 +382,8 @@ if [ -n "${ANCHORBOLT_0_13_0:-}" ]; then
         check "5. v0.13.0 $old: replace" asks 0 "$MENU" r '[y/n]' y
         check "5. v0.13.0 $old: pair, no enabled link" eval 'same_file "$UNIT" "$T/unit" && same_file "$DESK" "$T/trigger" && missing "$WANTS"'
     done
+else
+    echo 'SKIP 5. entries written by a released v0.13.0 (ANCHORBOLT_0_13_0 is not set)'
 fi
 forget
 pair
