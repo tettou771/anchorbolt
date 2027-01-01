@@ -24,7 +24,7 @@ smoke=(
     libcurl4-openssl-dev libfontconfig-dev libjpeg-turbo8-dev
     libavcodec-dev libavformat-dev libswscale-dev libavutil-dev
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-    jq curl liblz4-1 inotify-tools iproute2 procps strace tzdata
+    jq curl desktop-file-utils liblz4-1 inotify-tools iproute2 procps strace tzdata
 )
 real_app=(build-essential cmake pkg-config xvfb libgl1-mesa-dri mesa-utils)
 
