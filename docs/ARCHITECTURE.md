@@ -970,8 +970,10 @@ server's local midnight.
   with them; the size is read from the file. Started with a larger cap, or
   without one, serve stores lines again the same day and a row says so
   (`"again"`); with a smaller one nothing already stored is removed. An older
-  serve on the same directory ignores `day` and drops it. After a power loss
-  some lines can be counted twice as not stored.
+  serve on the same directory ignores `day` and drops it: back on this version
+  the same day, the count of lines not stored starts over, and an app that
+  reaches the cap again gets a second marker row and a second alert. After a
+  power loss some lines can be counted twice as not stored.
 
 **Retention** is serve-wide, not per app. `--keep-days` (default 90) is the
 fallback for `--keep-log-days` (log JSONL), `--keep-heartbeat-days` (heartbeat
