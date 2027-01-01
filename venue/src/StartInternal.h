@@ -383,6 +383,7 @@ bool parseArgs(const vector<string>& args, StartOptions& opt);
 bool loadConfig(const fs::path& path, StartOptions& opt);
 bool loadStartConfig(const vector<string>& args, StartOptions& opt);
 fs::path configAppInFolder(const StartOptions& opt);
+bool isCurrentFolder(const fs::path& path);
 string installFolderName(const fs::path& runPath);
 fs::path pairTokenFile(const fs::path& runPath);
 

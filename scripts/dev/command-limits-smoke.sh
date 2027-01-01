@@ -1664,11 +1664,12 @@ silent_log() {  # text
     curl -sf --max-time 2 "$URL/api/log/$APP_ID?after=$SILENT_LOG_AFTER" |
         jq -e --arg text "$1" '.lines | any(.text | contains($text))' >/dev/null
 }
-for scenario in removed replaced untouched; do
+for scenario in removed replaced untouched blocked; do
     case $scenario in
         removed) step='rm -f mcpapp; exit 3' ;;
         replaced) step="rm -f mcpapp; printf 'cut off\\n' > mcpapp; exit 3" ;;
         untouched) step='exit 3' ;;
+        blocked) step='rm -f mcpapp; mkdir mcpapp; exit 3' ;;
     esac
     jq -n --arg step "$step" '{noScreenshots:true, update:[$step]}' > "$ENTRY_CONFIG"
     start_venue "$T/reboot-ok"
@@ -1677,8 +1678,24 @@ for scenario in removed replaced untouched; do
     r=$(cmd '{"action":"update"}')
     check "6f3. $scenario: update accepted" jq -e '.ok == true' <<<"$r"
     check "6f3. $scenario: the failure is in the log" ab_wait_until 20 silent_log 'update FAILED (exit 3)'
+    if [ "$scenario" = blocked ]; then
+        check "6f3. blocked: the log says that the binary could not be put back" \
+            ab_wait_until 10 silent_log '[update] the previous binary could not be put back: '
+        check "6f3. blocked: no line says that the previous binary is used" \
+            [ "$(silent_log 'previous binary is used' && echo yes)" = "" ]
+        # Nothing to start: start gives up.
+        ab_wait_or_fail "$START_PID" 20; wait "$START_PID"; status=$?; START_PID=
+        check "6f3. blocked: start ends with status 1" [ "$status" = 1 ]
+        check "6f3. blocked: the directory stays" rmdir "$VENUE_APP"
+        cp "$T/before-silent-step" "$VENUE_APP"
+        chmod +x "$VENUE_APP"
+        continue
+    fi
     if [ "$scenario" != untouched ]; then
         check "6f3. $scenario: the log says that the binary was put back" ab_wait_until 10 silent_log '[update] the previous binary was put back'
+    else
+        check "6f3. untouched: the log says that the binary is the same" \
+            ab_wait_until 10 silent_log '[update] the binary is still the one from before the update'
     fi
     check "6f3. $scenario: the binary is the old one" cmp -s "$T/before-silent-step" "$VENUE_APP"
     check "6f3. $scenario: the app starts again after the failed step" wait_app "$old"

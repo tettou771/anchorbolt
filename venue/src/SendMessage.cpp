@@ -360,7 +360,7 @@ int cmdSendMessage(const vector<string>& narrowArgs) try {
         if (!literal && a == "--") { literal = true; continue; }
         if (!literal && a == "--alert") { level = "alert"; continue; }
         if (!literal && a == "-p") {
-            if (++i == args.size()) return failure(1, "-p needs a path");
+            if (++i == args.size() || args[i].empty()) return failure(1, "-p needs a value");
 #ifdef _WIN32
             path = haveWide ? fs::path(wide[i]) : fs::path(args[i]);
 #else
