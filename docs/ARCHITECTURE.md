@@ -613,8 +613,9 @@ and line count (`"pos"`). Each position file
 (`recpos.json`, `logpos.json`) lists the size of every plain daily file it
 covers, and has an fsynced twin (`*.checkpoint.json`) written only for what no
 row tells — a new spool or log source, records settled without a row (images,
-refused, gone from the venue), a log batch without lines — and every 4 MiB of
-rows. On the first request from an app after a start, the server takes the
+refused, gone from the venue), a log batch without lines, the first lines past
+the [daily log cap](#storage-and-retention) — and every 4 MiB of
+rows (lines past that cap count too). On the first request from an app after a start, the server takes the
 newer readable copy and reads back the rows appended past it, so after a kill
 or a power loss the positions it reports match what the files hold: nothing
 acknowledged is lost, and a resend of a request whose reply was lost is not
@@ -933,6 +934,43 @@ body and is not read. A refused record is logged; refused
 request bodies are logged at most once a minute per status, with a count. JSON
 endpoints (`/mcp`, the dashboard API, and the venues' log and control requests)
 require `Content-Type: application/json`; `anchorbolt start` already sends it.
+
+**Daily log cap.** `serve --max-log-mb-per-day <n>` (0–100000, default 0 = no
+cap; 1 MB = 1,048,576 bytes) limits the log stored per app and day, the same
+for every app. What counts is the size of the day's `log-<day>.jsonl`: the
+stored JSON rows of the app and the supervisor, before compression. The day is
+the server's local date when the lines arrive, so a backlog sent after the
+venue was offline counts on the day it arrives, and the new day starts at the
+server's local midnight.
+
+- Lines are stored up to the last one that fits. After that no line of that
+  source is stored for the rest of the day, also not a shorter one, so the
+  stored log has one end and no gaps. The supervisor's lines have 1 MB more, so
+  restarts stay visible when the app fills the day.
+- The venue gets the same answer and does not send the lines again
+  ([protocol](PROTOCOL.md#post-apivapplog)). They are left in the venue's log
+  files for `--log-keep` days; with `--no-disk` they are kept nowhere. There is
+  no command to fetch them. The cap does not reduce what the venue sends.
+- In the stored log, a row of source `sup` that starts with `[server]` and has
+  a `cap` object marks where a source stopped (`kind: "reached"`). When the day
+  is over, its last row has the totals (`"total"`: lines, bytes, from, to),
+  written with the next day's first batch or by the hourly pass. Read `cap`,
+  not the text: an app can write the same text, but not `cap`.
+- One `alert` event per app and day says that the cap was reached; it counts on
+  the badge and is notified.
+- `/api/apps` has `log` per app: `day`, `bytes` and `limitBytes` (0 = no cap)
+  for today, `full` and `since` (unix time) while lines are not being stored,
+  `notStored` (`lines`, `bytes`, `from`, `to`) once some were not, `resetsAt`
+  (the next local midnight), and `venueKeeps` (false for a `--no-disk` venue).
+  `/api/log/<id>?date=` has `notStored` for that day, and `/api/logdays/<id>`
+  has the server's date as `today`. The MCP `list_apps` gives the same `log`
+  when there is a cap.
+- The counts are kept in `logpos.json` (`day`), so a restart of serve goes on
+  with them; the size is read from the file. Started with a larger cap, or
+  without one, serve stores lines again the same day and a row says so
+  (`"again"`); with a smaller one nothing already stored is removed. An older
+  serve on the same directory ignores `day` and drops it. After a power loss
+  some lines can be counted twice as not stored.
 
 **Retention** is serve-wide, not per app. `--keep-days` (default 90) is the
 fallback for `--keep-log-days` (log JSONL), `--keep-heartbeat-days` (heartbeat

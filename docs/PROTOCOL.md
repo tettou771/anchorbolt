@@ -531,13 +531,25 @@ position (same `file` and `end`) is the resend of one whose reply was lost:
 confirmed, not appended again. Each line is stored with the server's local
 time (`HH:MM:SS`) in `log-<server day>.jsonl`.
 
+**With a daily cap, a `200` does not mean that every line is stored.** The
+server can limit the log it stores per app and day
+(`serve --max-log-mb-per-day`, see [Limits](#limits)). A batch past the cap is
+received as always: the reply is the same `200`, `pos` is the end of the whole
+batch, and the venue goes on from there without sending the lines again. Its
+lines are stored up to the last one that fits, and no further line of that
+source is stored that day. The reply does not say so. It is visible at the
+server: marker rows in the day's stored log (where it stops, and the totals of
+the lines that were not stored as the day's last row), `notStored` in
+`/api/log/<app>?date=` and in `/api/apps`, and one `alert` event a day. The
+venue's own log files are not touched.
+
 Reply `200`:
 
 | field | type | meaning |
 |---|---|---|
 | `ok` | bool | true |
 | `proto`, `protoMin`, `protoMax` | string | see [Protocol numbers](#protocol-numbers) |
-| `pos` | `{file, end}` or `null` | the server's position for `src` now |
+| `pos` | `{file, end}` or `null` | the server's position for `src` now: what it has received, stored or past the daily cap |
 
 Errors: `log_moved` (409, with `pos`: the venue moves its cursor there),
 `storage_full` (507: nothing appended, the position stays),
@@ -733,7 +745,9 @@ update the version kept for the dashboard. Errors: the common ones, and
 "Slowly" = the request (or the same batch) is tried again in 60 s; the data
 stays where it is. The venue never drops data on an error: only a record the
 server names in `refused`, or a message over `--messages-per-min`, is settled
-without being stored, and a log line only in the 413 case below.
+without being stored, and a log line only in the 413 case below. A log line
+past the server's daily cap is answered `200` and not stored there; to the
+venue it is delivered.
 
 A "valid `proto`" in a reply: `proto`, `protoMin` and `protoMax` are valid
 numbers, `protoMin` ≤ `proto` ≤ `protoMax`, and `proto` is within the venue's
@@ -821,6 +835,7 @@ venue's protocol now`.
 | held control polls | one per app, `serve --max-held-polls <n>` in all (0–2048, default 256, 0 = none held); each at most 25 s; request (headers and body) at most 64 KiB (otherwise answered at once, `waitSec: 0`) |
 | pairing code | 6 digits, 600 s, single use; 10 failures in 10 min lock redemption |
 | log batch (venue) | 500 lines, 256 KiB of file text |
+| stored log per app and server day | `serve --max-log-mb-per-day <n>` (0–100000 MB of 1,048,576 bytes, default 0 = no cap); `sup` lines have 1 MB more; the rest is answered `200` and not stored |
 | live | 30 fps at most; `maxWidth` 320–3840 |
 | venue request timeouts | records and log 10 s (exit drain 3 s); control 10 s, 30 s with results (exit 2 s); live 5 s (detail 30 s); pair and whoami 5 s |
 | whoami retries (venue) | without a known id: 5, 10, 20, 40, then 60 s for no answer, 5xx, 429 or 408; 60 s otherwise. Checks after a refusal under a known id: at most once a minute across all channels |
@@ -838,6 +853,12 @@ a clean serve stop), any counts become one summary event with `origin: "server"`
 It is an `alert` if any counted message was an alert, otherwise a `note`.
 Event types `restart`, `up`, `down`, `update`, `stop` and server-made events
 are not limited; counts stay in memory.
+
+`--max-log-mb-per-day` counts the stored rows of both log sources together, by
+the size of the day's file. The day is the server's local date when the batch
+arrives, whatever times the lines contain: a backlog sent after the venue was
+offline counts on the day it arrives. Each day has its own room, from the
+server's local midnight.
 
 ## Ids and times
 
