@@ -1458,7 +1458,8 @@ the Windows System log does not always have an entry 1074 for a forced restart.
 
 **Afterwards.** Whether the app runs again after the reboot depends on how the
 machine is set up to start it; that is up to whoever administers it, and `start`
-does not check it. `anchorbolt setup-autostart` is one way on Linux: its entry starts
+does not check it. `anchorbolt setup-autostart` is one way on Linux
+([Start at login](#start-at-login-linux)): it starts
 when the user logs in to the desktop, so without anyone at the machine it also needs
 automatic login (`anchorbolt kiosk`, item `autologin`). A system unit of your own or,
 on Windows, Task Scheduler are others.
@@ -1468,6 +1469,56 @@ lets an unprivileged user reboot from an active local session, that is a login a
 machine itself such as a desktop login; from an SSH login or a service it does not,
 unless the machine is set up to allow it. The command never asks for a password. On
 Windows the user needs the right to shut the system down.
+
+---
+
+## Start at login (Linux)
+
+`anchorbolt setup-autostart` and `deploy --autostart` write one registration of two files
+in the user's home. They share a name made from the app's folder name and a hash of its path, and each
+has a line `X-AnchorBolt-App=<path>`; a file without that line is never changed.
+
+```
+desktop login
+  └─ ~/.config/autostart/<name>.desktop      run by the desktop, once per login
+       ├─ systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP
+       └─ systemctl --user restart <name>.service
+            └─ ~/.config/systemd/user/<name>.service
+                 └─ anchorbolt start -p <app>    Restart=on-failure
+```
+
+**Why two files.** What a desktop reaches at login differs: GNOME and KDE Plasma start
+`graphical-session.target`, Raspberry Pi OS, Xfce, LXDE and plain compositors do not, so a unit
+enabled for that target starts on some desktops only, and whether it will cannot be told from an
+SSH login. `~/.config/autostart` is read by all of them except plain compositors. A desktop entry that
+runs `start` itself is not started again after an error, some desktops ignore its
+`Path=`, and some allow it only 5 s to end. So the entry gives the signal and systemd
+does the rest: restart, working directory, journal, 90 s to stop.
+
+**The entry.** `import-environment` names its variables, so nothing else of the session is
+handed over. It comes first, in the same shell, because a unit that runs already does not get
+variables that arrive later. The verb is `restart`, not `start`: where a `start` is left over from an
+earlier login, its display is gone, and `start` would leave it as it is. The
+price is that a second desktop login of the same user restarts the app. The entry must not have
+`X-systemd-skip=true`: desktops that start entries through systemd would skip it, and
+nothing else starts the unit.
+
+**The unit.** It has no `[Install]` section, so `is-enabled` says `static`. `After=` and
+`PartOf=graphical-session.target` order it and stop it at the logout on desktops that reach the target;
+on others they have no effect. There it ends with the user manager, about 10 s after
+the user's last session, and it stays while another session or lingering keeps the user manager. During
+those 10 s the display is gone already, so the app may end first and be recorded as a `restart`.
+Exit status 3 (another `start` has this app) is not retried.
+
+**Writing and removing.** Both files are written, or neither: when a step fails, what
+was there before is put back, and the message says what is there now. Removing takes both.
+An entry by an earlier version, a unit enabled for `graphical-session.target` or a
+desktop entry that runs `start` directly, is shown as what it is and replaced only after a
+yes in `setup-autostart`.
+
+On a Linux that does not run systemd, the desktop entry runs `start` directly, and nothing starts
+it again after an error. sway, and labwc outside Raspberry Pi OS, need
+[one line in their own config](GET_STARTED.md#11-set-up-a-fresh-venue-machine).
 
 ---
 
@@ -3175,7 +3226,7 @@ stop.
 
 | platform, how it is stopped | what the supervisor gets | result |
 |---|---|---|
-| Linux, `anchorbolt setup-autostart` unit (logout, shutdown, reboot) | SIGTERM, to the supervisor and the app at the same moment | `stop … system shutdown` at a shutdown (asked of `systemctl is-system-running`), `stop` at a logout |
+| Linux, `anchorbolt setup-autostart` unit (logout, shutdown, reboot) | SIGTERM, to the supervisor and the app at the same moment | `stop … system shutdown` at a shutdown (asked of `systemctl is-system-running`), `stop` at a logout. On a desktop that does not reach `graphical-session.target` the SIGTERM of a logout comes when the user manager ends, about 10 s after the last session, and not at all while another session or lingering keeps it (below) |
 | Linux, started in a terminal that is closed | SIGHUP | `stop … terminal closed` |
 | Linux, shutdown with the app ending first (its display is gone) | `systemctl is-system-running` says `stopping` | `stop … system shutdown`, no `restart` |
 | macOS, launchd at shutdown | SIGTERM, then SIGKILL after launchd's exit timeout | `stop` (no reason: macOS is not asked) |

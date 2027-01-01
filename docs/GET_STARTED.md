@@ -1101,8 +1101,8 @@ state.
 1. `Set up this Ubuntu machine for exhibition use? [y/n]` — only on Ubuntu
    with GNOME. A yes runs `anchorbolt kiosk` (below).
 2. `Start this app automatically at login? [y/n]` — printed just above it is
-   what a yes writes: the unit file, its `ExecStart` and `WorkingDirectory`
-   lines. A yes registers it; `anchorbolt setup-autostart` (below) shows, changes
+   what a yes writes: the two files, with their `Exec`, `ExecStart` and
+   `WorkingDirectory` lines. A yes registers it; `anchorbolt setup-autostart` (below) shows, changes
    or removes it later.
 
 Neither has a default: Enter alone asks again. Answer in advance with
@@ -1139,67 +1139,105 @@ anchorbolt setup-autostart status -p myApp   # show the state only
 ```
 
 `-p` takes what `start -p` takes (default: the current directory). The command
-shows what is registered for the app — the file, the command line, the working
-directory, the config that `start` will read, whether it runs — and then asks what to
-do: register, remove, show the file, or quit. To register, it asks how the app should
-start and shows the whole file it is going to write; only after the last `[y/n]` does
-it write anything. No question has a default: Enter alone asks again. At the question
-about the method it names the one it recommends here, and why.
+shows what is registered for the app — the files, the command line, the working
+directory, the `PATH`, the config that `start` will read, whether it runs — and then
+asks what to do: register, remove, show the files, or quit. To register, it shows the
+whole content of what it is going to write and asks once whether to do it; only after
+that `[y/n]` does it write anything. No question has a default: Enter alone asks again.
 
 What it registers is `anchorbolt start -p <app>` when this user logs in to the
 desktop; the server URL and token come from the identity saved when you paired
 by hand, so pair first. It does **not** start anything now: start it by hand
 this time. A second `anchorbolt start` for the same app refuses to run (exit
-status 3), so the login entry never doubles one you started yourself. Removing an
-entry does not stop a `start` that runs; the command prints how to stop it.
+status 3), so the login entry never doubles one you started yourself. Removing the
+registration does not stop a `start` that runs; the command prints how to stop it.
 
-On Linux there are two methods, neither needs root. Other operating systems are not
-supported yet.
+Other operating systems are not supported yet. On Linux it writes two files that
+belong together, the same on every desktop; no root is needed:
 
-| method | file | when it is recommended |
-|---|---|---|
-| systemd user unit | `~/.config/systemd/user/` | the desktop has reached `graphical-session.target` |
-| desktop autostart entry | `~/.config/autostart/` | this is a desktop session and that target is not active (the unit would never start there), or `systemctl --user` does not answer |
+| file | what it does |
+|---|---|
+| `~/.config/autostart/<name>.desktop` | the desktop runs it at login. It hands the display variables of this login to the systemd user manager and starts the unit |
+| `~/.config/systemd/user/<name>.service` | a systemd user unit that runs `anchorbolt start -p <app>` and starts it again if it exits with an error |
 
-For an app that is registered already, the method in use is recommended, unless it is a
-unit that would not start on this desktop. From an SSH login without a desktop nothing is
-recommended, because it cannot be told whether the desktop will reach that target. Where
-only one method is possible, it is not asked.
+The unit is not enabled for any target: `systemctl --user is-enabled` says `static`, and
+that is how it should be, because the desktop entry starts it. If one of the two files is
+missing, `setup-autostart` says *half registered*, and registering again completes it.
 
-The unit starts with the graphical session and restarts AnchorBolt if it exits with an
-error — for example while the app binary is missing during an update. It
+```bash
+systemctl --user status anchorbolt-myApp-1a2b3c4d.service       # does it run
+journalctl --user -u anchorbolt-myApp-1a2b3c4d.service          # what start printed
+systemctl --user stop anchorbolt-myApp-1a2b3c4d.service         # stop it until the next login
+```
+
+After an error — for example while the app binary is missing during an update — the unit
 waits 5 s the first time, the wait growing to 5 minutes over 6 restarts
 (`RestartSec=5`, `RestartSteps=6`, `RestartMaxDelaySec=300`), then retries
 every 5 minutes and never gives up, so the machine comes back by itself once
 the cause is gone; the count starts over at each login. `RestartSteps=` needs
 systemd 254 or newer (Ubuntu 24.04 has 255); with an older systemd the unit
-retries every 30 s instead. A desktop autostart entry is started once per login and not
-again after an error.
+retries every 30 s instead.
 
-If an entry was edited by hand, or points at an `anchorbolt` in another place, the
+**Logout and a second login.** At a logout `start` ends, and the app with it: at once on
+desktops that stop `graphical-session.target` (GNOME, KDE Plasma), on others about 10 s
+later, when the user manager ends. There it keeps running after the logout if the user
+still has another login (SSH) or lingering is on (`loginctl show-user $USER -p Linger`).
+At each desktop login the entry *restarts* the unit, so a `start` that was left over
+comes back with the display of the new login. This also means that a second desktop login
+of the same user, for example over remote desktop, restarts the app and moves it there.
+
+**Desktops that need one more line.** The entry works where the desktop runs the files in
+`~/.config/autostart`: GNOME, KDE Plasma, Xfce, LXDE and Raspberry Pi OS do. A compositor on its
+own does not read them: sway, and labwc outside Raspberry Pi OS. Register as usual, then
+put the start in the compositor's own config, with the unit's name from
+`setup-autostart status`:
+
+```bash
+# sway: ~/.config/sway/config (one line)
+exec systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP && systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
+
+# labwc: ~/.config/labwc/autostart (one line)
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP; systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
+```
+
+Do not add the line where the desktop reads `~/.config/autostart` (also a sway or labwc that you
+set up to do so): the app would be restarted once at each login.
+
+**Without systemd.** On a Linux that does not run systemd, only the desktop entry is
+written, and it runs `anchorbolt start` itself. It is started once per login; nothing starts it
+again after an error, and the command says so.
+
+**Registered by an earlier version.** Up to 0.19.0 one of two other forms was
+written: a unit that `graphical-session.target` starts (some desktops, Raspberry Pi OS
+among them, never reach that target), or a desktop entry that runs `start` directly (not
+started again after an error). They keep working as they did. `setup-autostart status`
+says *registered the old way*, and whether it starts on this desktop if that can be told;
+`setup-autostart` offers to replace it, showing what it writes, disables and removes.
+Nothing is replaced without that yes, and `deploy --autostart` does not replace it either.
+
+If a file was edited by hand, or points at an `anchorbolt` in another place, the
 command shows each line that differs, as it is now and as it would be written. If only the
 `PATH` in the unit differs (it is the one of the shell that registered it), that is shown
-when you register again, before the last question, and not in the state. Only
+as a difference when you register again, before the question, and not in the state. Only
 entries it wrote itself are looked at: another way to start the app that you set up
 yourself is neither found nor changed. What follows `--token` or `--pair`, and the
-values of `Environment=` other than `PATH`, appear as `***`; only *show the file* prints
-the file as it is. To see a unit together with every drop-in file that applies to it, run
+values of `Environment=` other than `PATH`, appear as `***`; only *show the files* prints
+them as they are. To see a unit together with every drop-in file that applies to it, run
 `systemctl --user cat <unit>`.
 
 Without a terminal it shows the state, writes nothing and exits with status 1. To
 register without questions, deploy with `anchorbolt deploy <repo-url> --autostart`: it
-writes the unit, or the desktop entry where `systemctl --user` does not answer.
-Removing always asks, so it needs a terminal. To remove an entry from a script, do what
-the command does, with the file name that `setup-autostart status` shows:
+writes the same files. Removing always asks, so it needs a terminal. To remove the
+registration from a script, do what the command does, with the file names that
+`setup-autostart status` shows:
 
 ```bash
-# systemd user unit
-systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
+rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
 rm ~/.config/systemd/user/anchorbolt-myApp-1a2b3c4d.service
 systemctl --user daemon-reload
 
-# desktop autostart entry
-rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
+# a unit registered by an earlier version: before its rm
+systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
 ```
 
 In earlier versions this was `anchorbolt autostart on|off|status`. That name now only

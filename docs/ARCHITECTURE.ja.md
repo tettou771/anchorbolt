@@ -521,9 +521,34 @@ stateDiagram-v2
 
 マシンがリブートしたかどうかは、稼働時間か、`start` が戻ってきた事で見てください：強制の再起動では、Windows の System ログに 1074 の記録が無い事があります。
 
-**再起動の後。** アプリがまた動くかどうかは、そのマシンがアプリをどう起動するように設定されているかで決まります。それはマシンの管理者が決める事で、`start` は調べません。Linux では `anchorbolt setup-autostart` が1つの方法です：そのエントリはユーザーがデスクトップにログインした時に起動するので、マシンの前に誰もいないなら自動ログインも要ります（`anchorbolt kiosk` の `autologin`）。自分で作ったシステムのユニットや、Windows のタスク スケジューラでもかまいません。
+**再起動の後。** アプリがまた動くかどうかは、そのマシンがアプリをどう起動するように設定されているかで決まります。それはマシンの管理者が決める事で、`start` は調べません。Linux では `anchorbolt setup-autostart`（[ログイン時の起動](#ログイン時の起動linux)）が1つの方法です：ユーザーがデスクトップにログインした時に起動するので、マシンの前に誰もいないなら自動ログインも要ります（`anchorbolt kiosk` の `autologin`）。自分で作ったシステムのユニットや、Windows のタスク スケジューラでもかまいません。
 
 **権限。** コマンドは `start` を動かすユーザーで実行します。Linux では、特権の無いユーザーは、アクティブなローカルのセッション、つまりデスクトップのログインのようなそのマシン自体でのログインからなら再起動できます。SSH のログインやサービスからは、マシンがそれを許すように設定されていなければできません。コマンドがパスワードを尋ねる事はありません。Windows では、そのユーザーにシステムをシャットダウンする権利が必要です。
+
+---
+
+## ログイン時の起動（Linux）
+
+`anchorbolt setup-autostart` と `deploy --autostart` は、ユーザーのホームに、2つのファイルで1組の登録を書きます。名前は共通で、アプリのフォルダ名とパスのハッシュから作ります。どちらにも `X-AnchorBolt-App=<path>` の行があり、この行の無いファイルには触りません。
+
+```
+デスクトップにログイン
+  └─ ~/.config/autostart/<name>.desktop      デスクトップがログインごとに1回実行する
+       ├─ systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP
+       └─ systemctl --user restart <name>.service
+            └─ ~/.config/systemd/user/<name>.service
+                 └─ anchorbolt start -p <app>    Restart=on-failure
+```
+
+**2つに分ける理由。** ログインで何に達するかはデスクトップによって違います。GNOME と KDE Plasma は `graphical-session.target` を起こしますが、Raspberry Pi OS、Xfce、LXDE と、コンポジターだけの環境は起こしません。この target に enable したユニットは一部のデスクトップでしか起動せず、起動するかどうかは SSH のログインからは分かりません。`~/.config/autostart` は、コンポジターだけの環境を除いてどれも読みます。一方、`start` を直接動かすデスクトップのエントリは、エラーの後に起動し直されず、`Path=` を無視するデスクトップや、終了に 5 秒しか待たないデスクトップがあります。そこで、エントリは合図だけを出し、残り（再起動、作業ディレクトリ、journal、止める時の 90 秒）は systemd に任せます。
+
+**エントリ。** `import-environment` は変数の名前を書くので、セッションの他の変数は渡しません。同じシェルの中で先に実行します。すでに動いているユニットには、後から渡した変数は届かないからです。`start` ではなく `restart` を使います。前のログインの `start` が残っている時、そのディスプレイはもう無く、`start` では残った物がそのままになります。その代わり、同じユーザーの2つ目のデスクトップのログインでもアプリは再起動します。エントリに `X-systemd-skip=true` を書いてはいけません。systemd を通してエントリを起動するデスクトップが読み飛ばし、ユニットを起動する物が無くなります。
+
+**ユニット。** `[Install]` は無いので、`is-enabled` は `static` と答えます。`After=` と `PartOf=graphical-session.target` は、この target に達するデスクトップで順番を決め、ログアウトで止めます。他のデスクトップでは何もしません。そこではユーザーマネージャーと一緒に、ユーザーの最後のセッションの約 10 秒後に終わり、別のセッションか lingering がユーザーマネージャーを残している間は動き続けます。この 10 秒の間にディスプレイはもう無いので、アプリが先に終わって `restart` として記録されることがあります。終了ステータス 3（別の `start` がこのアプリを持っている）では起動し直しません。
+
+**書き込みと削除。** ファイルは2つとも書くか、どちらも書かないかです。途中で失敗したら元の物を戻し、今どうなっているかを表示します。削除は2つとも消します。以前のバージョンの登録（`graphical-session.target` に enable したユニット、または `start` を直接動かすデスクトップのエントリ）は、そのとおりに表示し、`setup-autostart` で yes と答えた時だけ置き換えます。
+
+systemd で動いていない Linux では、デスクトップのエントリが `start` を直接動かし、エラーの後に起動し直すものはありません。sway と、Raspberry Pi OS 以外の labwc では、[それぞれの設定に1行](GET_STARTED.ja.md#11-新しい-venue-のマシンをセットアップする)足す必要があります。
 
 ---
 
@@ -1000,7 +1025,7 @@ note は通知先に送りません。遅れて届いたイベントのまとめ
 
 | プラットフォームと止め方 | スーパーバイザーに届くもの | 結果 |
 |---|---|---|
-| Linux、`anchorbolt setup-autostart` のユニット（ログアウト、シャットダウン、再起動） | スーパーバイザーとアプリに同時に SIGTERM | シャットダウンなら `stop … system shutdown`（`systemctl is-system-running` に問い合わせる）、ログアウトなら `stop` |
+| Linux、`anchorbolt setup-autostart` のユニット（ログアウト、シャットダウン、再起動） | スーパーバイザーとアプリに同時に SIGTERM | シャットダウンなら `stop … system shutdown`（`systemctl is-system-running` に問い合わせる）、ログアウトなら `stop`。`graphical-session.target` に達しないデスクトップでは、ログアウトの SIGTERM はユーザーマネージャーが終わる時（最後のセッションの約 10 秒後）に届き、別のセッションか lingering がユーザーマネージャーを残している間は届かない（[ログイン時の起動](#ログイン時の起動linux)） |
 | Linux、ターミナルで起動していて、そのターミナルを閉じた | SIGHUP | `stop … terminal closed` |
 | Linux、シャットダウンでアプリが先に終わった（ディスプレイが無くなった） | `systemctl is-system-running` が `stopping` | `stop … system shutdown`、`restart` は無し |
 | macOS、シャットダウン時の launchd | SIGTERM、launchd の終了待ちの後に SIGKILL | `stop`（理由なし：macOS には問い合わせない） |
