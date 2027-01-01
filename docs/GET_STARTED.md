@@ -1180,11 +1180,29 @@ retries every 30 s instead.
 
 **Logout and a second login.** At a logout `start` ends, and the app with it: at once on
 desktops that stop `graphical-session.target` (GNOME, KDE Plasma), on others about 10 s
-later, when the user manager ends. There it keeps running after the logout if the user
-still has another login (SSH) or lingering is on (`loginctl show-user $USER -p Linger`).
+later, when the user manager ends. On those others it keeps running after the logout if the user
+still has another login (SSH) or lingering is on (`loginctl show-user $USER -p Linger`): the app is then
+started again and again without a display, with a `restart` event each time, until the next desktop
+login or until you stop the unit.
 At each desktop login the entry *restarts* the unit, so a `start` that was left over
-comes back with the display of the new login. This also means that a second desktop login
-of the same user, for example over remote desktop, restarts the app and moves it there.
+comes back with the display of the new login.
+
+This also means that a second desktop login of the same user restarts the app and moves
+it there, **and it does not come back by itself** when that second session ends: `start` goes
+on trying the app on the display that is gone until the next desktop login or a reboot. Remote desktop
+software that makes a session of its own for the user (xrdp, x2go, some products with a
+virtual display) is such a login; software that shows the existing screen is not. To bring
+the app back, log in at the machine again, or:
+
+```bash
+# in a terminal of the session the app belongs to
+V="DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP"
+systemctl --user unset-environment $V; systemctl --user import-environment $V
+systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
+```
+
+The restart also ends a remote update that is building: the next `start` puts the previous
+binary back if the build had touched it, and the update has to be sent again.
 
 **Desktops that need one more line.** The entry works where the desktop runs the files in
 `~/.config/autostart`: GNOME, KDE Plasma, Xfce, LXDE and Raspberry Pi OS do. A compositor on its
@@ -1227,7 +1245,9 @@ them as they are. To see a unit together with every drop-in file that applies to
 
 Without a terminal it shows the state, writes nothing and exits with status 1. To
 register without questions, deploy with `anchorbolt deploy <repo-url> --autostart`: it
-writes the same files. Removing always asks, so it needs a terminal. To remove the
+writes the same files. When the command says that `systemctl --user` could not be asked, run
+`systemctl --user daemon-reload` in a login of that user, or reboot: a user manager that is running already may still
+have an older unit loaded. Removing always asks, so it needs a terminal. To remove the
 registration from a script, do what the command does, with the file names that
 `setup-autostart status` shows:
 

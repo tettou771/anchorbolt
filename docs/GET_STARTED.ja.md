@@ -706,7 +706,18 @@ systemctl --user stop anchorbolt-myApp-1a2b3c4d.service         # 次のログ�
 
 エラーで終了した後——たとえばアップデート中でアプリのバイナリが無いとき——ユニットは最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。
 
-**ログアウトと、2つ目のログイン。** ログアウトすると `start` は終わり、アプリも一緒に終わります。`graphical-session.target` を止めるデスクトップ（GNOME、KDE Plasma）ではすぐに、それ以外では約 10 秒後、ユーザーマネージャーが終わる時です。後者では、そのユーザーの別のログイン（SSH）が残っているか、lingering が有効（`loginctl show-user $USER -p Linger`）だと、ログアウトの後も動き続けます。デスクトップにログインするたびに、エントリはユニットを *restart* します。残っていた `start` は、新しいログインのディスプレイで起動し直されます。同じユーザーが2つ目のデスクトップにログインした時（リモートデスクトップなど）も、アプリは再起動してそちらに移ります。
+**ログアウトと、2つ目のログイン。** ログアウトすると `start` は終わり、アプリも一緒に終わります。`graphical-session.target` を止めるデスクトップ（GNOME、KDE Plasma）ではすぐに、それ以外では約 10 秒後、ユーザーマネージャーが終わる時です。後者では、そのユーザーの別のログイン（SSH）が残っているか、lingering が有効（`loginctl show-user $USER -p Linger`）だと、ログアウトの後も動き続けます。その間、アプリはディスプレイが無いまま何度も起動し直され、そのたびに `restart` イベントが出ます。次にデスクトップにログインするか、ユニットを止めるまで続きます。デスクトップにログインするたびに、エントリはユニットを *restart* します。残っていた `start` は、新しいログインのディスプレイで起動し直されます。
+
+同じユーザーが2つ目のデスクトップにログインした時も、アプリは再起動してそちらに移ります。**2つ目のセッションが終わっても、ひとりでには戻りません**：次にデスクトップにログインするか再起動するまで、`start` は無くなったディスプレイでアプリを起動しようとし続けます。ユーザーのために別のセッションを作るリモートデスクトップ（xrdp、x2go、仮想ディスプレイを使う一部の製品）も、このログインに当たります。今ある画面を映すだけの物は当たりません。戻すには、そのマシンでログインし直すか、次を実行します：
+
+```bash
+# アプリを出したいセッションのターミナルで
+V="DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP"
+systemctl --user unset-environment $V; systemctl --user import-environment $V
+systemctl --user restart anchorbolt-myApp-1a2b3c4d.service
+```
+
+この restart は、ビルド中のリモートアップデートも終わらせます。ビルドがバイナリに触っていれば、次の `start` が前のバイナリに戻します。アップデートはもう一度送る必要があります。
 
 **1行足す必要があるデスクトップ。** このエントリが動くのは、デスクトップが `~/.config/autostart` のファイルを実行する所です：GNOME、KDE Plasma、Xfce、LXDE、Raspberry Pi OS は実行します。コンポジターだけの環境——sway と、Raspberry Pi OS 以外の labwc——は読みません。ふつうに登録してから、コンポジター自身の設定に起動の行を足します。ユニットの名前は `setup-autostart status` が表示します：
 
@@ -726,7 +737,7 @@ systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRE
 
 ファイルが手で編集されていたり、別の場所の `anchorbolt` を指していたりする時は、違う行ごとに、今の内容と新しく書く内容を並べて表示します。ユニットの `PATH`（登録した時のシェルの値）だけが違う時は、状態には違いとして出さず、登録し直す時に質問の前で表示します。見るのはこのコマンドが書いた物だけです：自分で用意した別の起動方法は、探しも変えもしません。`--token` と `--pair` の後の値と、`PATH` 以外の `Environment=` の値は `***` と表示します。ファイルをそのまま表示するのは「ファイルの表示」だけです。ユニットと、それに効いている drop-in のファイルを全部まとめて見るには `systemctl --user cat <unit>` を実行します。
 
-ターミナルが無い時は、状態を表示し、何も書き込まずに終了ステータス 1 で終わります。質問なしで登録するには `anchorbolt deploy <repo-url> --autostart` でデプロイします：同じファイルを書きます。削除は必ず確認するので、ターミナルが必要です。スクリプトから削除するには、`setup-autostart status` が表示するファイル名で、このコマンドと同じ事をします：
+ターミナルが無い時は、状態を表示し、何も書き込まずに終了ステータス 1 で終わります。質問なしで登録するには `anchorbolt deploy <repo-url> --autostart` でデプロイします：同じファイルを書きます。`systemctl --user` に問い合わせられなかったと表示された時は、そのユーザーのログインで `systemctl --user daemon-reload` を実行するか、再起動してください。すでに動いているユーザーマネージャーには、古いユニットが読み込まれたままの事があります。削除は必ず確認するので、ターミナルが必要です。スクリプトから削除するには、`setup-autostart status` が表示するファイル名で、このコマンドと同じ事をします：
 
 ```bash
 rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop

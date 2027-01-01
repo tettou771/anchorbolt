@@ -85,7 +85,8 @@ neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
 
 So `start -p <folder>` has the same settings from wherever it is run. When no app is
 found with a path that ends in a separator (`<folder>/`, `X.app/`), `start` looks again
-without it, before it uses the `app` of the config. An `anchorbolt.json` in the current
+without it, before it uses the `app` of the config. The path is tried as given first: where a
+single `.app` is in `bin`, `<folder>/` can therefore still find another app than `<folder>` does. An `anchorbolt.json` in the current
 directory is not read when `-p` is given; `--config` is the way to use it. The line
 `config loaded: ...` names the file, and a file that is there but is not read is named
 in a warning; with `-p`, the line about the one in the current directory is also sent as
@@ -129,7 +130,7 @@ read or is not JSON with an object at the top, when a setting whose value it nee
 one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read. The
 same when the config `contains a NUL byte`, when `--config` is given without a
 value (`--config needs a value`), when `-p` is given without a value or with an empty one
-(`-p needs a value`), when the file is a link that leads nowhere (`is a link whose target
+(`-p needs a value`, or `--path needs a value` as it was spelled), when the file is a link that leads nowhere (`is a link whose target
 does not exist`), and when the folder to look in cannot be entered. It never goes on as
 if the file it should read were not there. A current directory that cannot be entered or was deleted does not matter
 with `--config` or `-p` and an absolute path; with a relative one, or without them,
@@ -1502,15 +1503,22 @@ does the rest: restart, working directory, journal, 90 s to stop.
 handed over. It comes first, in the same shell, because a unit that runs already does not get
 variables that arrive later. The verb is `restart`, not `start`: where a `start` is left over from an
 earlier login, its display is gone, and `start` would leave it as it is. The
-price is that a second desktop login of the same user restarts the app. The entry must not have
+price is that a second desktop login of the same user restarts the app on its display. When that
+session ends, nothing runs the entry for the first one: the unit keeps the display that is gone until a
+desktop login, a reboot or a restart by hand ([the commands](GET_STARTED.md#11-set-up-a-fresh-venue-machine)). Only names
+the login has are set: one it lacks keeps the value of an earlier login in a user manager that
+was kept (a Wayland login, then an X11 one). The restart stops the whole unit, so it also ends a remote
+update that is building, like any stop of `start`: a binary the build touched is put back at the next
+start, and the phase is `failed`, so the next Update builds again. The entry must not have
 `X-systemd-skip=true`: desktops that start entries through systemd would skip it, and
 nothing else starts the unit.
 
 **The unit.** It has no `[Install]` section, so `is-enabled` says `static`. `After=` and
 `PartOf=graphical-session.target` order it and stop it at the logout on desktops that reach the target;
 on others they have no effect. There it ends with the user manager, about 10 s after
-the user's last session, and it stays while another session or lingering keeps the user manager. During
-those 10 s the display is gone already, so the app may end first and be recorded as a `restart`.
+the user's last session. The display is gone already then, so an app that ends without it is started
+again and recorded as a `restart`, each time until the unit ends. While another session (SSH) or lingering keeps
+the user manager, that goes on until the next desktop login.
 Exit status 3 (another `start` has this app) is not retried.
 
 **Writing and removing.** Both files are written, or neither: when a step fails, what
