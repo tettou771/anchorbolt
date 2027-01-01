@@ -700,11 +700,21 @@ Linux での方法は2つで、どちらも root は不要です。他の OS に
 
 ユニットはグラフィカルセッションと一緒に起動し、AnchorBolt がエラーで終了すれば再起動します——たとえばアップデート中でアプリのバイナリが無いとき。最初は 5 秒待ち、待ち時間は 6 回の再起動で 5 分まで伸び（`RestartSec=5`、`RestartSteps=6`、`RestartMaxDelaySec=300`）、その後は 5 分ごとに試し続けて諦めません。原因が無くなればマシンはひとりでに戻ります。回数はログインのたびに数え直しです。`RestartSteps=` は systemd 254 以降が必要で（Ubuntu 24.04 は 255）、それより古い systemd ではユニットは 30 秒ごとに再試行します。デスクトップの自動起動エントリはログインごとに1回起動するだけで、エラーの後の再起動はありません。
 
-エントリが手で編集されていたり、別の場所の `anchorbolt` を指していたりする時は、違う行ごとに、今の内容と新しく書く内容を並べて表示します。見るのはこのコマンドが書いたエントリだけです：自分で用意した別の起動方法は、探しも変えもしません。
+エントリが手で編集されていたり、別の場所の `anchorbolt` を指していたりする時は、違う行ごとに、今の内容と新しく書く内容を並べて表示します。見るのはこのコマンドが書いたエントリだけです：自分で用意した別の起動方法は、探しも変えもしません。`--token` と `--pair` の後の値と、`PATH` 以外の `Environment=` の値は `***` と表示します。ファイルをそのまま表示するのは「ファイルの表示」だけです。ユニットと、それに効いている drop-in のファイルを全部まとめて見るには `systemctl --user cat <unit>` を実行します。
 
-ターミナルが無い時は、状態を表示し、何も書き込まずに終了ステータス 1 で終わります。質問なしで登録するには `anchorbolt deploy <repo-url> --autostart` でデプロイします：ユニットを、`systemctl --user` が応答しない所ではデスクトップのエントリを書きます。
+ターミナルが無い時は、状態を表示し、何も書き込まずに終了ステータス 1 で終わります。質問なしで登録するには `anchorbolt deploy <repo-url> --autostart` でデプロイします：ユニットを、`systemctl --user` が応答しない所ではデスクトップのエントリを書きます。削除は必ず確認するので、ターミナルが必要です。スクリプトから削除するには、`setup-autostart status` が表示するファイル名で、このコマンドと同じ事をします：
 
-以前のバージョンでは `anchorbolt autostart on|off|status` でした。その名前は今は新しい名前を案内するだけです。それで書いたエントリはそのまま使えます。
+```bash
+# systemd のユーザーユニット
+systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
+rm ~/.config/systemd/user/anchorbolt-myApp-1a2b3c4d.service
+systemctl --user daemon-reload
+
+# デスクトップの自動起動エントリ
+rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
+```
+
+以前のバージョンでは `anchorbolt autostart on|off|status` でした。その名前は今は新しい名前を案内して終了ステータス 1 で終わるだけなので、`autostart off` を実行するスクリプトではエントリが残ります。それで書いたエントリはそのまま使えます。
 
 このエントリが動くのはログイン時で、電源投入時ではありません。ひとりでに立ち上がってほしいマシンでは、このユーザーの自動ログインも有効にします：`anchorbolt kiosk` の `autologin` 項目（後述）、または *設定 → システム → ユーザー → 自動ログイン*。`setup-autostart` は `/etc/gdm3/custom.conf` を読んで、すでに有効かどうかを表示します。
 

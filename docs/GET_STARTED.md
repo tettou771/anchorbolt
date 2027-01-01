@@ -1179,14 +1179,30 @@ again after an error.
 If an entry was edited by hand, or points at an `anchorbolt` in another place, the
 command shows each line that differs, as it is now and as it would be written. Only
 entries it wrote itself are looked at: another way to start the app that you set up
-yourself is neither found nor changed.
+yourself is neither found nor changed. What follows `--token` or `--pair`, and the
+values of `Environment=` other than `PATH`, appear as `***`; only *show the file* prints
+the file as it is. To see a unit together with every drop-in file that applies to it, run
+`systemctl --user cat <unit>`.
 
 Without a terminal it shows the state, writes nothing and exits with status 1. To
 register without questions, deploy with `anchorbolt deploy <repo-url> --autostart`: it
 writes the unit, or the desktop entry where `systemctl --user` does not answer.
+Removing always asks, so it needs a terminal. To remove an entry from a script, do what
+the command does, with the file name that `setup-autostart status` shows:
+
+```bash
+# systemd user unit
+systemctl --user disable anchorbolt-myApp-1a2b3c4d.service
+rm ~/.config/systemd/user/anchorbolt-myApp-1a2b3c4d.service
+systemctl --user daemon-reload
+
+# desktop autostart entry
+rm ~/.config/autostart/anchorbolt-myApp-1a2b3c4d.desktop
+```
 
 In earlier versions this was `anchorbolt autostart on|off|status`. That name now only
-points to the new one; entries it wrote keep working.
+points to the new one and exits with status 1, so a script that runs `autostart off`
+leaves the entry in place; entries it wrote keep working.
 
 The entry starts at login, not at power-on. For a machine that should come up
 by itself, also turn on automatic login for this user: the `autologin` item of
