@@ -470,6 +470,33 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
         skipped += 9;
         cout << "SKIP 9 config links (no symlinks)" << endl;
     }
+#ifdef _WIN32
+    {   // A junction needs no privilege, and is not a symlink to the standard library.
+        fs::path target = root / "junction-target", junction = root / "junction";
+        fs::create_directory(target);
+        const string make = "mklink /J \"" + junction.make_preferred().string() + "\" \"" +
+            target.make_preferred().string() + "\" >nul 2>&1";
+        (void)system(make.c_str());
+        string text;
+        ec.clear();
+        if (fs::symlink_status(junction, ec).type() == fs::file_type::junction) {
+            expect("a config junction to a folder is a directory", readConfigFile(junction, text) == "is a directory");
+            fs::remove(target);
+            expect("read a config junction that leads nowhere", readConfigFile(junction, text) ==
+                "is a link whose target does not exist" && text.empty());
+            r = run({"--config", junction.string()});
+            expect("a config junction that leads nowhere stops start", !r.ok && r.errors == "anchorbolt start: cannot read config " +
+                junction.string() + ": is a link whose target does not exist\n");
+            fs::remove(junction, ec);
+        } else {
+            skipped += 3;
+            cout << "SKIP 3 config junctions (mklink /J made none)" << endl;
+        }
+    }
+#else
+    skipped += 3;
+    cout << "SKIP 3 config junctions (Windows only)" << endl;
+#endif
     ec.clear();
     fs::current_path(root);
     fs::create_directory_symlink(root, root / "link", ec);
