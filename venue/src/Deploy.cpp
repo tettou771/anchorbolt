@@ -468,10 +468,10 @@ int cmdDeploy(const vector<string>& args) {
 
     int status = 0;
     if (autostartSupported() && !noBuild) {
-        if (autostartRegistered(target.string())) {
-            cout << "\nAutostart is already registered for this app. To see it:\n  anchorbolt setup-autostart status -p "
-                 << targetQ << "\n";
-        } else {
+        const auto registration = autostartRegistration(target.string(), true);
+        if (registration == AutostartState::blocked) {
+            if (autostartAnswer == 1) status = 1;
+        } else if (registration == AutostartState::none) {
             bool doAuto = false;
             if (autostartAnswer >= 0) doAuto = autostartAnswer == 1;
             else if (stdinIsTty()) {

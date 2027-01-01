@@ -3,15 +3,10 @@
 // logs in. It shows the state and asks; `setup-autostart status` only shows.
 // `deploy --autostart` registers without questions.
 //
-// Linux: a systemd user unit tied to graphical-session.target. The app needs
-// the desktop session (display, input, audio), and that target is reached
-// only once the session is up and stops with it; the session hands its
-// display variables to the user manager, so the unit sees the same display
-// as an app started from the desktop. systemd also restarts anchorbolt
-// itself if it ever exits with an error. Where no systemd user manager is
-// reachable, or the desktop does not reach that target, an XDG autostart entry
-// in ~/.config/autostart does it: the desktop starts it at login, without the
-// restart. Neither needs root.
+// Linux: a desktop entry imports this login's display and starts a systemd
+// user unit. The unit restarts start after an error. Without systemd, a desktop
+// entry runs start directly; nothing starts it again after an error.
+// Neither needs root.
 //
 // Only files written by this command are shown, replaced or removed: they have
 // both the name made from the app path and the X-AnchorBolt-App= line.
@@ -58,11 +53,12 @@ void printAutostartHelp() {
         "saved when the app was paired, so pair it by hand once first:\n"
         "  cd <dir> && anchorbolt start --server <url> --pair <code>\n"
         "\n"
-        "It starts no app itself. Every question says which file it is about and what\n"
-        "changes; nothing is written before the last one, a [y/n] without a default.\n"
+        "It starts no app itself. The files and changes are shown before the last\n"
+        "question, a [y/n] without a default; nothing is written before it.\n"
         "Only entries written by this command are looked at.\n"
-        "Linux: a systemd user unit (restarts anchorbolt if it fails, waiting longer\n"
-        "each time, up to 5 min) or an entry in ~/.config/autostart. No root needed.\n"
+        "Linux: a desktop entry starts a systemd user unit at login; systemd starts\n"
+        "it again after an error. Without systemd, a desktop entry alone runs start,\n"
+        "which nothing starts again after an error. No root needed.\n"
         "To start at power-on without anyone at the keyboard, also turn on automatic\n"
         "login for this user.\n"
         "Without questions, while deploying: anchorbolt deploy <repo-url> --autostart\n";
@@ -216,7 +212,8 @@ bool resolveTarget(const string& input, Target& t, string& err) {
     t.workDir = fs::is_directory(p, ec) ? p : p.parent_path();
     string name = p.filename().string();
     for (char& c : name)
-        if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') c = '-';
+        if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+            !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.') c = '-';
     if (name.empty()) name = "app";
     // FNV-1a of the full path: two apps with the same folder name get
     // separate entries, and the name is stable across builds.
@@ -242,6 +239,18 @@ string unitName(const Target& t) { return t.base + ".service"; }
 
 bool systemdUserAvailable() {
     return haveTool("systemctl") && runQuiet("systemctl --user show-environment");
+}
+
+enum class Method { triggeredUnit, directEntry };
+
+Method methodForOS() {
+    if (!haveTool("systemctl")) return Method::directEntry;
+    if (systemdUserAvailable()) return Method::triggeredUnit;
+    string out;
+    runCapture("systemctl is-system-running", out);
+    for (const string state : {"initializing", "starting", "running", "degraded", "maintenance", "stopping"})
+        if (trimWs(out) == state) return Method::triggeredUnit;
+    return Method::directEntry;
 }
 
 fs::path selfPath() {
@@ -316,12 +325,13 @@ constexpr int kRestartStepsMinSystemd = 254;
 bool restartBackoff() { return systemdVersion() >= kRestartStepsMinSystemd; }
 
 string unitContent(const Target& t, const fs::path& self, bool backoff) {
+    // The target orders the unit and stops it at logout on desktops that reach it.
     ostringstream o;
     o << "# Written by 'anchorbolt setup-autostart', which also removes it.\n"
          "[Unit]\n"
          "Description=AnchorBolt supervising " << unitPlain(t.path.filename().string()) << "\n"
          "X-AnchorBolt-App=" << t.path.string() << "\n"
-         "# The app needs the desktop session: start with it, stop with it.\n"
+         "# The desktop entry of the same name starts this unit at login.\n"
          "After=graphical-session.target\n"
          "PartOf=graphical-session.target\n"
          "\n"
@@ -346,10 +356,7 @@ string unitContent(const Target& t, const fs::path& self, bool backoff) {
              "RestartSec=" << kRestartFixedSec << "\n";
     }
     o << "# Another anchorbolt start already supervises this app: nothing to retry.\n"
-         "RestartPreventExitStatus=" << kStartExitAlreadyRunning << "\n"
-         "\n"
-         "[Install]\n"
-         "WantedBy=graphical-session.target\n";
+         "RestartPreventExitStatus=" << kStartExitAlreadyRunning << "\n";
     return o.str();
 }
 
@@ -361,6 +368,29 @@ string desktopContent(const Target& t, const fs::path& self) {
          "Name=AnchorBolt (" << desktopString(t.path.filename().string()) << ")\n"
          "Exec=" << execQuote(self.string()) << " start -p " << execQuote(t.path.string()) << "\n"
          "Path=" << desktopString(t.workDir.string()) << "\n"
+         "Terminal=false\n"
+         "NoDisplay=true\n"
+         "X-GNOME-Autostart-enabled=true\n"
+         "X-AnchorBolt-App=" << t.path.string() << "\n";
+    return o.str();
+}
+
+string triggerCommand(const string& base) {
+    // Import the display even when the desktop does not hand it to the user manager.
+    // Restart gives a start left over from an earlier login the new display too.
+    return "sh -c \"systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP; "
+           "exec systemctl --user restart " + base + ".service\"";
+}
+
+string triggerContent(const Target& t) {
+    // With X-systemd-skip, desktops that start entries through systemd would skip
+    // this entry, which is the only thing that starts the unit.
+    ostringstream o;
+    o << "# Written by 'anchorbolt setup-autostart', which also removes it.\n"
+         "[Desktop Entry]\n"
+         "Type=Application\n"
+         "Name=AnchorBolt (" << desktopString(t.path.filename().string()) << ")\n"
+         "Exec=" << triggerCommand(t.base) << "\n"
          "Terminal=false\n"
          "NoDisplay=true\n"
          "X-GNOME-Autostart-enabled=true\n"
@@ -383,7 +413,13 @@ string appOf(const fs::path& entry) {
     return "";
 }
 
-bool ours(const fs::path& entry) { return !appOf(entry).empty(); }
+bool ours(const fs::path& entry) {
+    ifstream in(entry);
+    string line;
+    while (getline(in, line))
+        if (line.rfind("X-AnchorBolt-App=", 0) == 0) return true;
+    return false;
+}
 
 // A link that leads nowhere, at the name of our entry.
 bool deadLink(const fs::path& entry) {
@@ -410,14 +446,6 @@ bool dropInsFor(const fs::path& unit) {
     return false;
 }
 
-void removeUnit(const Target& t) {
-    error_code ec;
-    if (!entryThere(unitFile(t))) return;
-    if (haveTool("systemctl")) runQuiet("systemctl --user disable " + quoteArg(unitName(t)));
-    fs::remove(unitFile(t), ec);
-    if (haveTool("systemctl")) runQuiet("systemctl --user daemon-reload");
-}
-
 // What `start` will find at login (a paired identity, or local-only), and
 // how to run it by hand this first time.
 string identityServer(const fs::path& runPath) {
@@ -442,13 +470,21 @@ void printIdentityNote(const fs::path& runPath, const Target& t) {
 
 // What will be written, worked out before anything is, so it can be shown
 // before the question.
-struct Plan {
-    bool systemd = false;
-    fs::path file, runPath, self;
+struct PlanFile {
+    fs::path path;
     string content;
+    bool isUnit = false;
+    bool keep = false;
 };
 
-bool makePlan(const Target& t, bool systemd, Plan& p) {
+struct Plan {
+    Method method = Method::directEntry;
+    vector<PlanFile> files;
+    vector<fs::path> removes;
+    fs::path runPath, self;
+};
+
+bool makePlan(const Target& t, Method method, Plan& p) {
     vector<string> tried;
     p.runPath = startResolveApp(t.path, tried);
     if (p.runPath.empty()) {
@@ -459,9 +495,13 @@ bool makePlan(const Target& t, bool systemd, Plan& p) {
     }
     p.self = selfPath();
     if (p.self.empty()) { cerr << "anchorbolt setup-autostart: cannot tell where this anchorbolt binary is" << endl; return false; }
-    p.systemd = systemd;
-    p.file = p.systemd ? unitFile(t) : desktopFile(t);
-    p.content = p.systemd ? unitContent(t, p.self, restartBackoff()) : desktopContent(t, p.self);
+    p.method = method;
+    p.files = {{desktopFile(t), method == Method::triggeredUnit ? triggerContent(t) : desktopContent(t, p.self), false}};
+    p.removes.clear();
+    if (method == Method::triggeredUnit)
+        p.files.push_back({unitFile(t), unitContent(t, p.self, restartBackoff()), true});
+    else if (entryThere(unitFile(t)))
+        p.removes.push_back(unitFile(t));
     return true;
 }
 
@@ -510,34 +550,35 @@ void printPlanSettings(const Target& t, const Plan& p) {
                 "  the display manager (no /etc/gdm3/custom.conf here).\n" << flush;
 }
 
+void printMethod(const Plan& p) {
+    if (p.method == Method::triggeredUnit)
+        cout << "At login the desktop runs the first file, which starts the unit in the second.\n"
+             << "systemd starts it again after an error:\n" << restartPlanLines();
+    else cout << "This Linux runs no systemd, so the desktop runs start directly at login. "
+                 "If it ends with an error, nothing starts it again.\n";
+}
+
 void printPlan(const Target& t, const Plan& p) {
     cout << "Autostart for " << t.path.string() << ":\n";
-    const string link = linkNote(p.file);
-    if (p.systemd) {
-        cout << "  writes   " << p.file.string() << "  (systemd user unit)\n"
-             << "           " << lineOf(p.content, "ExecStart=") << "\n"
-             << "           " << lineOf(p.content, "WorkingDirectory=") << "\n"
-             << restartPlanLines()
-             << "  enables  it for graphical-session.target: it starts when this user logs in\n"
-             << "           to the desktop. Nothing is started now.\n";
-        if (dropInsFor(p.file))
-            cout << "  leaves   " << p.file.string() << ".d  (its drop-in files still apply)\n";
-    } else {
-        cout << "  writes   " << p.file.string() << "  (desktop autostart entry; no systemd user session reachable)\n"
-             << "           " << lineOf(p.content, "Exec=") << "\n"
-             << "           " << lineOf(p.content, "Path=") << "\n"
-             << "  starts   when this user logs in to the desktop (the desktop runs it).\n"
-             << "           Nothing is started now.\n";
+    printMethod(p);
+    for (const auto& f : p.files) {
+        cout << "  writes   " << f.path.string() << "  ("
+             << (f.isUnit ? "systemd user unit: runs start" : p.method == Method::triggeredUnit
+                 ? "desktop entry: starts the unit at login" : "desktop entry: runs start at login") << ")\n";
+        for (const string key : {"Exec=", "ExecStart=", "WorkingDirectory=", "Path="})
+            if (string line = lineOf(f.content, key); !line.empty()) cout << "           " << line << "\n";
+        if (string link = linkNote(f.path); !link.empty()) cout << "  replaces " << link << "\n";
+        if (f.isUnit && dropInsFor(f.path))
+            cout << "  leaves   " << f.path.string() << ".d  (its drop-in files still apply)\n";
     }
-    if (!link.empty()) cout << "  replaces what is there now: " << link << "\n";
-    const fs::path other = p.systemd ? desktopFile(t) : unitFile(t);
-    if (deadLink(other)) cout << "  removes  " << other.string() << "  (" << linkNote(other) << ")\n";
+    for (const auto& file : p.removes)
+        cout << "  removes  " << file.string() << "  (" << linkNote(file) << ")\n";
+    cout << "  starts   at the next desktop login. Nothing is started now.\n";
     printPlanSettings(t, p);
 }
 
 // --- state -------------------------------------------------------------------
 
-const char* methodName(bool systemd) { return systemd ? "systemd user unit" : "desktop autostart entry"; }
 const char* const kDropIns = "it has drop-in files";
 
 struct Entry {
@@ -552,7 +593,7 @@ struct Entry {
 // older version or a hand edit.
 vector<Entry> ownEntries(const Target& t) {
     vector<Entry> out;
-    for (bool systemd : {true, false}) {
+    for (bool systemd : {false, true}) {
         const fs::path file = systemd ? unitFile(t) : desktopFile(t);
         if (!entryThere(file)) continue;
         Entry e;
@@ -600,6 +641,55 @@ Session currentSession() {
     auto set = [](const char* name) { const char* v = getenv(name); return v && *v; };
     s.desktop = (set("WAYLAND_DISPLAY") || set("DISPLAY")) && !set("SSH_CONNECTION");
     return s;
+}
+
+struct Registration {
+    AutostartState state = AutostartState::none;
+    bool oldUnit = false, oldDesktop = false;
+    vector<fs::path> blocked;
+};
+
+Registration registration(const Target& t, Method method, const vector<Entry>& entries) {
+    Registration r;
+    if (taken(desktopFile(t))) r.blocked.push_back(desktopFile(t));
+    if (method == Method::triggeredUnit && taken(unitFile(t))) r.blocked.push_back(unitFile(t));
+    const Entry* unit = entryOf(entries, true), *desktop = entryOf(entries, false);
+    const bool u = unit && !unit->dead, d = desktop && !desktop->dead;
+    r.oldUnit = u && unit->content.find("[Install]") != string::npos &&
+                unit->content.find("WantedBy=graphical-session.target") != string::npos && !(d && desktop->read.trigger);
+    r.oldDesktop = d && !desktop->read.trigger && method == Method::triggeredUnit;
+    if ((u && desktop && desktop->dead) || (d && unit && unit->dead)) r.state = AutostartState::half;
+    else if (u && d && desktop->read.trigger) r.state = AutostartState::registered;
+    else if (r.oldUnit || r.oldDesktop) r.state = AutostartState::old;
+    else if (method == Method::directEntry && d && !desktop->read.trigger) r.state = AutostartState::registered;
+    else if (u || d) r.state = AutostartState::half;
+    return r;
+}
+
+string halfReason(const Registration& r, const vector<Entry>& entries) {
+    const Entry* desktop = entryOf(entries, false);
+    if (r.oldUnit) return "the desktop link leads nowhere; the unit still relies on graphical-session.target";
+    if (desktop && !desktop->dead && !desktop->read.trigger)
+        return "the unit link leads nowhere; the desktop entry still runs start directly";
+    return desktop && !desktop->dead ? "without the unit the desktop entry has nothing to start"
+                                    : "without the desktop entry nothing starts the unit at login";
+}
+
+string oldDescription(const Registration& r) {
+    string text;
+    if (r.oldUnit) text = "a systemd user unit that graphical-session.target starts";
+    if (r.oldUnit && r.oldDesktop) text += "; also ";
+    if (r.oldDesktop) text += "a desktop entry that runs start directly";
+    return text;
+}
+
+bool unitEnabled(const Target& t, bool available) {
+    if (available) {
+        const string word = systemctlWord("is-enabled", unitName(t));
+        return word == "enabled" || word == "enabled-runtime";
+    }
+    error_code ec;
+    return fs::is_symlink(fs::symlink_status(unitDir() / "graphical-session.target.wants" / unitName(t), ec));
 }
 
 // The lines that count: no comments, no blank lines. In a unit a line that ends
@@ -676,63 +766,105 @@ void printConfigLine(const Entry& e) {
          << (choice.found ? "found" : choice.error.empty() ? "not there" : choice.error) << ")\n";
 }
 
-// What is registered for this app, and where it differs from what would be
-// written now. `runPath` is empty when no app is found.
+string unitPath(const string& content) {
+    string path = "not set in the unit";
+    for (const auto& [key, value] : settingsIn(content, true)) {
+        if (key != "Environment") continue;
+        bool ok = true;
+        auto words = execWords(value, true, ok);
+        if (value.empty()) path = "not set in the unit";
+        if (ok) for (const auto& word : words)
+            if (word.rfind("PATH=", 0) == 0) path = word.substr(5);
+    }
+    return path;
+}
+
+void printNotOurs(const fs::path& file) {
+    cout << "  not ours     " << file.string() << "\n";
+    if (string link = linkNote(file); !link.empty()) cout << "               " << link << "\n";
+    cout << "               has no X-AnchorBolt-App= line, so it is left alone\n";
+}
+
 void printState(const Target& t, const vector<Entry>& entries, const Session& session,
                 const fs::path& runPath, const vector<string>& tried) {
+    const Method method = methodForOS();
+    const auto r = registration(t, method, entries);
+    const Entry* unit = entryOf(entries, true), *desktop = entryOf(entries, false);
+    const bool pair = unit && !unit->dead && desktop && !desktop->dead && desktop->read.trigger;
     cout << "App: " << t.path.string() << "\n";
-    if (entries.empty())
+    if (r.state == AutostartState::none)
         cout << "  registered   no  (only entries written by this command are looked at)\n"
-             << "  looked for   " << unitFile(t).string() << "\n"
-             << "               " << desktopFile(t).string() << "\n";
+             << "  looked for   " << desktopFile(t).string() << "\n"
+             << "               " << unitFile(t).string() << "\n";
+    else if (r.state == AutostartState::registered)
+        cout << "  registered   yes: " << (pair ? "at login a desktop entry starts a systemd user unit, which runs start"
+                                              : "this Linux runs no systemd, so the desktop runs start directly at login; if it ends with an error, nothing starts it again") << "\n";
+    else if (r.state == AutostartState::half)
+        cout << "  registered   half: " << halfReason(r, entries) << "\n";
+    else {
+        cout << "  registered   the old way: " << oldDescription(r) << "\n";
+        if (r.oldUnit) {
+            string atLogin = "cannot be told from this terminal";
+            if (session.systemd && !unitEnabled(t, true)) atLogin = "not enabled: nothing starts it";
+            else if (session.target) atLogin = "starts on this desktop";
+            else if (session.desktop && session.systemd) atLogin = "would not start on this desktop: graphical-session.target is not active";
+            cout << "  at login     " << atLogin << "\n";
+        }
+        if (r.oldDesktop)
+            cout << "  at login     the desktop starts it, and nothing starts it again after an error\n";
+        cout << "  replace it   anchorbolt setup-autostart -p " << quoteArg(t.path.string()) << "\n";
+    }
+    if (r.state == AutostartState::half) {
+        for (const auto& file : {desktopFile(t), unitFile(t)}) {
+            error_code ec;
+            if (!fs::exists(fs::symlink_status(file, ec))) cout << "  missing      " << file.string() << "\n";
+        }
+    }
     for (const auto& e : entries) {
-        if (e.dead) {
-            cout << "  registered   " << methodName(e.systemd) << ", but the file leads nowhere\n"
-                 << "  file         " << e.read.file.string() << "\n"
-                 << "               " << e.link << "\n";
+        cout << (e.systemd ? "  unit         " : "  entry        ") << e.read.file.string() << "\n";
+        if (!e.link.empty()) cout << "               " << e.link << "\n";
+        if (e.dead) continue;
+        if (!e.read.changed.empty()) cout << "               changed by hand (" << e.read.changed << ")\n";
+        if (e.read.trigger) {
+            if (!unit || unit->dead) printConfigLine(e);
             continue;
         }
-        cout << "  registered   yes, " << methodName(e.systemd);
-        if (!e.read.changed.empty()) cout << ", changed by hand (" << e.read.changed << ")";
-        cout << "\n  file         " << e.read.file.string() << "\n";
-        if (!e.link.empty()) cout << "               " << e.link << "\n";
         cout << "  command      " << autostartShown("", e.command, e.systemd) << "\n"
              << "  directory    " << e.dir << "\n";
+        if (e.systemd) cout << "  PATH         " << unitPath(e.content) << "\n";
         printConfigLine(e);
         if (!e.systemd) continue;
-        if (!session.systemd) {
-            cout << "  state        not known: systemctl --user does not answer\n";
-            continue;
+        if (!session.systemd) cout << "  state        not known: systemctl --user does not answer\n";
+        else {
+            const string enabled = systemctlWord("is-enabled", unitName(t)), active = systemctlWord("is-active", unitName(t));
+            cout << "  state        " << (active == "active" ? "running now" : "not running (" + active + ")") << "\n";
+            cout << "               systemctl --user is-enabled says \"" << enabled << "\"";
+            if (pair) cout << (unitEnabled(t, true) ? ": it is also started by graphical-session.target"
+                                                  : ": the desktop entry starts it, not a target");
+            cout << "\n";
+            if (active == "active") cout << "  stop         systemctl --user stop " << unitName(t) << "\n";
         }
-        const string enabled = systemctlWord("is-enabled", unitName(t)), active = systemctlWord("is-active", unitName(t));
-        cout << "  state        " << enabled << ", " << (active == "active" ? "running now" : "not running (" + active + ")") << "\n";
-        if (!session.target)
-            cout << "               it starts with graphical-session.target, which is not active now\n";
         cout << "  logs         journalctl --user -u " << unitName(t) << "\n";
-        if (active == "active") cout << "  stop         systemctl --user stop " << unitName(t) << "\n";
     }
-    if (entries.size() > 1 && !entries[0].dead && !entries[1].dead)
-        cout << "  Both start the app at login; the second one refuses to run.\n";
-    for (const auto& file : {unitFile(t), desktopFile(t)})
-        if (taken(file))
-            cout << "  not ours     " << file.string() << "\n"
-                 << (linkNote(file).empty() ? "" : "               " + linkNote(file) + "\n") <<
-                    "               has no X-AnchorBolt-App= line, so it is left alone\n";
+    for (const auto& file : {desktopFile(t), unitFile(t)})
+        if (taken(file)) printNotOurs(file);
     if (runPath.empty()) {
         cout << "  no app found here now. Looked for:\n";
-        for (const auto& s : tried) cout << "    " << s << "\n";
+        for (const auto& path : tried) cout << "    " << path << "\n";
         cout << "  Build it first, or point -p at a binary or a TrussC project directory.\n";
         return;
     }
-    if (!entries.empty())
-        startimpl::printRefusalPlan(cout, runPath, startimpl::findConfig(t.path).file);
-    for (const auto& e : entries) {
-        Plan p;
-        if (e.dead || !makePlan(t, e.systemd, p)) continue;
-        const auto now = settingsButPath(e.content, e.systemd), next = settingsButPath(p.content, e.systemd);
+    if (!entries.empty()) startimpl::printRefusalPlan(cout, runPath, startimpl::findConfig(t.path).file);
+    if (r.state == AutostartState::old) return;
+    Plan p;
+    if (entries.empty() || !makePlan(t, method, p)) return;
+    for (const auto& f : p.files) {
+        const Entry* e = entryOf(entries, f.isUnit);
+        if (!e || e->dead || (f.isUnit ? r.oldUnit : r.oldDesktop)) continue;
+        const auto now = settingsButPath(e->content, f.isUnit), next = settingsButPath(f.content, f.isUnit);
         if (now == next) continue;
-        cout << "This entry differs from what would be written now (" << p.file.filename().string() << "):\n";
-        printDifferences(now, next, e.systemd);
+        cout << "This entry differs from what would be written now (" << f.path.filename().string() << "):\n";
+        printDifferences(now, next, f.isUnit);
     }
 }
 
@@ -746,52 +878,154 @@ int doStatus(const Target& t) {
 
 // --- register / remove ---------------------------------------------------------
 
-int writePlan(const Target& t, const Plan& p) {
+bool systemctlChange(const string& args) {
+    string out;
+    if (runCapture("systemctl --user " + args, out)) return true;
+    cerr << "anchorbolt setup-autostart: systemctl --user " << args << " failed:\n" << out << flush;
+    return false;
+}
+
+struct Snapshot {
+    fs::path path;
+    fs::file_type type = fs::file_type::not_found;
+    string value;
+};
+
+bool snapshot(const fs::path& path, Snapshot& s) {
+    s.path = path;
     error_code ec;
-    const bool existed = fs::exists(p.file, ec);
-    const string before = existed ? readAll(p.file) : "";
-    const bool same = existed && before == p.content;
-    const fs::path link = fs::read_symlink(p.file, ec);   // empty: not a link
-    const bool wasEnabled = p.systemd && systemctlWord("is-enabled", unitName(t)) == "enabled";
-    fs::create_directories(p.file.parent_path(), ec);
-    if (!same && !fileutil::writeAtomic(p.file, p.content)) {
-        cerr << "anchorbolt setup-autostart: cannot write " << p.file.string() << endl;
+    s.type = fs::symlink_status(path, ec).type();
+    if (s.type == fs::file_type::not_found) return true;
+    if (ec) return false;
+    if (s.type == fs::file_type::symlink) {
+        s.value = fs::read_symlink(path, ec).string();
+        return !ec;
+    }
+    if (s.type != fs::file_type::regular) return false;
+    ifstream in(path, ios::binary);
+    if (!in) return false;
+    ostringstream out;
+    out << in.rdbuf();
+    s.value = out.str();
+    return !in.bad();
+}
+
+bool asBefore(const Snapshot& s) {
+    Snapshot now;
+    return snapshot(s.path, now) && now.type == s.type && now.value == s.value;
+}
+
+bool restore(const Snapshot& s) {
+    if (asBefore(s)) return true;
+    error_code ec;
+    // Replacing the name never writes through a link to someone else's file.
+    if (s.type == fs::file_type::regular) return fileutil::writeAtomic(s.path, s.value);
+    fs::remove(s.path, ec);
+    if (ec) return false;
+    if (s.type == fs::file_type::symlink) fs::create_symlink(s.value, s.path, ec);
+    return !ec && asBefore(s);
+}
+
+bool planAllowed(const Plan& p) {
+    bool ok = true;
+    for (const auto& f : p.files) {
+        if (!taken(f.path)) continue;
+        cerr << f.path.string() << " is not ours. It is left alone; move it away or rename it first.\n";
+        ok = false;
+    }
+    if (!ok) cerr << "Nothing changed.\n";
+    return ok;
+}
+
+void keepSettings(Plan& p, const vector<Entry>& entries) {
+    for (auto& f : p.files) {
+        const Entry* e = entryOf(entries, f.isUnit);
+        f.keep = e && !e->dead && settingsIn(e->content, f.isUnit) == settingsIn(f.content, f.isUnit);
+        if (f.keep) f.content = e->content;
+    }
+}
+
+int writePlan(const Target& t, const Plan& p) {
+    if (!planAllowed(p)) return 1;
+    for (const auto& file : p.removes) {
+        if (!taken(file)) continue;
+        printNotOurs(file);
+        cerr << "Nothing changed.\n";
         return 1;
     }
-    if (p.systemd) {
-        string out;
-        runCapture("systemctl --user daemon-reload", out);
-        if (!runCapture("systemctl --user enable " + quoteArg(unitName(t)), out)) {
-            cerr << "anchorbolt setup-autostart: systemctl --user enable failed:\n" << out;
-            // It can fail after it made its link in graphical-session.target.wants.
-            if (!wasEnabled) runQuiet("systemctl --user disable " + quoteArg(unitName(t)));
-            bool back = true;
-            if (!link.empty() && !same) {
-                fs::remove(p.file, ec);
-                fs::create_symlink(link, p.file, ec);
-                back = !ec;
-            } else if (!existed) {
-                fs::remove(p.file, ec);
-                back = !ec;
-            } else if (!same) back = fileutil::writeAtomic(p.file, before);
-            const bool added = !existed && link.empty();
-            if (!back) cerr << "anchorbolt setup-autostart: cannot " << (added ? "remove " : "put back the previous ")
-                            << p.file.string() << endl;
-            else cerr << p.file.string() << (added ? "\n  is removed again.\n" : same ? "\n  is as it was.\n"
-                                                                                  : "\n  is put back as it was.\n") << flush;
-            runQuiet("systemctl --user daemon-reload");
+    vector<Snapshot> before;
+    vector<fs::path> files;
+    for (const auto& f : p.files) files.push_back(f.path);
+    files.insert(files.end(), p.removes.begin(), p.removes.end());
+    for (const auto& file : files) {
+        Snapshot s;
+        if (!snapshot(file, s)) {
+            cerr << "Cannot save the previous state of " << file.string() << ". Nothing changed.\n";
             return 1;
         }
-        if (entryThere(desktopFile(t))) fs::remove(desktopFile(t), ec);   // one mechanism per app, never both
-    } else {
-        removeUnit(t);
+        before.push_back(s);
     }
-    if (entryThere(p.systemd ? desktopFile(t) : unitFile(t))) {
-        cerr << "anchorbolt setup-autostart: cannot remove "
-             << (p.systemd ? desktopFile(t) : unitFile(t)).string() << endl;
+    const bool available = systemdUserAvailable();
+    const string enabledBefore = available ? systemctlWord("is-enabled", unitName(t)) : "";
+    const bool enabled = available ? enabledBefore == "enabled" || enabledBefore == "enabled-runtime" : unitEnabled(t, false);
+    const bool touchesUnit = any_of(p.files.begin(), p.files.end(), [](const auto& f) { return f.isUnit; }) || !p.removes.empty();
+    const fs::path wants = unitDir() / "graphical-session.target.wants" / unitName(t);
+    if (!available && enabled && touchesUnit) {
+        Snapshot link;
+        if (!snapshot(wants, link)) { cerr << "Cannot save " << wants.string() << ". Nothing changed.\n"; return 1; }
+        before.push_back(link);
+    }
+    auto rollback = [&] {
+        vector<bool> unchanged;
+        for (const auto& s : before) {
+            unchanged.push_back(asBefore(s));
+            restore(s);
+        }
+        if (available && touchesUnit) {
+            systemctlChange("daemon-reload");
+            if (enabled && !unitEnabled(t, true))
+                systemctlChange(string("enable ") + (enabledBefore == "enabled-runtime" ? "--runtime " : "") + quoteArg(unitName(t)));
+        }
+        for (size_t i = 0; i < before.size(); ++i) {
+            const auto& s = before[i];
+            cerr << s.path.string() << "\n  " << (!asBefore(s) ? "cannot be put back."
+                 : unchanged[i] ? "is as it was." : s.type == fs::file_type::not_found
+                 ? "is removed again." : "is put back as it was.") << "\n";
+        }
+        if (enabled && touchesUnit && !unitEnabled(t, available))
+            cerr << "The unit was enabled before and is not enabled now. To enable it again:\n  systemctl --user enable "
+                 << (enabledBefore == "enabled-runtime" ? "--runtime " : "") << unitName(t) << "\n";
         return 1;
+    };
+    error_code ec;
+    if (enabled && touchesUnit) {
+        if (available) {
+            if (!systemctlChange("disable " + quoteArg(unitName(t)))) return rollback();
+        } else {
+            fs::remove(wants, ec);
+            if (ec) { cerr << "Cannot remove " << wants.string() << ": " << ec.message() << "\n"; return rollback(); }
+        }
     }
-    cout << (same ? "Kept" : "Written") << (p.systemd ? " and enabled.\n" : ".\n");
+    for (const auto& f : p.files) {
+        fs::create_directories(f.path.parent_path(), ec);
+        bool ok = !ec;
+        if (ok && f.keep) {
+            // disable also removes a unit file that is itself a link.
+            for (const auto& s : before) if (s.path == f.path) ok = restore(s);
+        } else if (ok) ok = fileutil::writeAtomic(f.path, f.content);
+        if (!ok) { cerr << "Cannot write " << f.path.string() << "\n"; return rollback(); }
+    }
+    for (const auto& file : p.removes) {
+        fs::remove(file, ec);
+        if (ec) { cerr << "Cannot remove " << file.string() << ": " << ec.message() << "\n"; return rollback(); }
+    }
+    if (touchesUnit && available) {
+        if (!systemctlChange("daemon-reload")) return rollback();
+        if (unitEnabled(t, true)) { cerr << "The unit is still enabled for a target.\n"; return rollback(); }
+    } else if (touchesUnit) {
+        cout << "systemctl --user could not be asked to reload; the unit is read at the next login.\n";
+    }
+    cout << "Registered.\n";
     printIdentityNote(p.runPath, t);
     cout << "A second 'anchorbolt start' for the same app refuses to run, so the\n"
             "login entry never doubles one you started by hand.\n"
@@ -799,63 +1033,22 @@ int writePlan(const Target& t, const Plan& p) {
     return 0;
 }
 
-// Which method: 1 = systemd user unit, 0 = desktop entry, -1 = no answer or none
-// possible. There is no default; which one is recommended, and why, is on the screen.
-int chooseMethod(const Target& t, const vector<Entry>& entries, const Session& session) {
-    struct Method { bool systemd; string impossible, note; };
-    Method unit{true, "", "started again after an error ("
-        + (restartBackoff() ? to_string(kRestartFirstSec) + " s, growing to " + to_string(kRestartMaxSec / 60) + " min)"
-                            : "every " + to_string(kRestartFixedSec) + " s)")};
-    Method desktop{false, "", "not started again if anchorbolt exits with an error"};
-    if (!session.systemd) unit.impossible = "systemctl --user does not answer";
-    else if (taken(unitFile(t))) unit.impossible = unitFile(t).string() + " is not ours";
-    else if (!session.target && session.desktop)
-        unit.note += "\n       would not start on this desktop: graphical-session.target is not active";
-    else if (!session.target)
-        unit.note += "\n       starts only on a desktop that reaches graphical-session.target (not active now)";
-    if (taken(desktopFile(t))) desktop.impossible = desktopFile(t).string() + " is not ours";
-
-    int advised = -1;   // as the result
-    string why;
-    vector<const Entry*> used;
-    for (const auto& e : entries) if (!e.dead) used.push_back(&e);
-    const bool unitWaits = session.desktop && !session.target;   // it would not start here
-    if (used.size() == 1 && !(used[0]->systemd && unitWaits)) { advised = used[0]->systemd; why = "it is used now"; }
-    else if (session.target) { advised = 1; why = "graphical-session.target is active, so this desktop starts the unit"; }
-    else if (session.desktop) {
-        advised = 0;
-        why = used.size() == 1 ? "the unit, used now, would not start on this desktop: graphical-session.target is not active"
-                               : "this desktop has not reached graphical-session.target, which the unit waits for";
-    }
-    else why = "no desktop session is seen from this terminal, so it cannot be told\n"
-               "whether the desktop reaches graphical-session.target, which the unit waits for";
-
-    vector<Method> methods = {unit, desktop};
-    if (advised == 0) swap(methods[0], methods[1]);
-    vector<Method> possible;
-    cout << "\nHow should it start?\n";
-    for (const auto& m : methods) {
-        if (!m.impossible.empty()) {
-            cout << "  -  " << methodName(m.systemd) << ": not possible here (" << m.impossible << ")\n";
-            continue;
+bool removeUnit(const Target& t, bool available) {
+    if (!entryThere(unitFile(t))) return true;
+    error_code ec;
+    if (unitEnabled(t, available) || readAll(unitFile(t)).find("WantedBy=") != string::npos) {
+        if (available) {
+            if (!systemctlChange("disable " + quoteArg(unitName(t)))) return false;
+        } else {
+            const fs::path wants = unitDir() / "graphical-session.target.wants" / unitName(t);
+            if (fs::is_symlink(fs::symlink_status(wants, ec))) {
+                fs::remove(wants, ec);
+                if (ec) return false;
+            }
         }
-        possible.push_back(m);
-        const Entry* now = entryOf(entries, m.systemd);
-        cout << "  " << possible.size() << ". " << methodName(m.systemd)
-             << (!now ? "" : now->dead ? "  (the file leads nowhere now)" : "  (used now)") << "\n       "
-             << (m.systemd ? unitFile(t) : desktopFile(t)).string() << "\n       " << m.note << "\n";
     }
-    if (possible.empty()) return -1;
-    if (possible.size() == 1) {
-        cout << "Only one is possible, so it is not asked.\n";
-        return possible[0].systemd;
-    }
-    if (used.size() > 1) cout << "Both are registered now; the one not chosen is removed.\n";
-    if (advised < 0) cout << "No recommendation: " << why << ".\n";
-    else cout << "Recommended: 1 (" << methodName(advised) << "), because\n" << why << ".\n";
-    cout << "No default here: Enter asks again.\n";
-    char answer = askChoice("Method [1/2] : ", "12");
-    return answer ? possible[answer - '1'].systemd : -1;
+    fs::remove(unitFile(t), ec);
+    return !ec;
 }
 
 // Options someone added to the command of an entry, which a new one does not have.
@@ -899,38 +1092,45 @@ void printIndented(const string& content) {
 }
 
 int doRegister(const Target& t, const vector<Entry>& entries, const Session& session) {
-    int method = chooseMethod(t, entries, session);
-    if (method < 0) { cout << "Nothing changed." << endl; return 0; }
     Plan p;
-    if (!makePlan(t, method == 1, p)) return 1;
-    const Entry* current = entryOf(entries, p.systemd);
-    const Entry* other = entryOf(entries, !p.systemd);
-    const bool same = current && settingsIn(current->content, p.systemd) == settingsIn(p.content, p.systemd);
-    const bool enabled = !p.systemd || (current && systemctlWord("is-enabled", unitName(t)) == "enabled");
-    if (same && enabled && !other) { cout << "Already registered; nothing to change." << endl; return 0; }
-
-    cout << "\n";
-    if (same) {
-        p.content = current->content;   // comments of an older version stay
-        cout << "  keeps     " << p.file.string() << "  (as it is)\n";
-    } else {
-        cout << (current ? "  replaces  " : "  writes    ") << p.file.string()
-             << (!current ? "  (new file)" : current->link.empty() ? "" : "\n            " + current->link +
-                 (current->dead ? "" : "; the link is replaced, that file stays")) << "\n";
-        printIndented(p.content);
-        if (current && !current->dead) {
-            cout << "  changes\n";
-            printDifferences(settingsIn(current->content, p.systemd), settingsIn(p.content, p.systemd), p.systemd);
-        }
+    if (!makePlan(t, methodForOS(), p) || !planAllowed(p)) return 1;
+    keepSettings(p, entries);
+    const bool enabled = unitEnabled(t, session.systemd) &&
+        (entryOf(entries, true) || any_of(p.files.begin(), p.files.end(), [](const auto& f) { return f.isUnit; }));
+    if (!enabled && p.removes.empty() && all_of(p.files.begin(), p.files.end(), [](const auto& f) { return f.keep; })) {
+        cout << "Already registered; nothing to change." << endl;
+        return 0;
     }
+    cout << "\n";
+    printMethod(p);
+    bool losesChanges = false;
     const fs::path config = startimpl::findConfig(t.path).file;
-    if (p.systemd) cout << "  enables   " << unitName(t) << " for graphical-session.target\n";
-    if (other) cout << "  removes   " << other->read.file.string() << "  (" << methodName(other->systemd)
-                    << (other->link.empty() ? "" : "; " + other->link) << ")\n";
-    for (const Entry* e : {current, other})
-        if (e && (e == other || !same)) printDropped(*e, config);
-    if (p.systemd && dropInsFor(p.file))
-        cout << "  leaves    " << p.file.string() << ".d  (its drop-in files still apply)\n";
+    for (const auto& f : p.files) {
+        const Entry* current = entryOf(entries, f.isUnit);
+        cout << (f.keep ? "  keeps     " : current ? "  replaces  " : "  writes    ") << f.path.string()
+             << (f.keep ? "  (as it is)" : !current ? "  (new file)" : "") << "\n";
+        if (current && !current->link.empty())
+            cout << "            " << current->link << (f.keep || current->dead ? "" : "; the link is replaced, that file stays") << "\n";
+        printIndented(f.content);
+        if (current && !f.keep && !current->dead) {
+            cout << "  changes\n";
+            printDifferences(settingsIn(current->content, f.isUnit), settingsIn(f.content, f.isUnit), f.isUnit);
+            printDropped(*current, config);
+            losesChanges |= !current->read.changed.empty() && current->read.changed != kDropIns;
+        }
+        if (f.isUnit && dropInsFor(f.path))
+            cout << "  leaves    " << f.path.string() << ".d  (its drop-in files still apply)\n";
+    }
+    for (const auto& file : p.removes) {
+        cout << "  removes   " << file.string() << "\n";
+        if (string link = linkNote(file); !link.empty()) cout << "            " << link << "\n";
+        for (const auto& e : entries) if (e.read.file == file) {
+            printDropped(e, config);
+            losesChanges |= !e.read.changed.empty() && e.read.changed != kDropIns;
+        }
+        if (dropInsFor(file)) cout << "  leaves    " << file.string() << ".d  (not written by this command)\n";
+    }
+    if (enabled) cout << "  disables  " << unitName(t) << " for graphical-session.target  (systemctl --user disable " << unitName(t) << ")\n";
     string server = identityServer(p.runPath);
     cout << "  server    " << (server.empty() ? "none yet: local-only until the app is paired"
                                               : server + "  (identity saved when it was paired)") << "\n";
@@ -939,54 +1139,71 @@ int doRegister(const Target& t, const vector<Entry>& entries, const Session& ses
         cout << "            The start that runs now from the unit keeps running. To stop it:\n"
                 "              systemctl --user stop " << unitName(t) << "\n";
     printPlanSettings(t, p);
-
-    string question = same ? (enabled ? "Remove the other entry? [y/n] " : "Enable it? [y/n] ")
-                           : current ? "Replace the file? [y/n] " : "Write this file? [y/n] ";
-    if (!same && current && !current->read.changed.empty() && current->read.changed != kDropIns)
-        question = "Replace the file? The changes made by hand are lost. [y/n] ";
+    string question = losesChanges ? "The changes made by hand are lost. Register it this way? [y/n] "
+                                  : "Register it this way? [y/n] ";
     if (askChoice(question, "yn") != 'y') { cout << "Nothing changed." << endl; return 0; }
     return writePlan(t, p);
 }
 
-int doRemove(const Target& t, const vector<Entry>& entries, const Session& session) {
+Plan existingPlan(const vector<Entry>& entries) {
+    Plan p;
+    for (const auto& e : entries) p.files.push_back({e.read.file, e.content, e.systemd});
+    return p;
+}
+
+int doRemove(const Target& t, const Plan& p, const Session& session) {
     bool active = false;
     cout << "\n";
-    for (const auto& e : entries) {
-        if (e.systemd) {
-            cout << "  disables  " << unitName(t) << "\n";
+    for (const auto& f : p.files) {
+        if (f.isUnit) {
+            if (unitEnabled(t, session.systemd) || f.content.find("WantedBy=") != string::npos)
+                cout << "  disables  " << unitName(t) << " for graphical-session.target  (systemctl --user disable " << unitName(t) << ")\n";
             active = session.systemd && systemctlWord("is-active", unitName(t)) == "active";
         }
-        cout << "  deletes   " << e.read.file.string() << "\n";
-        if (!e.link.empty()) cout << "            " << e.link << (e.dead ? "" : "; that file stays") << "\n";
+        cout << "  deletes   " << f.path.string() << "\n";
+        if (string link = linkNote(f.path); !link.empty())
+            cout << "            " << link << (deadLink(f.path) ? "" : "; that file stays") << "\n";
         error_code ec;
-        if (e.systemd && fs::is_directory(e.read.file.string() + ".d", ec))
-            cout << "  leaves    " << e.read.file.string() << ".d  (not written by this command)\n";
+        if (f.isUnit && fs::is_directory(f.path.string() + ".d", ec))
+            cout << "  leaves    " << f.path.string() << ".d  (not written by this command)\n";
     }
+    for (const auto& file : {desktopFile(t), unitFile(t)})
+        if (taken(file)) printNotOurs(file);
     if (active)
         cout << "  The start it launched keeps running. To stop it:\n"
                 "    systemctl --user stop " << unitName(t) << "\n";
     if (askChoice("Remove it? [y/n] ", "yn") != 'y') { cout << "Nothing changed." << endl; return 0; }
     int failed = 0;
-    for (const auto& e : entries) {
+    bool removedUnit = false;
+    for (const auto& f : p.files) {
+        if (taken(f.path)) { printNotOurs(f.path); ++failed; continue; }
         error_code ec;
-        if (e.systemd) removeUnit(t);
-        else fs::remove(e.read.file, ec);
-        if (!entryThere(e.read.file)) continue;
-        cerr << "anchorbolt setup-autostart: cannot remove " << e.read.file.string() << endl;
-        ++failed;
+        bool ok = f.isUnit ? removeUnit(t, session.systemd) : (fs::remove(f.path, ec), !ec);
+        if (fs::exists(fs::symlink_status(f.path, ec))) {
+            cerr << "anchorbolt setup-autostart: cannot remove " << f.path.string() << endl;
+            ++failed;
+        } else {
+            removedUnit |= f.isUnit;
+            if (!ok) ++failed;
+        }
+    }
+    if (removedUnit && session.systemd && !systemctlChange("daemon-reload")) {
+        cerr << (failed ? "The unit file is removed" : "The files are removed")
+             << ", but systemd was not told. Run:\n  systemctl --user daemon-reload\n";
+        return 1;
     }
     if (failed) return 1;
     cout << "Removed. This command has no entry for this app now." << endl;
     return 0;
 }
 
-void showFiles(const vector<Entry>& entries) {
+void showFiles(const Plan& p) {
     cout << "\nAs written in the file: a token in it is not hidden here.\n";
-    for (const auto& e : entries) {
-        vector<fs::path> files = {e.read.file};
+    for (const auto& f : p.files) {
+        vector<fs::path> files = {f.path};
         error_code ec;
-        if (e.systemd)
-            for (auto& d : fs::directory_iterator(e.read.file.string() + ".d", ec))
+        if (f.isUnit)
+            for (auto& d : fs::directory_iterator(f.path.string() + ".d", ec))
                 if (d.path().extension() == ".conf") files.push_back(d.path());
         for (const auto& file : files) {
             cout << "\n" << file.string() << "\n";
@@ -1013,16 +1230,21 @@ int doSetup(const Target& t) {
     }
     if (entries.empty() && runPath.empty()) { cout << "Nothing to register. Nothing changed." << endl; return 1; }
     string question, choices;
-    if (!runPath.empty()) { question = entries.empty() ? "Register [r] / " : "Register again [r] / "; choices = "r"; }
-    if (!entries.empty()) { question += "remove [d] / show the file [s] / "; choices += "ds"; }
-    cout << "Nothing is written or deleted before a last [y/n], which names the file.\n"
+    if (!runPath.empty()) {
+        const auto r = registration(t, methodForOS(), entries);
+        question = r.state == AutostartState::old ? "Register the new way [r] / "
+                 : entries.empty() ? "Register [r] / " : "Register again [r] / ";
+        choices = "r";
+    }
+    if (!entries.empty()) { question += "remove [d] / show the file(s) [s] / "; choices += "ds"; }
+    cout << "Nothing is written or deleted before a last [y/n]; the files are shown before it.\n"
             "No default here: Enter asks again.\n";
     for (;;) {
         char c = askChoice(question + "quit [q] : ", choices + "q");
         if (c == 'r') return doRegister(t, entries, session);
-        if (c == 'd') return doRemove(t, entries, session);
+        if (c == 'd') return doRemove(t, existingPlan(entries), session);
         if (c != 's') { cout << "Nothing changed." << endl; return 0; }
-        showFiles(entries);
+        showFiles(existingPlan(entries));
     }
 }
 
@@ -1038,16 +1260,36 @@ bool autostartSupported() {
 #endif
 }
 
-bool autostartRegistered(const string& appPath) {
+AutostartState autostartRegistration(const string& appPath, bool explain) {
 #ifdef __linux__
     Target t;
     string err;
-    if (!resolveTarget(appPath, t, err)) return false;
-    error_code ec;
-    return fs::exists(unitFile(t), ec) || fs::exists(desktopFile(t), ec);
+    if (!resolveTarget(appPath, t, err)) {
+        cerr << "anchorbolt setup-autostart: " << err << endl;
+        return AutostartState::blocked;
+    }
+    const auto entries = ownEntries(t);
+    const auto r = registration(t, methodForOS(), entries);
+    if (!r.blocked.empty()) {
+        if (explain) {
+            for (const auto& file : r.blocked) printNotOurs(file);
+            cout << "Nothing registered; move the file away or rename it first.\n";
+        }
+        return AutostartState::blocked;
+    }
+    if (explain && r.state != AutostartState::none) {
+        if (r.state == AutostartState::registered)
+            cout << "\nAutostart is already registered for this app. To see it:\n  anchorbolt setup-autostart status -p "
+                 << quoteArg(t.path.string()) << "\n";
+        else cout << "\nAutostart is " << (r.state == AutostartState::half ? "half registered" : "registered the old way")
+                  << ": " << (r.state == AutostartState::half ? halfReason(r, entries) : oldDescription(r))
+                  << ". It is left as it is; this " << (r.state == AutostartState::half ? "completes" : "replaces")
+                  << " it:\n  anchorbolt setup-autostart -p " << quoteArg(t.path.string()) << "\n";
+    }
+    return r.state;
 #else
-    (void)appPath;
-    return false;
+    (void)appPath; (void)explain;
+    return AutostartState::none;
 #endif
 }
 
@@ -1057,7 +1299,8 @@ bool autostartPreview(const string& appPath) {
     Plan p;
     string err;
     if (!resolveTarget(appPath, t, err)) { cerr << "anchorbolt setup-autostart: " << err << endl; return false; }
-    if (!makePlan(t, systemdUserAvailable(), p)) return false;
+    if (!makePlan(t, methodForOS(), p)) return false;
+    if (autostartRegistration(appPath, true) != AutostartState::none || !planAllowed(p)) return false;
     printPlan(t, p);
     return true;
 #else
@@ -1071,8 +1314,10 @@ int autostartRegister(const string& appPath, bool showPlan) {
     Target t;
     string err;
     if (!resolveTarget(appPath, t, err)) { cerr << "anchorbolt setup-autostart: " << err << endl; return 1; }
+    const auto state = autostartRegistration(appPath, true);
+    if (state != AutostartState::none) return state == AutostartState::blocked ? 1 : 0;
     Plan p;
-    if (!makePlan(t, systemdUserAvailable(), p)) return 1;
+    if (!makePlan(t, methodForOS(), p) || !planAllowed(p)) return 1;
     if (showPlan) printPlan(t, p);
     return writePlan(t, p);
 #else
@@ -1109,6 +1354,17 @@ string autostartContent(const fs::path& app, const fs::path& program, bool unit)
 #endif
 }
 
+string autostartTriggerContent(const fs::path& app) {
+#ifdef __linux__
+    Target t;
+    string error;
+    return resolveTarget(app.string(), t, error) ? triggerContent(t) : "";
+#else
+    (void)app;
+    return "";
+#endif
+}
+
 AutostartEntry readAutostartEntry(const fs::path& file, bool unit) {
     AutostartEntry entry;
     entry.file = file;
@@ -1131,6 +1387,15 @@ AutostartEntry readAutostartEntry(const fs::path& file, bool unit) {
     }
     bool ok = true;
     auto words = execWords(exec, unit, ok);
+    entry.trigger = !unit && !words.empty() &&
+        (fs::path(words[0]).filename() == "systemctl" ||
+         (words.size() >= 3 && fs::path(words[0]).filename() == "sh" && words[1] == "-c" &&
+          words[2].find("systemctl ") != string::npos));
+    if (entry.trigger) {
+        if (execCount != 1 || exec != triggerCommand(file.stem().string())) entry.changed = "the command line differs";
+        else if (dirCount) entry.changed = "the working directory differs";
+        return entry;
+    }
     if (execCount != 1 || !ok || words.size() != 4 || words[0].empty() ||
         words[1] != "start" || words[2] != "-p" || words[3] != entry.app ||
         (unit && string("-@:+!").find(words[0][0]) != string::npos))
@@ -1172,7 +1437,7 @@ vector<AutostartEntry> autostartEntries() {
             bool unit = dir == unitDir();
             if (e.path().extension() != (unit ? ".service" : ".desktop") || !e.is_regular_file(ec)) continue;
             auto entry = readAutostartEntry(e.path(), unit);
-            if (entry.app.empty()) continue;
+            if (entry.app.empty() || entry.trigger) continue;
             out.push_back(std::move(entry));
         }
     }
@@ -1190,19 +1455,24 @@ vector<string> autostartApps() {
 void autostartListForWhere(ostream& out) {
 #ifdef __linux__
     out << "\nAutostart entries ('anchorbolt setup-autostart -p <dir>' removes one):\n";
-    bool any = false;
+    vector<pair<string, vector<fs::path>>> apps;
     error_code ec;
-    for (const fs::path& dir : {unitDir(), desktopDir()}) {
+    for (const fs::path& dir : {desktopDir(), unitDir()}) {
         for (auto& e : fs::directory_iterator(dir, ec)) {
-            string n = e.path().filename().string();
-            if (n.rfind("anchorbolt-", 0) != 0) continue;
-            string app = appOf(e.path());
-            if (app.empty()) continue;   // not one of ours
-            out << "  " << e.path().string() << "\n      app:     " << app << "\n";
-            any = true;
+            const string name = e.path().filename().string();
+            if (name.rfind("anchorbolt-", 0) != 0 || e.path().extension() != (dir == unitDir() ? ".service" : ".desktop")) continue;
+            const string app = appOf(e.path());
+            if (app.empty()) continue;
+            auto found = find_if(apps.begin(), apps.end(), [&](const auto& item) { return item.first == app; });
+            if (found == apps.end()) apps.push_back({app, {e.path()}});
+            else found->second.push_back(e.path());
         }
     }
-    if (!any) out << "  (none)\n";
+    for (const auto& [app, files] : apps) {
+        out << "  app: " << app << "\n";
+        for (const auto& file : files) out << "      " << file.string() << "\n";
+    }
+    if (apps.empty()) out << "  (none)\n";
 #else
     (void)out;
 #endif
