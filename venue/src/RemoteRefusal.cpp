@@ -1192,7 +1192,7 @@ int cmdDenySelftest(const vector<string>&) {
         StartOptions elsewhere;
         expect("elsewhere config", load({{"denyCall", true}}, elsewhere) && parseArgs({}, elsewhere));
         expect("elsewhere is not entry config", !missingRefusalOptions(elsewhere, Json::object()).empty());
-        constexpr int entryChecks = 186;
+        constexpr int entryChecks = 197;
 #ifdef __linux__
         int entryBefore = checks;
         struct ConfigHome {
@@ -1282,6 +1282,42 @@ int cmdDenySelftest(const vector<string>&) {
         images.runPath = binary.string();
         check(images, Json::array(), "images do not change command refusals or caps");
         expect("no entry has no information", autostartMissingOptions(refusalSettings(call), call.runPath, {}).empty());
+        fs::path pairDir = temp.path / "pair", pairBinary = pairDir / "app";
+        fs::create_directory(pairDir);
+        write(pairBinary, "fixture");
+        const string trigger = autostartTriggerContent(pairBinary);
+        size_t unitAt = trigger.find("restart ") + 8;
+        const string base = trigger.substr(unitAt, trigger.find(".service", unitAt) - unitAt);
+        const fs::path pairUnit = units / (base + ".service"), pairDesktop = desktops / (base + ".desktop");
+        const size_t beforePair = autostartEntries().size();
+        write(pairUnit, autostartContent(pairBinary, "/fixture/anchorbolt", true));
+        write(pairDesktop, trigger);
+        expect("pair is one entry", autostartEntries().size() == beforePair + 1);
+        auto pairMissing = autostartMissingOptions(refusalSettings(call), pairBinary.string(), autostartEntries());
+        expect("pair has one information", pairMissing.size() == 1 && pairMissing.front().file == pairUnit);
+        ostringstream where;
+        autostartListForWhere(where);
+        expect("pair lists both paths", where.str().find(pairUnit.string()) != string::npos && where.str().find(pairDesktop.string()) != string::npos);
+        write(pairUnit, "X-AnchorBolt-App=/another/app\n");
+        expect("different app marker is ours", autostartRegistration(pairBinary.string()) == AutostartState::registered);
+        write(pairUnit, "X-AnchorBolt-App=\n");
+        expect("empty app marker is ours", autostartRegistration(pairBinary.string()) == AutostartState::registered);
+        fs::remove(pairUnit);
+        expect("lone trigger is no entry", autostartEntries().size() == beforePair);
+        expect("lone trigger has no information", autostartMissingOptions(refusalSettings(call), pairBinary.string(), autostartEntries()).empty());
+        write(pairUnit, autostartContent(pairBinary, "/fixture/anchorbolt", true));
+        write(pairDesktop, autostartContent(pairBinary, "/fixture/anchorbolt", false));
+        expect("unit and direct entry stay two", autostartEntries().size() == beforePair + 2);
+        expect("unit and direct entry have two informations", autostartMissingOptions(refusalSettings(call), pairBinary.string(), autostartEntries()).size() == 2);
+        write(pairUnit, autostartContent(pairBinary, "/fixture/anchorbolt", true) + "\n[Install]\nWantedBy=graphical-session.target\n");
+        fs::remove(pairDesktop);
+        fs::create_symlink(pairDir / "missing-desktop", pairDesktop);
+        expect("old unit beside dead desktop is half registered", autostartRegistration(pairBinary.string()) == AutostartState::half);
+        fs::remove(pairDesktop);
+        write(pairDesktop, autostartContent(pairBinary, "/fixture/anchorbolt", false));
+        fs::remove(pairUnit);
+        fs::create_symlink(pairDir / "missing-unit", pairUnit);
+        expect("direct entry beside dead unit is half registered", autostartRegistration(pairBinary.string()) == AutostartState::half);
         if (checks - entryBefore != entryChecks) expect("entry check count " + to_string(checks - entryBefore), false);
 #else
         skipped += entryChecks;

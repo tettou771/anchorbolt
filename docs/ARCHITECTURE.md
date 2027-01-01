@@ -85,7 +85,8 @@ neither of them, and the app gets only `TRUSSC_MCP_TOKEN`.
 
 So `start -p <folder>` has the same settings from wherever it is run. When no app is
 found with a path that ends in a separator (`<folder>/`, `X.app/`), `start` looks again
-without it, before it uses the `app` of the config. An `anchorbolt.json` in the current
+without it, before it uses the `app` of the config. The path is tried as given first: where a
+single `.app` is in `bin`, `<folder>/` can therefore still find another app than `<folder>` does. An `anchorbolt.json` in the current
 directory is not read when `-p` is given; `--config` is the way to use it. The line
 `config loaded: ...` names the file, and a file that is there but is not read is named
 in a warning; with `-p`, the line about the one in the current directory is also sent as
@@ -129,7 +130,7 @@ read or is not JSON with an object at the top, when a setting whose value it nee
 one of another type (`"denyCall": "yes"`), or when `tokenFile` cannot be read. The
 same when the config `contains a NUL byte`, when `--config` is given without a
 value (`--config needs a value`), when `-p` is given without a value or with an empty one
-(`-p needs a value`), when the file is a link that leads nowhere (`is a link whose target
+(`-p needs a value`, or `--path needs a value` as it was spelled), when the file is a link that leads nowhere (`is a link whose target
 does not exist`), and when the folder to look in cannot be entered. It never goes on as
 if the file it should read were not there. A current directory that cannot be entered or was deleted does not matter
 with `--config` or `-p` and an absolute path; with a relative one, or without them,
@@ -1461,7 +1462,8 @@ the Windows System log does not always have an entry 1074 for a forced restart.
 
 **Afterwards.** Whether the app runs again after the reboot depends on how the
 machine is set up to start it; that is up to whoever administers it, and `start`
-does not check it. `anchorbolt setup-autostart` is one way on Linux: its entry starts
+does not check it. `anchorbolt setup-autostart` is one way on Linux
+([Start at login](#start-at-login-linux)): it starts
 when the user logs in to the desktop, so without anyone at the machine it also needs
 automatic login (`anchorbolt kiosk`, item `autologin`). A system unit of your own or,
 on Windows, Task Scheduler are others.
@@ -1471,6 +1473,63 @@ lets an unprivileged user reboot from an active local session, that is a login a
 machine itself such as a desktop login; from an SSH login or a service it does not,
 unless the machine is set up to allow it. The command never asks for a password. On
 Windows the user needs the right to shut the system down.
+
+---
+
+## Start at login (Linux)
+
+`anchorbolt setup-autostart` and `deploy --autostart` write one registration of two files
+in the user's home. They share a name made from the app's folder name and a hash of its path, and each
+has a line `X-AnchorBolt-App=<path>`; a file without that line is never changed.
+
+```
+desktop login
+  └─ ~/.config/autostart/<name>.desktop      run by the desktop, once per login
+       ├─ systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP
+       └─ systemctl --user restart <name>.service
+            └─ ~/.config/systemd/user/<name>.service
+                 └─ anchorbolt start -p <app>    Restart=on-failure
+```
+
+**Why two files.** What a desktop reaches at login differs: GNOME and KDE Plasma start
+`graphical-session.target`, Raspberry Pi OS, Xfce, LXDE and plain compositors do not, so a unit
+enabled for that target starts on some desktops only, and whether it will cannot be told from an
+SSH login. `~/.config/autostart` is read by all of them except plain compositors. A desktop entry that
+runs `start` itself is not started again after an error, some desktops ignore its
+`Path=`, and some allow it only 5 s to end. So the entry gives the signal and systemd
+does the rest: restart, working directory, journal, 90 s to stop.
+
+**The entry.** `import-environment` names its variables, so nothing else of the session is
+handed over. It comes first, in the same shell, because a unit that runs already does not get
+variables that arrive later. The verb is `restart`, not `start`: where a `start` is left over from an
+earlier login, its display is gone, and `start` would leave it as it is. The
+price is that a second desktop login of the same user restarts the app on its display. When that
+session ends, nothing runs the entry for the first one: the unit keeps the display that is gone until a
+desktop login, a reboot or a restart by hand ([the commands](GET_STARTED.md#11-set-up-a-fresh-venue-machine)). Only names
+the login has are set: one it lacks keeps the value of an earlier login in a user manager that
+was kept (a Wayland login, then an X11 one). The restart stops the whole unit, so it also ends a remote
+update that is building, like any stop of `start`: a binary the build touched is put back at the next
+start, and the phase is `failed`, so the next Update builds again. The entry must not have
+`X-systemd-skip=true`: desktops that start entries through systemd would skip it, and
+nothing else starts the unit.
+
+**The unit.** It has no `[Install]` section, so `is-enabled` says `static`. `After=` and
+`PartOf=graphical-session.target` order it and stop it at the logout on desktops that reach the target;
+on others they have no effect. There it ends with the user manager, about 10 s after
+the user's last session. The display is gone already then, so an app that ends without it is started
+again and recorded as a `restart`, each time until the unit ends. While another session (SSH) or lingering keeps
+the user manager, that goes on until the next desktop login.
+Exit status 3 (another `start` has this app) is not retried.
+
+**Writing and removing.** Both files are written, or neither: when a step fails, what
+was there before is put back, and the message says what is there now. Removing takes both.
+An entry by an earlier version, a unit enabled for `graphical-session.target` or a
+desktop entry that runs `start` directly, is shown as what it is and replaced only after a
+yes in `setup-autostart`.
+
+On a Linux that does not run systemd, the desktop entry runs `start` directly, and nothing starts
+it again after an error. sway, and labwc outside Raspberry Pi OS, need
+[one line in their own config](GET_STARTED.md#11-set-up-a-fresh-venue-machine).
 
 ---
 
@@ -3178,7 +3237,7 @@ stop.
 
 | platform, how it is stopped | what the supervisor gets | result |
 |---|---|---|
-| Linux, `anchorbolt setup-autostart` unit (logout, shutdown, reboot) | SIGTERM, to the supervisor and the app at the same moment | `stop … system shutdown` at a shutdown (asked of `systemctl is-system-running`), `stop` at a logout |
+| Linux, `anchorbolt setup-autostart` unit (logout, shutdown, reboot) | SIGTERM, to the supervisor and the app at the same moment | `stop … system shutdown` at a shutdown (asked of `systemctl is-system-running`), `stop` at a logout. On a desktop that does not reach `graphical-session.target` the SIGTERM of a logout comes when the user manager ends, about 10 s after the last session, and not at all while another session or lingering keeps it (below) |
 | Linux, started in a terminal that is closed | SIGHUP | `stop … terminal closed` |
 | Linux, shutdown with the app ending first (its display is gone) | `systemctl is-system-running` says `stopping` | `stop … system shutdown`, no `restart` |
 | macOS, launchd at shutdown | SIGTERM, then SIGKILL after launchd's exit timeout | `stop` (no reason: macOS is not asked) |
