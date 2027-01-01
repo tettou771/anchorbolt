@@ -264,6 +264,13 @@ fs::path configAppInFolder(const StartOptions& opt) {
     return folder / opt.configApp;
 }
 
+// "-p ." (also "./"). Such a path has no folder name to find an app by, and keeps its "."
+// in the spelling of an app found another way.
+bool isCurrentFolder(const fs::path& path) {
+    return !path.empty() && all_of(path.begin(), path.end(),
+        [](const fs::path& part) { return part.empty() || part == "."; });
+}
+
 // Where the paired identity persists: ALWAYS the platform-private state dir
 // (~/Library/Logs/anchorbolt/<key>, %LOCALAPPDATA%\anchorbolt\<key>, etc.),
 // never next to the config or the --log-dir — those can live inside a git
@@ -559,17 +566,19 @@ fs::path startResolveApp(const fs::path& input, vector<string>& tried) {
     if (trimmed.string() != input.string()) found = resolveApp(trimmed, tried);
     if (!found.empty()) return found;
     const auto choice = findConfig(input);
-    string text;
-    if (!choice.found || !readConfigFile(choice.file, text).empty()) return {};
-    const auto config = parseConfig(text);
-    if (!config.error.empty()) return {};
-    StartOptions opt;
-    opt.runPath = input.string();
-    opt.runPathSet = true;
-    opt.configPath = choice.file.string();
-    opt.configApp = jsafe::str(config.json, "app");
-    const fs::path app = configAppInFolder(opt);
-    return app.empty() ? fs::path() : resolveApp(app, tried);
+    if (choice.found) {
+        string text;
+        if (!readConfigFile(choice.file, text).empty()) return {};
+        const auto config = parseConfig(text);
+        if (!config.error.empty()) return {};
+        StartOptions opt;
+        opt.runPath = input.string();
+        opt.runPathSet = true;
+        opt.configPath = choice.file.string();
+        opt.configApp = jsafe::str(config.json, "app");
+        if (const fs::path app = configAppInFolder(opt); !app.empty()) return resolveApp(app, tried);
+    }
+    return isCurrentFolder(input) ? resolveApp({}, tried) : fs::path();
 }
 
 fs::path withoutTrailingSeparator(fs::path path) {

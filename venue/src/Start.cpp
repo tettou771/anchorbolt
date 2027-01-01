@@ -382,8 +382,11 @@ static int runStart(const vector<string>& args) {
         if (trimmed.string() != opt.runPath) runPath = resolve(trimmed);
     }
     if (runPath.empty()) {
-        if (fs::path app = configAppInFolder(opt); !app.empty()) runPath = resolve(app);
-        if (!runPath.empty())
+        const fs::path app = configAppInFolder(opt);
+        if (!app.empty()) runPath = resolve(app);
+        // "-p .": what start does here without -p, where the config's app comes first.
+        else if (isCurrentFolder(opt.runPath)) runPath = resolve({});
+        if (!runPath.empty() && !isCurrentFolder(opt.runPath))
             logNotice("anchorbolt") << "app: " << runPath.string() << " (\"app\" in the config; "
                                     << fs::path(opt.configPath).parent_path().string()
                                     << " has no app of its own name)";
