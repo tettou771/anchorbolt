@@ -1140,6 +1140,43 @@ if [ "$(ab_os)" != linux ]; then
     result SKIP "5g. autostart entries (Linux only)"
 else
     autostart_off
+    log "5g. a unit and its desktop trigger report one entry"
+    mkdir -p "$T/with-systemd"
+    cat > "$T/with-systemd/systemctl" <<'FAKE'
+#!/bin/sh
+case "$*" in
+    --version) echo 'systemd 255 (fake)' ;;
+    '--user show-environment'|'--user daemon-reload') exit 0 ;;
+    '--user is-active '*) echo inactive; exit 3 ;;
+    '--user is-enabled '*)
+        if [ -f "$XDG_CONFIG_HOME/systemd/user/$3" ]; then echo static
+        else echo not-found; exit 4; fi ;;
+    *) exit 1 ;;
+esac
+FAKE
+    chmod +x "$T/with-systemd/systemctl"
+    PATH=$T/with-systemd:$PATH python3 -I "$(dirname "$0")/lib/pty-answers.py" 'quit [q] :' r '[y/n]' y -- \
+        "$BIN" setup-autostart -p "$VENUE_APP" > "$T/pair-autostart.log" 2>&1 || {
+        result FAIL "could not write the unit and its trigger"; exit 1;
+    }
+    pair_units=("$XDG_CONFIG_HOME"/systemd/user/anchorbolt-*.service)
+    pair_entries=("$XDG_CONFIG_HOME"/autostart/anchorbolt-*.desktop)
+    [ "${#pair_units[@]}" = 1 ] && [ -f "${pair_units[0]}" ] &&
+        [ "${#pair_entries[@]}" = 1 ] && [ -f "${pair_entries[0]}" ] || {
+        result FAIL "expected one unit and its trigger"; exit 1;
+    }
+    check "pair: no config" [ ! -e "$ENTRY_CONFIG" ]
+    mv "$T/start.log" "$T/before-pair.log"
+    : > "$T/start.log"
+    start_venue "$T/reboot-ok" --deny-call
+    information="the autostart entry ${pair_units[0]} does not carry --deny-call: started from it, this app would run without it; to keep it, write \"denyCall\": true in $ENTRY_CONFIG"
+    check "pair: missing --deny-call names the unit once" [ "$(grep -Fc "$information" "$T/start.log")" = 1 ]
+    check "pair: exactly one autostart information line" [ "$(grep -Fc 'the autostart entry ' "$T/start.log")" = 1 ]
+    check "pair: the trigger has no separate information line" eval \
+        '[ -s "$T/start.log" ] && [ "$(grep -Fc "the autostart entry ${pair_entries[0]}" "$T/start.log")" = 0 ]'
+    stop_venue
+    rm -f "${pair_units[0]}" "${pair_entries[0]}"
+    mv "$T/before-pair.log" "$T/start.log"
     desktop_entry "$VENUE_APP" > "$T/autostart.log" 2>&1 || {
         result FAIL "could not write desktop entry"; exit 1;
     }
