@@ -448,10 +448,31 @@ check "g. the event text names no ID" eval '! grep -q -e 123456789 -e 222333444 
 echo studio-pc@ad > "$RD_FAKE/anydesk.alias"
 echo 987654321 > "$RD_FAKE/anydesk.id"
 wait_rd anydesk '.id == "987654321"' || { result FAIL "precondition: AnyDesk ID not restored"; exit 1; }
-# Only the RustDesk change above is an event of this section.
+# Up to here, only the RustDesk change above is an event of this section.
 check "c. AnyDesk back to its ID: no event (same ID as before)" \
     eval '[ -n "$RD_EVENTS" ] && [ "$(rd_events)" = "$((RD_EVENTS + 1))" ]'
 
+ANYDESK_TEXT="AnyDesk ID changed; see the app's remote desktop panel (if nobody expected this, check the machine before connecting)"
+ANYDESK_BEFORE=$(curl -s --max-time 2 -b "$JAR_OP" "$URL/api/alert/smoke" | \
+    jq '[.alerts[] | select(.event == "remote-desktop" and (.text | startswith("AnyDesk ID changed;")))] | length')
+anydesk_changed() {
+    local events
+    events=$(curl -s --max-time 2 -b "$JAR_OP" "$URL/api/alert/smoke") || return 1
+    jq -e --arg text "$ANYDESK_TEXT" --argjson count "$((ANYDESK_BEFORE + 1))" \
+        --argjson total "$((RD_EVENTS + 2))" '
+        [.alerts[] | select(.event == "remote-desktop")] as $rd |
+        ($rd | length) == $total and
+        ([$rd[] | select(.text | startswith("AnyDesk ID changed;"))] |
+         length == $count and all(.[]; .text == $text and
+             (.text | contains("RustDesk") or contains("555666777") or contains("987654321") | not)))
+    ' <<<"$events" >/dev/null
+}
+echo 555666777 > "$RD_FAKE/anydesk.id"
+check "c. a new AnyDesk ID shows" wait_rd anydesk '.id == "555666777"'
+check "c. AnyDesk ID change: one event, exact text without RustDesk or IDs" \
+    ab_wait_until 30 anydesk_changed
+echo 987654321 > "$RD_FAKE/anydesk.id"
+check "c. AnyDesk ID restored after the change" wait_rd anydesk '.id == "987654321"'
 check "c. scan log contains no ID or long digit run" \
     eval '! grep -qE "123456789|987654321|1122334455|998877665|222333444|555666777|9{10}|7{10}" "$S_LOG"'
 
