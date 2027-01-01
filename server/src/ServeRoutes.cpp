@@ -2297,6 +2297,56 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(z.finish(), "application/zip");
     });
 
+    // Clear: delete what is stored of today's log for one app, so that an app at
+    // its daily cap has room again. GET says what would go; POST {"day"} repeats
+    // the day from it, so a confirmation that crossed midnight deletes nothing.
+    routes.gate("GET", R"(/api/log/([^/]+)/clear)", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 2);
+    });
+    routes.Get(R"(/api/log/([^/]+)/clear)", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+        if (!requireRole(req, res, 2)) return;
+        string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!appVisible(req, res, id)) return;
+        auto result = todaysLog(dataDir, id);
+        if (result.status != 200) {
+            res.status = result.status; res.set_content(result.error, "text/plain"); return;
+        }
+        bool download = lz4file::dayExists(appContentDir(dataDir, id) / ("log-" + result.day + ".jsonl"));
+        res.set_content(dumpSafeS(Json{{"day", result.day}, {"bytes", result.bytes}, {"lines", result.lines},
+                                      {"download", download}}), "application/json");
+    });
+    routes.gate("POST", R"(/api/log/([^/]+)/clear)", [requireSession](auto& req, auto& res) {
+        return !requireSession(req, res, 2);
+    });
+    routes.Post(R"(/api/log/([^/]+)/clear)", [dataDir, requireSession, appVisible, currentOp, parseBody](
+                                               const httplib::Request& req, httplib::Response& res) {
+        if (!requireSession(req, res, 2)) return;
+        string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; res.set_content("invalid app id", "text/plain"); return; }
+        if (!appVisible(req, res, id)) return;
+        auto op = currentOp(req, res);
+        if (res.status >= 400) return;
+        Json body;
+        if (!parseBody(req, res, body)) return;
+        if (!body.contains("day") || !body["day"].is_string()) {
+            res.status = 400;
+            res.set_content("day is required (YYYY-MM-DD, from GET)", "text/plain");
+            return;
+        }
+        string by = op ? op->name : string("open dashboard");
+        auto result = clearTodaysLog(dataDir, id, body["day"].get<string>(), by);
+        res.status = result.status;
+        if (result.status == 409) {
+            res.set_content(dumpSafeS(Json{{"ok", false}, {"error", "day_changed"}, {"day", result.day}}), "application/json");
+        } else if (result.status != 200) {
+            res.set_content(result.error, "text/plain");
+        } else {
+            res.set_content(dumpSafeS(Json{{"ok", true}, {"day", result.day}, {"cleared", result.cleared},
+                                          {"bytes", result.bytes}, {"lines", result.lines}}), "application/json");
+        }
+    });
+
     routes.gate("GET", R"(/api/log/([^/]+))", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
     });

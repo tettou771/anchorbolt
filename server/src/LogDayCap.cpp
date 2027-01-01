@@ -196,6 +196,18 @@ Json again(const Day& day, const string& at) {
                   countText(t.lines) + (t.lines == 1 ? " line (" : " lines (") + amountText(t.bytes) + ") not stored");
 }
 
+void reopen(Day& day) {
+    day.app.full = day.sup.full = false;
+    day.since = 0;
+}
+
+Json cleared(const Day& day, const string& at, const string& by, uint64_t bytes, uint64_t lines) {
+    Json row = marker(day, "clear", at, "[server] today's log was cleared by " + by + ": " +
+                      amountText(bytes) + ", " + countText(lines) + (lines == 1 ? " line" : " lines"));
+    row["cap"]["cleared"] = {{"bytes", bytes}, {"lines", lines}};
+    return row;
+}
+
 Json total(const Day& day) {
     auto t = totals(day);
     Json row = marker(day, "total", "23:59:59", "[server] " + countText(t.lines) +
@@ -228,13 +240,11 @@ void readMarker(State& st, const Json& row, int64_t now) {
         if (kind == "reached") {
             src = c.at("src").get<string>();
             if ((src != "app" && src != "sup") || !lines) return;
-        } else if (kind != "again") return;
+        } else if (kind != "again" && kind != "clear") return;
         roll(st, date);
         auto& d = st.day;
-        if (kind == "again" || (kind == "reached" && (!d.limit || limit > d.limit))) {
-            d.app.full = d.sup.full = false;
-            d.since = 0;
-        }
+        if (kind == "again" || kind == "clear" || (kind == "reached" && (!d.limit || limit > d.limit)))
+            reopen(d);
         d.limit = limit;
         if (kind == "reached") {
             if (!d.app.full && !d.sup.full) d.since = now;

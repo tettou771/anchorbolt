@@ -1,5 +1,6 @@
 #include "LogDayCap.h"
 #include "ServeInternal.h"
+#include "Lz4File.h"
 #include "common/FileUtil.h"
 
 #include <fstream>
@@ -29,6 +30,222 @@ struct TempDir {
     }
     ~TempDir() { error_code ec; fs::remove_all(path, ec); }
 };
+
+// These entries belong only to the selftest, including when a check throws.
+struct ClearApps {
+    vector<string> ids = {"clear-selftest", "clear-empty-selftest", "clear-unknown-selftest"};
+    ~ClearApps() {
+        using namespace serveimpl;
+        { lock_guard<mutex> lock(g_appsMutex); for (const auto& id : ids) g_apps.erase(id); }
+        { lock_guard<mutex> lock(g_logIngestMutex); for (const auto& id : ids) g_logIngest.erase(id); }
+        { lock_guard<mutex> lock(g_recIngestMutex); for (const auto& id : ids) g_recIngest.erase(id); }
+    }
+};
+
+void clearSelftest(Check& c) {
+    using namespace serveimpl;
+    const string date = localStampMs(nowUnixMs(), "%Y-%m-%d"), at = "12:00:00";
+    vector<pair<bool, string>> checks;
+    auto expect = [&](bool ok, const string& what) { checks.emplace_back(ok, what); };
+    try {
+        TempDir temp;
+        ClearApps cleanup;
+        const string id = cleanup.ids[0], empty = cleanup.ids[1], unknown = cleanup.ids[2];
+        auto dir = appContentDir(temp.path, id);
+        fs::create_directories(dir);
+        auto read = [](const fs::path& file) {
+            ifstream in(file, ios::binary);
+            return string(istreambuf_iterator<char>(in), istreambuf_iterator<char>());
+        };
+        auto snapshot = [&] {
+            map<string, string> files;
+            for (const auto& e : fs::directory_iterator(dir))
+                if (e.is_regular_file()) files[e.path().filename().string()] = read(e.path());
+            return files;
+        };
+        auto ing = logIngestFor(id);
+        ing->loaded = true;
+        ing->pos["app"] = {"venue.jsonl", 999};
+        ing->pos["sup"] = {"supervisor.jsonl", 456};
+        Json first = {{"at", at}, {"src", "app"}, {"text", string(2048, 'a')}};
+        Json last = {{"at", at}, {"src", "app"}, {"text", "second"},
+                     {"pos", {{"file", "venue.jsonl"}, {"end", 999}, {"lines", 2}, {"n", 1}}}};
+        string stored = dumpSafeRow(first) + dumpSafeRow(last);
+        uint64_t limit = stored.size();
+        State initial;
+        roll(initial, date);
+        Json lastText = last;
+        lastText.erase("pos");
+        uint64_t lastSize = dumpSafeRow(lastText).size();
+        auto closed = plan(initial, "app", at, 1234, {dumpSafeRow(first).size(), lastSize, 1000},
+                           dumpSafeRow(last).size() - lastSize, 0, limit);
+        expect(closed.stored == 2 && closed.closes && closed.alert, "real batch stores two rows then closes");
+        ing->cap = closed.next;
+        string oldData = stored + dumpSafeRow(reached(closed, "app", at));
+        string name = "log-" + date + ".jsonl";
+        auto path = dir / name;
+        expect(fileutil::writeAtomic(path, oldData), "seed capped day with position rows");
+        ing->files.sizes[name] = oldData.size();
+        expect(saveLogPos(dir, *ing, PosSync::Dir), "checkpoint capped day");
+#ifndef _WIN32
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read);
+#endif
+        auto perms = fs::status(path).permissions();
+        auto beforePos = ing->pos;
+        auto beforeCap = ing->cap;
+        const string other = "log-2001-01-01.jsonl", packedOther = "log-2001-01-02.jsonl.lz4";
+        expect(fileutil::writeAtomic(dir / other, stored), "seed other plain day");
+        string packed;
+        expect(lz4file::appendFrame(packed, stored) && fileutil::writeAtomic(dir / packedOther, packed),
+               "seed other packed day");
+        {
+            lock_guard<mutex> lock(g_appsMutex);
+            auto& app = g_apps[id];
+            appendLogRing(app, {first, last, reached(closed, "app", at)});
+            copyLogCap(app, *ing, date);
+        }
+        uint64_t nextSeq = g_apps.at(id).nextLogSeq;
+        auto before = snapshot();
+        auto preview = todaysLog(temp.path, id);
+        expect(preview.status == 200 && preview.day == date && preview.lines == 2 && preview.bytes == oldData.size() &&
+               preview.bytes == g_apps.at(id).logCap.bytes && snapshot() == before, "preview counts without changing files");
+        auto result = clearTodaysLog(temp.path, id, date, "alice");
+        expect(result.status == 200 && result.cleared && result.day == date && result.lines == 2 &&
+               result.bytes == oldData.size(), "clear returns deleted counts");
+        string newData = read(path);
+        Json row = jsafe::parse(newData);
+        expect(row.is_object() && row["cap"]["kind"] == "clear" &&
+               row["cap"]["cleared"] == Json{{"bytes", oldData.size()}, {"lines", 2}} &&
+               newData == dumpSafeRow(row), "day holds only one clear marker");
+        expect(ing->files.sizes[name] == newData.size() && fs::status(path).permissions() == perms &&
+               ing->pos == beforePos, "clear keeps positions and permissions, updates size");
+        State opened = beforeCap;
+        reopen(opened.day);
+        expect(toJson(ing->cap) == toJson(opened), "clear opens cap and keeps dropped totals and alerted");
+        const auto& app = g_apps.at(id);
+        expect(app.preloaded && app.logs.size() == 1 && app.logs.front().cap == row["cap"] &&
+               app.logs.front().seq == nextSeq && app.nextLogSeq == nextSeq + 1 && app.logCap.bytes == newData.size() &&
+               toJson(app.logCap.state) == toJson(opened), "ring contains only clear marker with continuing sequence");
+        auto events = dir / ("alert-" + date + ".jsonl");
+        Json event = jsafe::parse(read(events));
+        expect(event.is_object() && event["event"] == "log-clear" && event["text"] ==
+               "today's log cleared by alice: " + amountText(oldData.size()) +
+               ", 2 lines (1 line had not been stored)", "one clear event with dropped count");
+        expect(read(dir / other) == stored && read(dir / packedOther) == packed, "other day bytes stay untouched");
+        LogIngest recovered;
+        loadLogPos(dir, id, recovered);
+        expect(recovered.pos == beforePos && toJson(recovered.cap) == toJson(opened) &&
+               recovered.files.sizes[name] == newData.size(), "fresh load preserves cleared positions and state");
+        before = snapshot();
+        auto gen = ing->files.gen;
+        result = clearTodaysLog(temp.path, id, date, "alice");
+        preview = todaysLog(temp.path, id);
+        expect(result.status == 200 && !result.cleared && !result.lines && !result.bytes &&
+               !preview.lines && !preview.bytes && lz4file::dayExists(path) && snapshot() == before &&
+               ing->files.gen == gen && g_apps.at(id).nextLogSeq == nextSeq + 1,
+               "second clear writes no row, event or position; marker remains downloadable");
+        result = clearTodaysLog(temp.path, id, "2000-01-01", "alice");
+        expect(result.status == 409 && result.day == date && snapshot() == before && ing->files.gen == gen,
+               "wrong date returns today and changes nothing");
+        expect(todaysLog(temp.path, unknown).status == 404 &&
+               clearTodaysLog(temp.path, unknown, date, "alice").status == 404 &&
+               !fs::exists(appContentDir(temp.path, unknown)) && !g_logIngest.count(unknown),
+               "unknown app makes no folder or ingest entry");
+        g_apps[empty] = AppState{};
+        auto emptyIngest = logIngestFor(empty);
+        result = clearTodaysLog(temp.path, empty, date, "alice");
+        expect(result.status == 200 && !result.cleared && !fs::exists(appContentDir(temp.path, empty)) &&
+               emptyIngest->files.gen == 0, "empty known app writes nothing");
+
+        // Step 4 alone, then step 5 alone, using the same writes as the action.
+        for (const string stage : {"before", "after", "tiny", "equal"}) {
+            auto crashDir = temp.path / stage;
+            fs::create_directory(crashDir);
+            LogIngest checkpoint;
+            checkpoint.loaded = true;
+            checkpoint.pos = beforePos;
+            checkpoint.cap = beforeCap;
+            string replacement = dumpSafeRow(cleared(opened.day, at, "alice", oldData.size(), 2));
+            string original = stage == "tiny" ? dumpSafeRow(last) : oldData;
+            if (stage == "equal") {
+                original = dumpSafeRow(last);
+                original.insert(original.size() - 1, replacement.size() - original.size(), ' ');
+            }
+            expect(fileutil::writeAtomic(crashDir / name, original), stage + ": write old day");
+            checkpoint.files.sizes[name] = original.size();
+            expect(saveLogPos(crashDir, checkpoint, PosSync::Dir), stage + ": save closed state");
+            reopen(checkpoint.cap.day);
+            expect(saveLogPos(crashDir, checkpoint, PosSync::File), stage + ": save step 4");
+            if (stage != "before")
+                expect(fileutil::writeAtomic(crashDir / name, replacement), stage + ": replace at step 5");
+            LogIngest crash;
+            loadLogPos(crashDir, id, crash);
+            expect(crash.pos == beforePos && toJson(crash.cap) == toJson(opened),
+                   stage + ": crash recovery keeps positions, open cap and undoubled totals");
+            expect(crash.files.sizes[name] == fs::file_size(crashDir / name), stage + ": recovered size is actual");
+            if (stage == "before") {
+                auto next = plan(crash.cap, "app", at, 1400, {1}, 0, original.size(), limit);
+                expect(next.closes && !next.stored && !next.alert, "step 4 crash: old size recloses without another alert");
+            }
+        }
+
+        // A plain day with an older packed part after the server clock went back.
+        string small = dumpSafeRow(last), compressed;
+        expect(lz4file::appendFrame(compressed, dumpSafeRow(first)) &&
+               fileutil::writeAtomic(path.string() + ".lz4", compressed) && fileutil::writeAtomic(path, small),
+               "seed packed and plain parts of today");
+        ing->cap = initial;
+        ing->files.sizes[name] = small.size();
+        expect(saveLogPos(dir, *ing, PosSync::Dir), "save uncapped day");
+        preview = todaysLog(temp.path, id);
+        expect(preview.lines == 2 && preview.bytes == stored.size(), "preview counts both parts using uncompressed bytes");
+        result = clearTodaysLog(temp.path, id, date, "bob");
+        expect(result.status == 200 && result.cleared && result.lines == 2 && result.bytes == stored.size() &&
+               !fs::exists(path.string() + ".lz4") && ing->pos == beforePos,
+               "clear works below cap and removes today's packed part");
+        expect(fileutil::writeAtomic(path, small), "seed one small plain row below cap");
+        ing->files.sizes[name] = small.size();
+        expect(saveLogPos(dir, *ing, PosSync::Dir), "checkpoint small plain day");
+        result = clearTodaysLog(temp.path, id, date, "bob");
+        expect(result.status == 200 && result.cleared && result.lines == 1 && result.bytes == small.size(),
+               "clear small plain day below cap");
+
+        // A checkpoint failure leaves the day intact and restores the closed cap.
+        expect(fileutil::writeAtomic(path, oldData), "seed day for checkpoint failure");
+        ing->cap = beforeCap;
+        ing->files.sizes[name] = oldData.size();
+        expect(saveLogPos(dir, *ing, PosSync::Dir), "save state before failed clear");
+        fs::remove(dir / "logpos.checkpoint.json");
+        fs::create_directory(dir / "logpos.checkpoint.json");
+        string oldEvents = read(events);
+        result = clearTodaysLog(temp.path, id, date, "alice");
+        expect(result.status == 500 && !result.cleared && read(path) == oldData &&
+               toJson(ing->cap) == toJson(beforeCap) && ing->pos == beforePos && read(events) == oldEvents,
+               "failed checkpoint restores cap and deletes nothing");
+        fs::remove(dir / "logpos.checkpoint.json");
+        expect(saveLogPos(dir, *ing, PosSync::Dir), "repair checkpoint after failure test");
+        // A deterministic collision fails only the day-file replacement.
+        struct TempNames {
+            function<uint32_t()> previous = fileutil::detail::tempNameForTest;
+            ~TempNames() { fileutil::detail::tempNameForTest = std::move(previous); }
+        } tempNames;
+        fileutil::detail::tempNameForTest = [] { return uint32_t(12345); };
+        expect(fileutil::writeAtomic(path.string() + ".tmp12345", "collision"), "seed day temp collision");
+        result = clearTodaysLog(temp.path, id, date, "alice");
+        expect(result.status == 500 && !result.cleared && read(path) == oldData &&
+               toJson(ing->cap) == toJson(beforeCap) && ing->pos == beforePos && read(events) == oldEvents,
+               "failed replacement restores cap and deletes nothing");
+        LogIngest failed;
+        loadLogPos(dir, id, failed);
+        expect(failed.pos == beforePos && toJson(failed.cap) == toJson(beforeCap),
+               "failed clear restores durable position copies too");
+    } catch (const exception& e) { expect(false, string("clear selftest: ") + e.what()); }
+    if (localStampMs(nowUnixMs(), "%Y-%m-%d") != date) {
+        cout << "SKIP clear selftest: server date changed" << endl;
+        return;
+    }
+    for (const auto& [ok, what] : checks) c.expect(ok, what);
+}
 }
 
 int cmdSelftest(const vector<string>& args) {
@@ -189,6 +406,32 @@ int cmdSelftest(const vector<string>& args) {
         string kept = "\xc3\xa9\xc2\xa0\xe6\x97\xa5";
         c.expect(logRowText({{"src", "app"}, {"text", controls + kept}}) == expected + kept,
                  "all C0 except tab, DEL, C1 and Unicode separators become one space; other UTF-8 stays");
+        auto clear = cleared(both.day, at, "alice", 40 * kMiB, 291204);
+        c.expect(clear["text"] == "[server] today's log was cleared by alice: 40.0 MB, 291,204 lines" &&
+                 cleared(both.day, at, "alice", 1024, 1)["text"] ==
+                 "[server] today's log was cleared by alice: 1.0 KB, 1 line", "clear plural and singular text");
+        c.expect(clear["cap"]["kind"] == "clear" && clear["cap"]["day"] == date &&
+                 clear["cap"]["limit"] == both.day.limit && clear["cap"]["lines"] == totals(both.day).lines &&
+                 clear["cap"]["bytes"] == totals(both.day).bytes &&
+                 clear["cap"]["cleared"] == Json{{"bytes", 40 * kMiB}, {"lines", 291204}}, "clear cap fields");
+        State opened = both;
+        reopen(opened.day);
+        c.expect(!opened.day.app.full && !opened.day.sup.full && !opened.day.since &&
+                 opened.day.limit == both.day.limit && totals(opened.day).lines == totals(both.day).lines &&
+                 opened.alerted == both.alerted, "reopen keeps limit, totals and alert");
+        State clearReplay = both;
+        readMarker(clearReplay, clear, 1400);
+        c.expect(toJson(clearReplay) == toJson(opened), "clear replay opens both and preserves state");
+        clearReplay = {};
+        readMarker(clearReplay, clear, 1400);
+        c.expect(!clearReplay.day.app.full && !clearReplay.day.sup.full && !clearReplay.day.since &&
+                 totals(clearReplay.day).lines == totals(both.day).lines &&
+                 totals(clearReplay.day).bytes == totals(both.day).bytes && clearReplay.alerted == date,
+                 "clear replay without state restores totals and alert");
+        auto afterClear = batch(opened, {30});
+        c.expect(afterClear.stored == 1 && !afterClear.alert, "clear permits storing again");
+        auto reclosed = batch(afterClear.next, {200});
+        c.expect(reclosed.closes && !reclosed.alert, "second close after clear does not alert");
     }
     try {
         using namespace serveimpl;
@@ -317,6 +560,7 @@ int cmdSelftest(const vector<string>& args) {
         c.expect(view.logs.size() == 2 && view.logs.front().cap.is_null() && view.logs.back().cap == marker["cap"],
                  "ring retains cap only on markers");
     } catch (const exception& e) { c.expect(false, string("file selftest: ") + e.what()); }
+    clearSelftest(c);
     if (c.fails) {
         cerr << "log-day-cap-selftest: " << c.fails << " of " << c.checks << " checks failed" << endl;
         return 1;

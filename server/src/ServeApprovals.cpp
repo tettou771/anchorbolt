@@ -214,8 +214,20 @@ string newApprovalId() {
     return "ap-" + osrandom::hex(3);
 }
 
-// Run an approved entry's action over the agent relay. MCP-shaped result.
-Json execApproval(const string& id, const Approval& a) {
+// The same MCP result for direct and approved log clears.
+Json logClearResult(const LogClear& result) {
+    if (result.status == 200)
+        return mcpJson({{"day", result.day}, {"cleared", result.cleared},
+                        {"bytes", result.bytes}, {"lines", result.lines}});
+    if (result.status == 409) return mcpError("the day changed since the request; ask again");
+    return mcpError(result.error);
+}
+
+// Run an approved entry on this server or over the agent relay. MCP-shaped result.
+Json execApproval(const fs::path& dataDir, const string& id, const Approval& a) {
+    if (a.action == "clear-log")
+        return logClearResult(clearTodaysLog(dataDir, a.app, jsafe::str(a.args, "day"),
+                                            a.requester() + " (approved by " + a.decidedBy + ")"));
     if (a.action == "reboot") {
         Json r = g_agents.command(a.app, Json{{"action", "reboot"},
                                               {"by", a.requester() + " (approved by " + a.decidedBy + ")"}},
@@ -309,7 +321,7 @@ bool decideApproval(const fs::path& dataDir, const string& id, bool approve,
     }
     logNotice("anchorbolt") << "approval " << id << " approved by " << by
                             << " -> executing " << copy.action << " on " << copy.app;
-    Json result = execApproval(id, copy);
+    Json result = execApproval(dataDir, id, copy);
     {
         lock_guard<mutex> lock(g_approvalsMutex);
         auto it = g_approvals.find(id);
@@ -365,7 +377,8 @@ Json enqueueApproval(const fs::path& dataDir, Approval a) {
     logNotice("anchorbolt") << "approval " << id << " queued: " << a.action
                             << " on " << a.app << " (by " << a.requester() << ")";
     serveNotify(dataDir, a.app, "approval",
-                (a.action == "call" ? "call " + token::plainName(a.tool) : a.action) +
+                (a.action == "call" ? "call " + token::plainName(a.tool) :
+                 a.action == "clear-log" ? "clear today's log" : a.action) +
                 " requested by " + a.requester() + " (" + id + ")" +
                 (a.action == "restart" ? "; a restart during an update ends the update" : "") +
                 " - approve on the dashboard or `anchorbolt-server approvals`");
