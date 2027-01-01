@@ -379,6 +379,39 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     skipped += 4;   // fs::absolute takes the "." and ".." out there
     cout << "SKIP 4 spelled paths of install folders (POSIX only)" << endl;
 #endif
+    // "-p ." is the current folder: the app, config and install folder are those without -p.
+    for (const auto& [path, current] : vector<pair<string, bool>>{
+             {".", true}, {"./", true}, {"./.", true}, {"", false}, {"..", false}, {"./..", false}, {"app", false},
+             {"app/.", false}, {"/", false}})
+        expect("current folder spelled '" + path + "'", isCurrentFolder(fs::path(path).make_preferred()) == current);
+    const fs::path empty = root / "empty";
+    fs::create_directories(empty);
+    write(bare / "bin" / name, "{}");
+    for (const string dot : {".", "./"}) {
+        const string path = fs::path(dot).make_preferred().string();
+        fs::current_path(bare);
+        expect("-p " + dot + " finds the app named like the folder",
+            installFolderName(startResolveApp(path, tried)) == folderName((bare / "bin/bare").make_preferred().string()));
+        expect("-p " + dot + " names the same unread config as no -p",
+            unreadConfigWarning(path, "") == unreadConfigWarning({}, "") && unreadConfigWarning(path, "").size() == 1);
+        fs::current_path(other);
+        expect("-p " + dot + " finds the config's app", reads({"-p", path}, other / name) &&
+            installFolderName(startResolveApp(path, tried)) == inFolder);
+        fs::current_path(empty);
+        expect("-p " + dot + " without an app", startResolveApp(path, tried).empty());
+        // Found with "." before: that install folder stays, "." in its spelling.
+#ifdef _WIN32
+        const string kept;   // fs::absolute takes the "." out there
+#else
+        const string kept = "./";
+#endif
+        for (const auto& [folder, binary] : vector<pair<string, string>>{{"cached", "bin/player"}, {"only", bundle}}) {
+            fs::current_path(root / folder);
+            keeps("-p " + dot + " " + folder, {"-p", path}, root / folder / (kept + binary));
+        }
+    }
+    fs::remove(bare / "bin" / name);
+    fs::current_path(root);
     for (const string folder : {"bin", "Bin", "BIN"}) {
         fs::path project = root / ("case-" + folder);
         write(project / folder / "x", "fixture");

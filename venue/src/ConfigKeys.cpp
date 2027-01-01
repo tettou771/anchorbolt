@@ -580,6 +580,7 @@ vector<string> unreadConfigWarning(const fs::path& app, const string& loaded, st
     if (binary.empty()) {
         fs::path trimmed = withoutTrailingSeparator(app);
         if (trimmed.string() != app.string()) binary = resolveApp(trimmed, tried);
+        if (binary.empty() && isCurrentFolder(app)) binary = resolveApp({}, tried);
     }
     vector<fs::path> folders;
     if (!app.empty()) folders = configFolders(app);
