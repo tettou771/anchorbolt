@@ -345,8 +345,9 @@ bool saveLogPos(const fs::path& appDir, LogIngest& ing, PosSync sync) {
     return savePosCopies(appDir, "logpos", j, ing.files, sync);
 }
 
-// A stored log row as text: one line (line breaks and control characters but the
-// tab become spaces), tagged [server] for the server's own rows (only they have
+// A stored log row as text: one line (line breaks, control characters but the tab,
+// and the direction marks and zero-width characters msgtext::clean removes become
+// spaces, so that a text cannot be shown ahead of its tag), tagged [server] for the server's own rows (only they have
 // "cap"); a venue's row is always [app] or [sup].
 string logRowText(const Json& row) {
     string text = jsafe::str(row, "text");
@@ -359,12 +360,15 @@ string logRowText(const Json& row) {
     out.reserve(input.size());
     for (size_t i = 0; i < input.size();) {
         unsigned char ch = (unsigned char)input[i];
+        auto at = [&](size_t k) { return i + k < input.size() ? (unsigned char)input[i + k] : 0; };
         size_t control = 0;
         if ((ch < 0x20 && ch != '\t') || ch == 0x7f) control = 1;
-        else if (ch == 0xc2 && i + 1 < input.size() &&
-                 (unsigned char)input[i + 1] >= 0x80 && (unsigned char)input[i + 1] <= 0x9f) control = 2;
-        else if (ch == 0xe2 && i + 2 < input.size() && (unsigned char)input[i + 1] == 0x80 &&
-                 ((unsigned char)input[i + 2] == 0xa8 || (unsigned char)input[i + 2] == 0xa9)) control = 3;
+        else if (ch == 0xc2 && at(1) >= 0x80 && at(1) <= 0x9f) control = 2;      // C1
+        else if (ch == 0xd8 && at(1) == 0x9c) control = 2;                       // U+061C
+        else if (ch == 0xe2 && at(1) == 0x80 &&                                  // U+200B, 200E/F, 2028-202E
+                 (at(2) == 0x8b || at(2) == 0x8e || at(2) == 0x8f || (at(2) >= 0xa8 && at(2) <= 0xae))) control = 3;
+        else if (ch == 0xe2 && at(1) == 0x81 && at(2) >= 0xa6 && at(2) <= 0xa9) control = 3;   // U+2066-2069
+        else if (ch == 0xef && at(1) == 0xbb && at(2) == 0xbf) control = 3;      // U+FEFF
         if (control) { out += ' '; i += control; }
         else out += input[i++];
     }

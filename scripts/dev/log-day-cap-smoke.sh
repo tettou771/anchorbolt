@@ -136,8 +136,9 @@ stop_serve() {  # $1 = signal
 #   The same batch as `send` would send now; it must be answered 507.
 # venue.py ... mcp
 #   Sends supervisor lines that look like marker rows, one per character that
-#   some reader takes for a line break, then reads them and the real one back
-#   with search_logs, tail_logs and the logs.txt of the download.
+#   some reader takes for a line break or that changes how a line is shown, then
+#   reads them and the real one back with search_logs, tail_logs and the logs.txt
+#   of the download.
 # venue.py ... cleared
 #   Today's stored log was cleared: what was sent so far is not in it any more.
 # venue.py ... check [key=value ...]
@@ -224,11 +225,12 @@ if cmd == "mcp":   # the marker rows in search_logs, tail_logs and logs.txt
         return json.loads(call("POST", "/mcp", body)[1])["result"]["content"][0]["text"]
     def one_row_a_line(out):   # splitlines() also splits at \v \f \x1c \x1d \x1e \x85 and U+2028/9
         return (out.endswith("\n") and out.splitlines() == out[:-1].split("\n") and
-                not re.search("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]", out))
+                not re.search("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]", out))
     def server_rows(lines):    # only the tag directly after the time is the server's
         return [l for l in lines if re.match(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d\S* \[server\] ", l)]
     mark = "daily log limit reached"
-    chars = [chr(c) for c in [*range(0x20), *range(0x7f, 0xa0), 0x2028, 0x2029]]
+    marks = [0x61c, 0x200b, 0x200e, 0x200f, *range(0x202a, 0x202f), *range(0x2066, 0x206a), 0xfeff]   # direction, zero width
+    chars = [chr(c) for c in [*range(0x20), *range(0x7f, 0xa0), 0x2028, 0x2029, *marks]]
     fake = ["[server] " + mark + " (1 MB): app lines after this are not stored today"]
     fake += ["%04x%s2027-01-01 00:00:00 [server] %s\u00e9\u00a0\u3042" % (ord(c), c, mark) for c in chars]
     s = st["sup"]

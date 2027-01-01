@@ -406,6 +406,16 @@ int cmdSelftest(const vector<string>& args) {
         string kept = "\xc3\xa9\xc2\xa0\xe6\x97\xa5";
         c.expect(logRowText({{"src", "app"}, {"text", controls + kept}}) == expected + kept,
                  "all C0 except tab, DEL, C1 and Unicode separators become one space; other UTF-8 stays");
+        // U+061C, 200B, 200E, 200F, 202A-202E, 2066-2069, FEFF; then their neighbours (ZWJ and others), kept.
+        const vector<string> marks = {"\xd8\x9c", "\xe2\x80\x8b", "\xe2\x80\x8e", "\xe2\x80\x8f", "\xe2\x80\xaa",
+            "\xe2\x80\xab", "\xe2\x80\xac", "\xe2\x80\xad", "\xe2\x80\xae", "\xe2\x81\xa6", "\xe2\x81\xa7",
+            "\xe2\x81\xa8", "\xe2\x81\xa9", "\xef\xbb\xbf"};
+        bool spaces = true;
+        for (const auto& mark : marks)
+            spaces = logRowText({{"src", "app"}, {"text", mark + "x"}}) == "[app]  x" && spaces;
+        c.expect(spaces, "direction marks and zero-width characters become one space");
+        kept = "\xd8\x9b\xe2\x80\x8d\xe2\x80\x90\xe2\x80\xaf\xe2\x81\xa5\xe2\x81\xaa\xef\xbb\xbe";
+        c.expect(logRowText({{"src", "app"}, {"text", kept}}) == "[app] " + kept, "characters next to them stay");
         auto clear = cleared(both.day, at, "alice", 40 * kMiB, 291204);
         c.expect(clear["text"] == "[server] today's log was cleared by alice: 40.0 MB, 291,204 lines" &&
                  cleared(both.day, at, "alice", 1024, 1)["text"] ==

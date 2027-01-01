@@ -962,7 +962,8 @@ new day starts at the server's local midnight.
   rows `[server]`; a venue's line is always `[app]` or `[sup]`. Only the tag
   directly after the time is the server's: whatever follows is the line's text.
   Each stored row is one line there: line breaks and control characters in its
-  text (all but the tab) become spaces. The stored rows are not changed.
+  text (all but the tab) become spaces, and so do direction marks and zero-width
+  characters (the ones `get_events` removes). The stored rows are not changed.
 - One `alert` event per app and day says that the cap was reached; it counts on
   the badge and is notified.
 - `/api/apps` has `log` per app: `day`, `bytes` and `limitBytes` (0 = no cap)
