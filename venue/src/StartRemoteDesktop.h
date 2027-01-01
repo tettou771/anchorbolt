@@ -52,13 +52,21 @@ private:
     void run() {
         auto next = chrono::steady_clock::time_point{};
         bool wasWanted = false;
+        string lastSummary;
         while (!g_stop && !stop_) {
             bool wanted = g_rdWanted;
             // Scan when asked for the first time (or again after a pause) and
             // then on the interval.
             if (wanted && (!wasWanted || chrono::steady_clock::now() >= next)) {
-                Json r = rdesk::scan(env_);
+                vector<rdesk::Finding> findings;
+                Json r = rdesk::scan(env_, &findings);
                 if (stop_) break;
+                string summary = rdesk::scanSummary(findings);
+                if (summary != lastSummary) {
+                    // No ID, no tool output and no path in the line.
+                    logNotice("anchorbolt") << summary;
+                    lastSummary = summary;
+                }
                 lock_guard<mutex> lock(m_);
                 if (gen_ == 0 || r != report_) {
                     report_ = std::move(r);

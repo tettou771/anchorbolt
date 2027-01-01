@@ -94,15 +94,6 @@ string messageSummaryText(const msglimit::Summary& sum, int64_t now) {
 // (other/<kind>/) under these caps, never notified.
 constexpr size_t kMaxOtherKindsPerApp = 16;
 
-// Tool name as people know it.
-string rdToolName(const string& tool) {
-    if (tool == rdesk::kRustDesk) return "RustDesk";
-    if (tool == rdesk::kAnyDesk) return "AnyDesk";
-    if (tool == rdesk::kTeamViewer) return "TeamViewer";
-    if (tool == rdesk::kChromeRd) return "Chrome Remote Desktop";
-    return tool;
-}
-
 // Event texts for IDs that differ from the last valid ID seen for the same
 // tool (a report in between without an ID does not reset it); `lastIds` is
 // updated. A tool seen with an ID for the first time is not a change. The
@@ -115,9 +106,11 @@ vector<string> rdIdChanges(map<string, string>& lastIds, const Json& report) {
         if (id.empty()) continue;
         string& last = lastIds[tool];
         if (!last.empty() && last != id)
-            out.push_back(rdToolName(tool) + " ID changed; see the app's remote desktop panel"
-                          " (a machine made from the same disk image gets a new RustDesk ID;"
-                          " if nobody expected this, check the machine before connecting)");
+            out.push_back(rdesk::toolName(tool) + " ID changed; see the app's remote desktop panel" +
+                          (tool == rdesk::kRustDesk
+                              ? " (a machine made from the same disk image gets a new RustDesk ID;"
+                                " if nobody expected this, check the machine before connecting)"
+                              : " (if nobody expected this, check the machine before connecting)"));
         last = id;
     }
     return out;

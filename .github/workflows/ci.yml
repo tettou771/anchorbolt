@@ -191,6 +191,8 @@ jobs:
           "$venue" oversize-selftest
           # Local refusals of fleet commands.
           "$venue" deny-selftest
+          # Remote desktop output parsing and scan summaries.
+          "$venue" remote-desktop-selftest
           "$venue" config-selftest
           "$venue" app-id-selftest
           "$venue" log-folder-selftest
@@ -718,6 +720,8 @@ jobs:
           "$venue" oversize-selftest
           # Local refusals of fleet commands.
           "$venue" deny-selftest
+          # Remote desktop output parsing and scan summaries.
+          "$venue" remote-desktop-selftest
           "$venue" config-selftest
           "$venue" app-id-selftest
           "$venue" log-folder-selftest

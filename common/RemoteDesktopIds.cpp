@@ -14,6 +14,15 @@ using namespace tc;
 
 namespace rdesk {
 
+// Tool name as people know it.
+string toolName(const string& tool) {
+    if (tool == kRustDesk) return "RustDesk";
+    if (tool == kAnyDesk) return "AnyDesk";
+    if (tool == kTeamViewer) return "TeamViewer";
+    if (tool == kChromeRd) return "Chrome Remote Desktop";
+    return tool;
+}
+
 // --- patterns -----------------------------------------------------------------
 
 namespace {
