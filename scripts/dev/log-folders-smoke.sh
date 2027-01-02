@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Log folder ownership, resets, crashes, old-layout isolation, and two binaries
-# sharing one token, including equal-length log delivery across renewed reset
-# modes and exact webhook delivery, token renewal and takeover across power
+# sharing one token across returns, including equal-length logs across renewed
+# reset modes and exact webhook delivery, token renewal and takeover across power
 # cuts, recovered --log-dir, and rejected older identities (Linux/macOS).
 # Usage: log-folders-smoke.sh VENUE [VENUE_0_16_0_OR_OLDER]
 # KEEP=1 retains fixtures and diagnostics. Tokens are never printed.
@@ -175,6 +175,16 @@ settle() {
     fi
 }
 beat() { require "$OWNER: heartbeat reaches server" ab_wait_until 40 py heartbeat "$CASE" "$OWNER" "$RUN"; }
+start_together() {
+    local label=$1
+    start_app a "$A" a-together 40 '' "$MCP_A" 1; beat
+    PID_A=$START_PID RUN_A=$RUN
+    start_app a "$B" b-same-time 40 '' "$MCP_B" 1; beat
+    PID_B=$START_PID RUN_B=$RUN
+    require "$label. A detects the shared token" ab_wait_until 90 grep -qF 'another start sends' "$RUN_A/console.log"
+    require "$label. B detects the shared token" ab_wait_until 90 grep -qF 'another start sends' "$RUN_B/console.log"
+    sleep 3
+}
 hook_ready() { kill -0 "$HOOK_PID" 2>/dev/null && curl -sf --max-time 2 -o /dev/null "http://127.0.0.1:$HOOK_PORT/"; }
 start_hook() {
     if ! port_free "$HOOK_PORT"; then log "port $HOOK_PORT was taken by another program"; pick_port HOOK_PORT; fi
@@ -557,10 +567,7 @@ make_app "$B"
 FA=$(ab_log_folder "$STATE" "$A") FB=$(ab_log_folder "$STATE" "$B")
 start_hook
 start_server
-start_app a "$A" a-together 40 '' "$MCP_A" 1; beat
-PID_A=$START_PID RUN_A=$RUN
-start_app a "$B" b-same-time 40 '' "$MCP_B" 1; beat
-PID_B=$START_PID RUN_B=$RUN
+start_together m
 CHILD_A=$(jq -r .pid "$RUN_A/current.json")
 CHILD_B=$(jq -r .pid "$RUN_B/current.json")
 # Keep both files growing across the conflicts and each child's restart.
@@ -581,6 +588,7 @@ require 'm. A replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbe
 require 'm. B replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbeat "$FB" "$RUN_B"
 require 'm. A restart and up spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN_A"
 require 'm. B restart and up spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN_B"
+check 'm. the last log folder names neither start while both send' ab_wait_until 10 py several-senders "$STATE"
 stop_app "$PID_A" "$RUN_A"
 stop_app "$PID_B" "$RUN_B"
 check 'm. both own folders retained' py shared-folders "$CASE" a "$FA" "$FB"
@@ -594,6 +602,40 @@ check 'm. returning A adds no conflict note' py concurrent-notices "$CASE"
 stop_server
 check 'm. webhook bounds after server drain' py verify-webhooks "$CASE" concurrent
 stop_hook
+
+log 'm2. the start that stops first comes back'
+new_case m2
+B=$CASE/bin/app-b-second
+make_app "$B"
+start_server
+start_together m2
+require 'm2. capture before stops' py capture "$CASE"
+stop_app "$PID_B" "$RUN_B"
+stop_app "$PID_A" "$RUN_A"
+start_app a "$B" b-return 40 '' "$MCP_B" 1; beat
+stop_app "$START_PID" "$RUN"
+check 'm2. all lines and records, at most three copies' py verify "$CASE" concurrent
+check 'm2. returning B adds no conflict note' py concurrent-notices "$CASE"
+stop_server
+
+log 'm3. one start restarts while the other goes on'
+new_case m3
+B=$CASE/bin/app-b-second
+make_app "$B"
+start_server
+start_together m3
+require 'm3. capture before restart' py capture "$CASE"
+stop_app "$PID_A" "$RUN_A"
+sleep 3
+start_app a "$A" a-return 40 '' "$MCP_A" 1; beat
+PID_A=$START_PID RUN_A=$RUN
+# The new run does not know yet that both send: the other one corrects the file.
+sleep 3
+check 'm3. the last log folder names neither start again' ab_wait_until 10 py several-senders "$STATE"
+stop_app "$PID_A" "$RUN_A"
+stop_app "$PID_B" "$RUN_B"
+check 'm3. all lines and records, at most three copies' py verify "$CASE" concurrent
+stop_server
 
 log 'n. two starts with one token, logs of equal length'
 new_case n

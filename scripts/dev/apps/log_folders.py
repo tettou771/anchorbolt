@@ -503,6 +503,10 @@ def main(args):
         verify_webhooks(Path(args[0]), 3 if args[1:] == ['concurrent'] else 1)
     elif mode == 'concurrent-notices':
         concurrent_notices(Path(args[0]))
+    elif mode == 'several-senders':
+        paths = list(Path(args[0]).glob('last-log-folder-*.json'))
+        require(len(paths) == 1, 'expected one last log folder file')
+        require(read(paths[0]) == dict(logs='several', records='several'), 'last log folder still names a start')
     elif mode == 'equal-line-lengths':
         equal_line_lengths(list(map(Path, args)))
     elif mode == 'verify-suffix':
