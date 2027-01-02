@@ -251,7 +251,7 @@ server が今の token の属するアプリを確認したら、`start` は同�
 `serve` は、1つのポートで HTTP サーバー（同梱の httplib による）をホストするヘッドレスな TrussC アプリです。以下に応答します：
 
 - **取り込み**（venue から）：`POST /api/v/<id>/records`（ハートビート、イベント、サムネイル、ステータス画像。枠に入れる。記録の配送を参照）と `POST /api/v/<id>/log`（ログ行）。記録はどの種類も1つの取り込み関数を通ります：時刻を直す、書く、確認を返す、生きていた時刻を進める、通知するか決める。pairing と token からの id の引き当ては `POST /api/v/pair` と `/api/v/whoami` です。venue のワイヤーの全部は [protocol](PROTOCOL.ja.md) にあります。
-- **読み取り**（ダッシュボード用）：`GET /api/apps`、`/api/thumb/<id>`、`/api/image/<id>/<name>`、`/api/history/<id>`（ハートビートの時系列）、`/api/log/<id>?after=<seq>`、`/api/alert/<id>?after=<seq>`。`/api/apps` は app ごとに `thumbAgeSec`（いちばん新しいサムネイルからの秒数。静止した画面の重複フレームも数える。最初の1枚までは無し）と `thumbEverySec`（この serve が受け取ったサムネイルの間隔の、直近5つの中央値。2枚届くまでは無し）も返すので、サムネイルの遅れと遅い `--thumb-interval` を見分けられます。どちらもサーバーの時計での record の時刻（venue の時計のずれは直したもの）を使い、メインのサムネイルだけを数えます（名前付きの画像は数えません）。`settled: {from, gone, omitted, ranges}` は、serve の起動から record 無しで済みにした番号の数（venue が捨てた分、使っていないと宣言された分、通り道に大きすぎた画像）と、今持っている番号の離れた範囲の数です。範囲が多い時は、venue が届けられない record を持っています（[範囲](PROTOCOL.ja.md#separate-ranges)、app ごとに 4,096 まで）。数がどれも 0 で範囲が1つの間は項目がなく、page には出しません。
+- **読み取り**（ダッシュボード用）：`GET /api/apps`、`/api/thumb/<id>`、`/api/image/<id>/<name>`、`/api/history/<id>`（ハートビートの時系列）、`/api/log/<id>?after=<seq>`、`/api/alert/<id>?after=<seq>`。過去の日の読み方は[過去の日を読む](#reading-past-days)にあります。`/api/apps` は app ごとに `thumbAgeSec`（いちばん新しいサムネイルからの秒数。静止した画面の重複フレームも数える。最初の1枚までは無し）と `thumbEverySec`（この serve が受け取ったサムネイルの間隔の、直近5つの中央値。2枚届くまでは無し）も返すので、サムネイルの遅れと遅い `--thumb-interval` を見分けられます。どちらもサーバーの時計での record の時刻（venue の時計のずれは直したもの）を使い、メインのサムネイルだけを数えます（名前付きの画像は数えません）。`settled: {from, gone, omitted, ranges}` は、serve の起動から record 無しで済みにした番号の数（venue が捨てた分、使っていないと宣言された分、通り道に大きすぎた画像）と、今持っている番号の離れた範囲の数です。範囲が多い時は、venue が届けられない record を持っています（[範囲](PROTOCOL.ja.md#separate-ranges)、app ごとに 4,096 まで）。数がどれも 0 で範囲が1つの間は項目がなく、page には出しません。
 - **コマンドチャンネル**（venue から）：`POST /api/v/<id>/control`（コマンドを取りに来て結果を返す poll）と `POST /api/v/<id>/live`（live のフレーム、枠に入れる）。コマンドチャンネルの節を参照。
 - **コマンドブリッジ**：`POST /api/command/<id>` はアプリ宛てのコマンドを積み、結果が返るまでブロックします。`POST /api/input/<id>` は live 中の入力を積み、すぐに返ります。
 - **ダッシュボード**（`/`）——1枚の HTML ページと、その CSS、スクリプト、アイコン。すべてこのサーバーから出し、ほかからは何も読みません。ファイルは `server/dashboard/` にあり（`index.html`、`dashboard.css`、`dashboard.js`、`favicon.svg`、`apple-touch-icon.png`。`/help/notify` の webhook ガイドは `notify-help.html` と `notify-help.css`）、ビルドがバイナリに埋め込みます（`server/embed-dashboard.cmake`）。だから `anchorbolt-server` は今も横にファイルを要りません。CSS、JS、アイコンは `/assets/<name>.<hash>.<ext>` で出します。hash はファイルの SHA-256 の先頭 16 桁（hex）です：ブラウザは1年持っていてよく（`Cache-Control: immutable`）、新しいビルドは新しい名前を付けます。OAuth と OIDC を含むすべての HTML ページが、同じアイコンと、iOS がホーム画面に置く `apple-touch-icon.png`（180x180、不透明）を指定します。ページ自体は `no-cache` です。違う名前、知らない名前は 404 です。どれもログインは要りません：API が 401 を返すと、ページが自分のログインを出します。アップグレードの後、再起動の直前に読み込んだページは、新しいバイナリにもう無いアセットを求めることがあります（404）。再読み込みで直ります。
@@ -338,6 +338,26 @@ anchorbolt-data/
 **保持期間**は app ごとではなく serve 全体に適用します。`--keep-days`（デフォルト90）は、`--keep-log-days`（ログの JSONL）、`--keep-heartbeat-days`（ハートビートの JSONL）、`--keep-event-days`（alert の JSONL）、`--keep-image-days`（サムネイル、ステータス画像、`other/<kind>/` のレコード）を省略したときの値です。日数はそれぞれ0〜36500で、0はその種類を期限で消さない指定です。起動時と1時間ごとに、現在から N × 24時間前のローカル日付より古い日ごとの JSONL をファイルごと消します。そのため N 日の指定では約 N 日分のレコードが残ります。日ごとの file を丸ごと消すので、最大で 1 日分多く残る事があります。画像は秒単位のタイムスタンプで区切ります。サムネイルとステータス画像は `--thumb-full-hours`（デフォルト24、0〜8760時間）の間は画像の保持期限内ですべて残し、それより古いショットは1時間あたり最初の1枚まで間引きます。0なら現在より前のすべてを間引きます。これは**`start` の `--log-keep` とは独立**しています——削除がどちらの方向にも伝播することはなく、サーバーは通常 venue のマシンよりも*長く*データを保持します（事後調査こそがサーバーの存在理由だからです）。保存したファイルの間引きはすべてファイル名の文字列計算で行われ、mtime もパースも使いません。`state/approvals.json` には承認ごとに状態の行（誰が、どの app の、どのツールを、いつ求めたか、決定、呼び出しがうまくいったか）だけを書き、引数や結果は書きません。承認の期限（`expires`）から数えて、approved の行は `--keep-days` が過ぎたら、denied と expired の行は `--keep-days` に関係なく24時間後に消します（`get_approval` で poll しているクライアントが結果を読めるように）。
 
 行はすべて残しますが、丸ごと24時間より前の日ごとの JSONL（今日と昨日以外）は `<name>.jsonl.lz4` に圧縮して保存します。標準の LZ4 frame 形式なので `lz4cat` で読めます（ハートビートの1日分はおよそ7分の1）。圧縮済みの日に後から再送された行は、隣の plain な `<name>.jsonl` に入り、次の1時間ごとの処理で `.lz4` に frame として追記されます。ダッシュボード、MCP ツール、エクスポートはどちらの形も読みます。バックアップや手で見るときは `lz4cat heartbeat-<day>.jsonl.lz4`（plain なファイルがあればそれも）でその日の中身になります。
+
+<a id="reading-past-days"></a>**過去の日を読む。** `GET /api/days/<id>` は app にどの日の記録があるかを返し、ほかの読み取りの route の `?date=YYYY-MM-DD` がその1日を返します。1日は、file の名前と同じサーバーのローカルの日付です。どの role も共有リンクも、見える app の残っている日を全部読めます。スコープの外の app は 404 です。暦に無い日付（`2026-02-30`）や違う形の日付は `400 bad date` です。記録の無い日付はエラーではなく、空の返事です。返事は `/api/` のほかと同じく `no-store` です：古い日にも、遅れて届いた記録が足される事があります。
+
+```json
+GET /api/days/lobby
+{"today": "2027-01-02", "zone": "UTC",
+ "keepDays": {"heartbeat": 400, "event": 400, "log": 100, "image": 100},
+ "heartbeat": ["2027-01-02", "2027-01-01"], "event": ["2026-12-30"],
+ "log": ["2027-01-02"], "image": ["2027-01-02"]}
+
+GET /api/alert/lobby?date=2026-12-30
+{"date": "2026-12-30", "zone": "UTC", "total": 1, "truncated": false,
+ "alerts": [{"at": "2026-12-30T01:00:03", "event": "restart", "text": "..."}]}
+```
+
+- `/api/days/<id>`：種類ごとの日付を新しい順に返します。file の名前だけから作ります。`image` はサムネイルのある日です（ステータス画像は数えません）。`keepDays` はこのサーバーの今の保持日数（上の保持期間。0 = 期限なし）なので、期限を過ぎた日と、記録の無い日を見分けられます。`zone` は今日の time zone で、log の上限の文と同じ書き方です。種類ごとに新しい 4,000 日までで、それより多い時は `"truncated": true` が付きます。
+- `/api/alert/<id>?date=`：その日のイベントを disk から時刻順に返します。項目は `at`、`event`、`text` と、保存されていれば `origin` です。今日も disk から読むので、serve の再起動や Clear より前のイベントも入ります。1,000 件かつ 2 MiB までで、超えた時は古い note から先に、次にそれ以外の古いイベントを省きます。`total` は省いた分も入れた数です。`zone` はその日の正午の time zone です。
+- `/api/history/<id>?date=`：その日のハートビートを配列で返します。等間隔に減らして 1,200 行（3 秒ごとなら約 75 秒に 1 行）かつ 8 MiB までで、最後の行は必ず入ります。
+- `/api/log/<id>?date=`（新しい 8,000 行）と `/api/thumbtimes/<id>?date=`（サムネイルの時刻。1枚ずつは `/api/thumb/<id>?ts=`）。
+- `/api/logdays/<id>` は log のある日だけを返します。
 
 ---
 
