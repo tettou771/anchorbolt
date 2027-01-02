@@ -1130,9 +1130,16 @@ GET /api/alert/lobby?date=2026-12-30
 - `/api/history/<id>?date=`: that day's heartbeats as an array, evenly thinned
   to at most 1,200 rows (at one every 3 s, about one per 75 s) and 8 MiB, the last one
   always included.
-- `/api/log/<id>?date=` (the newest 8,000 lines) and `/api/thumbtimes/<id>?date=`
+- `/api/log/<id>?date=` (the newest 8,000 lines, at most 8 MiB; `truncated` when
+  older ones were left out) and `/api/thumbtimes/<id>?date=`
   (the times of the thumbnails; each one is `/api/thumb/<id>?ts=`).
 - `/api/logdays/<id>` lists the days of the log only.
+- `/api/alert`, `/api/history` and `/api/log` with a `date` read the day from disk
+  line by line and hold only what the answer needs, so a day with a million
+  events takes time, not memory. Two such reads run at once in one server; eight more
+  wait for their turn, in order, for up to 10 s. Beyond that the answer is
+  `503` with `Retry-After: 5`. Requests without a `date` (the live views) are not
+  counted and do not wait.
 
 ---
 
