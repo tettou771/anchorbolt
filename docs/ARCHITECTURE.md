@@ -989,15 +989,22 @@ new day starts at the server's local midnight.
   (`JST`) where the system has one, else by the offset (`UTC+05:30`; always so
   on Windows).
 - `/api/apps` has `log` per app: `day`, `bytes` and `limitBytes` (0 = no cap)
-  for today, `full` and `since` (unix time) while lines are not being stored,
+  for today, `full`, `since` (unix time) and `sinceText` (the same as a server
+  time, `"14:24 JST"`) while lines are not being stored,
   `notStored` (`lines`, `bytes`, `from`, `to`) once some were not, `resetsAt`
-  (the next local midnight), and `venueKeeps` (false for a `--no-disk` venue;
+  (the next local midnight) and `resetsText` (as the alert names it, `"00:00
+  JST"`), and `venueKeeps` (false for a `--no-disk` venue;
   taken from the name of the log file the venue sends, so it tells the kind of
   log, not that the lines are still there: the venue deletes old ones by
   `--log-keep`).
   `/api/log/<id>?date=` has `notStored` for that day, and `/api/logdays/<id>`
   has the server's date as `today`. The MCP `list_apps` gives the same `log`
   when there is a cap.
+- On the dashboard an app at its cap has a **Log limit** lamp on its wall card
+  and a row in *Not ok* (it is then not counted as ok). In its detail view a
+  notice above the log says since when and until when new lines are not stored,
+  and how many are missing. The log panel shows `today 12.4 / 50 MB` for every
+  app while there is a cap, and a past day says how much of it was not stored.
 - The counts are kept in `logpos.json` (`day`), so a restart of serve goes on
   with them; the size is read from the file. Started with a larger cap, or
   without one, serve stores lines again the same day and a row says so
@@ -1030,6 +1037,13 @@ an app that is not at its cap. It cannot be undone.
   and the app not closed, `cleared` is false and nothing changes, so the second
   of two clears at the same moment does nothing. An app closed by a first line
   that did not fit has 0 `lines` and is opened again.
+- On the dashboard an operator finds **Clear today's log** next to the notice of
+  an app at its cap, and only there. It asks first: what will be deleted (the
+  numbers of the `GET`), that this cannot be undone, and a link that downloads
+  today's log (the `today` zip, with the day's images). Nothing is deleted
+  before **Delete**. The approval of an AI client's request has the same link, for
+  whoever can decide it. An open live log starts over when today's log is cleared,
+  whoever did it.
 - The new day file starts with a server row (`cap.kind: "clear"`) that says who
   cleared and how much, and a `log-clear` event says the same. The event stays in
   the event file; it does not count on the badge and is notified like other events.
@@ -2915,7 +2929,9 @@ approve tool, so an AI cannot approve its own request:
   /api/approvals/decide` include its `args` (as received) while serve still
   holds them, only for whom may decide it: an operator or admin dashboard
   session whose scope covers the app (anyone in open mode). Viewers and share
-  links get the entry without them; arguments over 16 KB are left out and
+  links get the entry without them (a `clear-log` entry has its `day` there, in
+  the same way): their dashboard shows that something waits, without buttons;
+  arguments over 16 KB are left out and
   `argsBytes` gives their size. MCP replies (`get_approval`, the ticket) and
   notifications never include them.
 - **Server machine:** `anchorbolt-server approvals list | approve [id] | deny [id]`.

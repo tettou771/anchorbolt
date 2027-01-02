@@ -181,7 +181,7 @@
         <span class="mark" id="dState" hidden></span>
         <button id="dClose" title="close">&times;</button>
       </div>
-      <div id="dWhy" hidden></div>
+      <div id="dWhy" hidden><span id="dWhyText"></span> <button class="miniBtn" id="dWhyLog" hidden>Show the log</button></div>
       <div class="dBtnRow" id="dBtns" hidden>
         <button id="dShot" title="grab a screenshot now and download it">Screenshot</button>
         <button id="dLiveBtn" title="live view + remote control">Live</button>
@@ -249,6 +249,24 @@
       <div id="dGraphs"></div>
       <div id="dImages"></div>
       <div id="dLogWrap">
+        <span id="dLogUse" title="log stored today, and the daily limit" hidden></span>
+        <div id="dCap" hidden>
+          <div id="dCapFull">
+            <span id="dCapText"></span>
+            <button class="btn" id="dCapBtn" hidden>Clear today's log</button>
+          </div>
+          <div id="dCapAsk" role="group" aria-labelledby="dCapTitle" hidden>
+            <b id="dCapTitle"></b>
+            <p id="dCapWhat"></p>
+            <p id="dCapDlRow">Download it first if you need it:
+              <a class="btn sm" id="dCapDl" download>Download today's log</a>
+              <span class="rdNote" id="dCapDlNote"></span></p>
+            <p id="dCapAfter"></p>
+            <div class="descRow"><button class="btn danger" id="dCapGo" disabled>Delete</button>
+              <button class="btn" id="dCapNo">Cancel</button></div>
+          </div>
+          <div id="dCapDone" role="status" hidden></div>
+        </div>
         <div id="dLogHead">
           <span class="glabel">log</span>
           <select id="dLogDate" title="view a past day"><option value="">live</option></select>
@@ -261,6 +279,7 @@
             <option value="all">everything</option>
           </select>
         </div>
+        <div id="dLogNote" hidden></div>
         <div id="dLog"><div class="empty">no log lines yet</div></div>
       </div>
       <div id="dConsole">
@@ -276,7 +295,7 @@
 </div>
 
 <template id="cardTpl">
-    <div class="thumb"><img hidden alt=""><div class="over" hidden></div><div class="flag mark" hidden></div></div>
+    <div class="thumb"><img hidden alt=""><div class="over" hidden></div><div class="flag mark" hidden></div><div class="flag mark also" hidden></div></div>
     <div class="meta">
       <div class="grp"></div>
       <div class="nm"><span class="title"></span><span class="badge" hidden></span></div>
