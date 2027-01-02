@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,7 +52,7 @@ Events events(const EachLine& lines, size_t maxRows = kMaxEvents, size_t maxByte
 
 // One day's heartbeats (heartbeat-<day>.jsonl) as a JSON array in time order:
 // every n-th row, and always the last one. Reads the day twice, or a few
-// times when the rows are too wide.
+// times when the rows are too wide (at most 14).
 std::string history(const EachLine& lines, size_t maxRows = kMaxHistoryRows,
                     size_t maxBytes = kMaxHistoryBytes);
 
@@ -78,27 +79,38 @@ template<class Rows> std::string jsonArray(const Rows& rows) {
     return out;
 }
 
-// How many days are read at once. A dashboard asks for one day's heartbeats,
-// events and log together, so a read waits for its turn, in order of arrival;
-// when too many wait already, or for too long, it is refused.
+// How many requests read stored days at once. One waits for its turn, in order
+// of arrival; when too many wait already, or it waited too long, it is refused.
+// One reader has a share of both, so that it cannot keep the others out.
 class Gate {
 public:
-    Gate(size_t running, size_t waiting, std::chrono::milliseconds wait)
-        : maxRunning_(running), maxWaiting_(waiting), wait_(wait) {}
-    // Holds a place until it is destroyed; null = refused.
-    std::shared_ptr<void> enter();
+    struct Limits {
+        size_t running, waiting;               // in all
+        size_t readerRunning, readerWaiting;   // of one reader
+        std::chrono::milliseconds wait;
+    };
+    explicit Gate(const Limits& limits) : limits_(limits) {}
+    // Holds a place until it is destroyed; null = refused. Without a `reader`
+    // (nobody signs in) there is no share.
+    std::shared_ptr<void> enter(const std::string& reader = "");
 
 private:
+    struct Waiter { uint64_t ticket; std::string reader; };
+    bool mayRun(const std::string& reader) const;
     std::mutex mutex_;
     std::condition_variable turn_;
-    std::deque<uint64_t> waiting_;
+    std::deque<Waiter> waiting_;
+    std::map<std::string, size_t> running_;   // by reader
+    size_t runningAll_ = 0;
     uint64_t next_ = 0;
-    size_t running_ = 0;
-    const size_t maxRunning_, maxWaiting_;
-    const std::chrono::milliseconds wait_;
+    const Limits limits_;
 };
-constexpr size_t kReadsAtOnce = 2, kReadsWaiting = 8;
+// A dashboard asks for one day's heartbeats, events and log together, and
+// answers quickly. AI clients may search many days, and a download lasts as
+// long as the network needs, so neither takes places from the dashboards.
+// Each request holds an HTTP worker: 24 in all, of at least 36.
 constexpr std::chrono::seconds kReadWait{10};
+constexpr Gate::Limits kDayReads{2, 8, 1, 4, kReadWait}, kMcpReads{2, 6, 1, 3, kReadWait}, kDownloads{4, 2, 1, 1, kReadWait};
 
 // `anchorbolt-server past-days-selftest` (not in the help).
 int cmdSelftest(const std::vector<std::string>& args);

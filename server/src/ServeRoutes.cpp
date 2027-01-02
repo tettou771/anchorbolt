@@ -2223,15 +2223,24 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // Reads of one stored day (?date=) wait here for their turn, so many at once
     // do not add up in memory and disk. The live views, which poll without a
     // date, do not pass it.
-    auto enterDayRead = [gate = make_shared<pastday::Gate>(pastday::kReadsAtOnce, pastday::kReadsWaiting,
-                                                           pastday::kReadWait)](httplib::Response& res) {
-        auto place = gate->enter();
+    // A reader is an operator, however many sessions and browsers they use, or a
+    // share link, whoever opened it. In open mode nobody can be told apart.
+    auto enterGate = [currentOp, cookieToken](pastday::Gate& gate, const httplib::Request& req, httplib::Response& res) {
+        auto op = currentOp(req, res);
+        string reader = op ? readerOf(*op) : "";
+        if (op && reader.empty()) reader = cookieToken(req, res);   // a share link
+        if (res.status >= 400) return shared_ptr<void>();
+        auto place = gate.enter(reader);
         if (!place) {
             res.status = 503;
             res.set_header("Retry-After", "5");
             res.set_content("other stored days are being read, try again", "text/plain");
         }
         return place;
+    };
+    auto enterDayRead = [enterGate, gate = make_shared<pastday::Gate>(pastday::kDayReads)](const httplib::Request& req,
+                                                                                            httplib::Response& res) {
+        return enterGate(*gate, req, res);
     };
     auto dayLines = [dataDir](const string& id, const string& prefix, const string& date) -> pastday::EachLine {
         return [file = appContentDir(dataDir, id) / (prefix + date + ".jsonl")](const function<void(string_view)>& line) {
@@ -2284,10 +2293,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
 
     // Bulk export as a ZIP: logs.txt (concatenated daily files, oldest first) +
     // every thumbnail and statusImage JPEG in the range. range = today|month|all.
+    // Made while it is sent, a line and an image at a time.
     routes.gate("GET", R"(/api/logdownload/([^/]+))", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
     });
-    routes.Get(R"(/api/logdownload/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/logdownload/([^/]+))", [requireRole, appVisible, dataDir, enterGate,
+                                               gate = make_shared<pastday::Gate>(pastday::kDownloads)](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -2299,45 +2310,80 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string cutoff = range == "all" ? ""
                       : range == "today" ? fmtTimePoint(now, "%Y%m%d")
                       : fmtTimePoint(now - chrono::hours(24) * 30, "%Y%m%d");
-        error_code ec;
-        ZipWriter z;
-
         auto files = dailyFiles(dataDir, id, "log-");   // newest first
         if ((int)files.size() > maxDays) files.resize(maxDays);
-        string logtxt;
-        for (auto it = files.rbegin(); it != files.rend(); ++it) {  // oldest first
-            string date = it->filename().string().substr(4, 10);
-            istringstream in(lz4file::readDay(*it));
-            string ln;
-            while (getline(in, ln)) {
-                if (ln.empty()) continue;
-                try {
-                    Json j = jsafe::parseOrThrow(ln, jsafe::kMaxStoredNesting);
-                    logtxt += date + " " + j.value("at", "") + " " + logRowText(j) + "\n";
-                } catch (...) {}
-            }
-        }
-        z.add("logs.txt", logtxt);
-
-        auto addJpegs = [&](const fs::path& dir, const string& zprefix) {
-            for (auto& e : fs::directory_iterator(dir, ec)) {
-                string n = e.path().filename().string();
-                if (n.size() < 12 || n.compare(n.size() - 4, 4, ".jpg") != 0) continue;
-                if (!cutoff.empty() && n.substr(0, 8) < cutoff) continue;
-                ifstream in(e.path(), ios::binary);
-                string data((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
-                if (!data.empty()) z.add(zprefix + n, data);
-            }
-        };
-        addJpegs(appContentDir(dataDir, id) / "thumbs", "thumbs/");
-        for (auto& nd : fs::directory_iterator(appContentDir(dataDir, id) / "images", ec)) {
-            if (nd.is_directory(ec))
-                addJpegs(nd.path(), "images/" + nd.path().filename().string() + "/");
-        }
+        reverse(files.begin(), files.end());
+        auto place = enterGate(*gate, req, res);   // until the download ends
+        if (!place) return;
 
         res.set_header("Content-Disposition",
                        "attachment; filename=\"" + id + "-export-" + range + ".zip\"");
-        res.set_content(z.finish(), "application/zip");
+        res.set_chunked_content_provider("application/zip", [place, files, cutoff, dir = appContentDir(dataDir, id)](
+                                                                size_t, httplib::DataSink& sink) {
+            struct Stopped {};   // the client is gone, serve ends, or the log changed: a broken download
+            string out;
+            auto flush = [&] {
+                if (g_stop || (!out.empty() && !sink.write(out.data(), out.size()))) throw Stopped{};
+                out.clear();
+            };
+            auto eachLog = [&](const function<void(const string&)>& text) {
+                for (auto& f : files) {
+                    string date = f.filename().string().substr(4, 10);
+                    lz4file::eachLine(f, [&](string_view ln) {
+                        if (g_stop) throw Stopped{};
+                        string t;
+                        try {
+                            Json j = jsafe::parseOrThrow(ln, jsafe::kMaxStoredNesting);
+                            t = date + " " + j.value("at", "") + " " + logRowText(j) + "\n";
+                        } catch (...) { return; }
+                        text(t);
+                    });
+                }
+            };
+            try {
+                ZipWriter z([&](string_view b) {
+                    out += b;
+                    if (out.size() >= 64 * 1024) flush();
+                    return true;
+                });
+                // Read once for the size and CRC, and once to send. Lines added
+                // to the last day meanwhile are left out.
+                uint64_t size = 0;
+                uint32_t crc = 0;
+                eachLog([&](const string& t) { size += t.size(); crc = ZipWriter::crc32(t, crc); });
+                z.begin("logs.txt", crc, size);
+                uint64_t left = size;
+                uint32_t sent = 0;
+                eachLog([&](const string& t) {
+                    if (t.size() > left) { left = 0; return; }
+                    left -= t.size();
+                    sent = ZipWriter::crc32(t, sent);
+                    z.data(t);
+                });
+                if (left || sent != crc) throw Stopped{};   // cleared or pruned meanwhile
+                error_code ec;
+                auto addJpegs = [&](const fs::path& from, const string& zprefix) {
+                    for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
+                        string n = it->path().filename().string();
+                        if (n.size() < 12 || n.compare(n.size() - 4, 4, ".jpg") != 0) continue;
+                        if (!cutoff.empty() && n.substr(0, 8) < cutoff) continue;
+                        ifstream in(it->path(), ios::binary);
+                        string data((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
+                        if (!data.empty()) z.add(zprefix + n, data);
+                    }
+                };
+                addJpegs(dir / "thumbs", "thumbs/");
+                error_code ie;
+                for (fs::directory_iterator it(dir / "images", ie), end; !ie && it != end; it.increment(ie)) {
+                    error_code de;
+                    if (it->is_directory(de)) addJpegs(it->path(), "images/" + it->path().filename().string() + "/");
+                }
+                z.finish();
+                flush();
+            } catch (...) { return false; }   // Stopped, or no memory
+            sink.done();
+            return true;
+        });
     });
 
     // Clear: delete what is stored of today's log for one app, so that an app at
@@ -2404,7 +2450,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (req.has_param("date")) {
             string date = req.get_param_value("date");
             if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
-            auto place = enterDayRead(res);
+            auto place = enterDayRead(req, res);
             if (!place) return;
             LogCapView view;
             {
@@ -2489,7 +2535,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (req.has_param("date")) {
             string date = req.get_param_value("date");
             if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
-            auto place = enterDayRead(res);
+            auto place = enterDayRead(req, res);
             if (!place) return;
             auto day = pastday::events(dayLines(id, "alert-", date));
             Json out = {{"date", date}, {"zone", dayZoneText(date)}, {"total", day.total},
@@ -2554,7 +2600,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (req.has_param("date")) {
             string date = req.get_param_value("date");
             if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
-            auto place = enterDayRead(res);
+            auto place = enterDayRead(req, res);
             if (!place) return;
             res.set_content(pastday::history(dayLines(id, "heartbeat-", date)), "application/json");
             return;

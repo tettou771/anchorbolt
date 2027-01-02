@@ -916,6 +916,8 @@ fs::path tenantPath(const fs::path& dataDir);
 Json loadTenant(const fs::path& dataDir);
 Json dashboardCommandReply(const Json& r);
 void serveMessageSummary(const fs::path& dataDir, const string& id, const msglimit::Summary& sum);
+// Who shares one reader's places (PastDays.h): an operator; "" for a share link.
+string readerOf(const token::Operator& op);
 bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
                const string& appId, bool* unreadable = nullptr);
 string fmtTimePoint(chrono::system_clock::time_point t, const char* fmt);
