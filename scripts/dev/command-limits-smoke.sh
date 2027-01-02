@@ -3384,6 +3384,8 @@ CUTGIT
             check "6h4. limit $limit, four steps: said" ab_wait_until 20 cut_alert 'update stopped after 7 s; '
             check "6h4. limit $limit, four steps: counted together" [ "$(tr -d '\n' < "$ROLL_PROJECT/cut-steps")" = 12 ]
             check "6h4. limit $limit, four steps: the app is back" wait_app "$old"
+            check "6h4. limit $limit, four steps: the log says that the binary is the same" ab_wait_until 12 \
+                eval '[ "$(first_log_count "[update] the binary is still the one from before the update")" = 1 ]'
         fi
         stop_venue
     done
