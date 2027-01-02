@@ -781,13 +781,14 @@ httplib) on one port. It answers:
 - **The dashboard** at `/` — one HTML page, its CSS, script and icon, all from
   this server and nothing from anywhere else. The files are in
   `server/dashboard/` (`index.html`, `dashboard.css`, `dashboard.js`,
-  `favicon.svg`, and `notify-help.html` / `notify-help.css` for the webhook guide at
-  `/help/notify`); the build embeds them in the binary
+  `favicon.svg`, `apple-touch-icon.png`, and `notify-help.html` /
+  `notify-help.css` for the webhook guide at `/help/notify`); the build embeds them in the binary
   (`server/embed-dashboard.cmake`), so `anchorbolt-server` still needs no files
   beside it. The CSS, JS and icon are served at `/assets/<name>.<hash>.<ext>`, the
   hash being the first 16 hex digits of the file's SHA-256: a browser may keep
   them for a year (`Cache-Control: immutable`), and a new build names new
-  ones. The icon is shared by every HTML page, including OAuth and OIDC.
+  ones. The icon is shared by every HTML page, including OAuth and OIDC, and so
+  is `apple-touch-icon.png` (180x180, opaque), which iOS puts on the home screen.
   The dashboard and guide themselves are `no-cache`. A wrong or unknown asset
   name is 404. None of these need a login: the page shows its own login when the API
   answers 401. After an upgrade, a page loaded just before the restart may ask

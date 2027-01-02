@@ -29,12 +29,14 @@ inline const char* assetPath(std::string_view name) {
     return "";
 }
 
-// The icon's <link> tag for a page built in C++; empty when there is no icon,
-// so no page sends href="".
+// The icons' <link> tags for a page built in C++ (apple-touch-icon: the iOS home
+// screen); empty when there is no icon, so no page sends href="".
 inline std::string iconLink() {
     const char* path = assetPath("favicon.svg");
-    if (!*path) return "";
-    return std::string("<link rel=\"icon\" type=\"image/svg+xml\" href=\"") + path + "\">";
+    const char* touch = assetPath("apple-touch-icon.png");
+    if (!*path || !*touch) return "";
+    return std::string("<link rel=\"icon\" type=\"image/svg+xml\" href=\"") + path +
+           "\"><link rel=\"apple-touch-icon\" href=\"" + touch + "\">";
 }
 
 } // namespace dashboard
