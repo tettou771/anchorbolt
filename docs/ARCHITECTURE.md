@@ -2109,14 +2109,19 @@ one step. `shares.json` and the app roster use
 `shares.lock` and `apps.lock`, each held alone. When a lock is held for longer
 than 1.5 seconds, the change is refused and nothing is written.
 
-The cookies are `abtoken` (login session) and `abshare` (share link). With an
+The cookies are `abtoken` (login session) and `abshare` (share link). While a
+browser has both, the share link counts, and only it: once the link is revoked
+or has expired, every request with its cookie is refused (401), not answered as
+the login underneath. `GET /api/me` also drops the cookie. A page of that link
+then loads again, as the login, or signed out when there is none. With an
 `https` `--public-url`, they are `__Host-abtoken` / `__Host-abshare`; plain names
 never authenticate and are read only to revoke old sessions on login/logout.
 Names follow `--public-url` only. `Secure` is set with an https `--public-url`,
 or, with no `--public-url`, when `X-Forwarded-Proto` says the request arrived as
 https. Cookie names match exactly; a name sent twice counts as no cookie, so a
 stray second cookie of the same name (for example one set for a parent domain)
-makes the browser count as signed out until it is removed. Parsing is capped
+makes the browser count as signed out until it is removed. A share link's cookie
+sent twice is refused like one that has ended. Parsing is capped
 at 64 KiB / 300 cookie pieces; exceeding either means no cookies. Every HTTP
 route is listed with who may call it in
 `server/src/HttpAuth.cpp`; `serve` refuses to start if a route is missing from that list.
@@ -3168,24 +3173,8 @@ password (`rustdesk://<ID>@host?key=` and `?password=` are not used):
 |---|---|
 | RustDesk | `rustdesk://<ID>`; "public server" note when `custom-rendezvous-server` is empty or `*.rustdesk.com` (RustDesk describes its public server as for testing); with a custom server, a warning when `api-server` is empty (the client then uses plain `http://<host>:21114`) or `http://` |
 | AnyDesk | `anydesk:<ID or alias>` |
-| TeamViewer | no documented URI scheme: copy the ID, or a command for the operator's own OS (below) |
+| TeamViewer | no documented URI scheme: copy the ID |
 | Chrome Remote Desktop | `https://remotedesktop.google.com/access` (new tab). The host software was found; the page lists the PC only if it is registered to the Google account the operator signs in with |
-
-The TeamViewer command runs on the operator's machine, not at the venue, so
-there is one per OS, the browser's own first:
-
-| OS | command |
-|---|---|
-| Windows | `cmd /c start "Team Viewer" "C:\Program Files\TeamViewer\TeamViewer.exe" -i <ID>` |
-| macOS | `/Applications/TeamViewer.app/Contents/MacOS/TeamViewer -i <ID>` |
-| Linux | `teamviewer -i <ID>` |
-
-`-i <ID>` is in [TeamViewer's list of command line
-parameters](https://www.teamviewer.com/en-us/global/support/knowledge-base/teamviewer-remote/for-developers/command-line-parameters/),
-which describes the full version on Windows and has Linux examples; macOS is
-not in it. The paths are the default install folders, which are normally not
-on `PATH`. The Windows form is meant to run the same in cmd, PowerShell and the Run
-dialog: a quoted path alone is not a command in PowerShell.
 
 The operator's client decides which server it connects through; a self-hosted
 RustDesk server is set in the operator's own client (ID server, relay server,

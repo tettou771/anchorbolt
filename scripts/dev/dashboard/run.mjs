@@ -8,7 +8,7 @@
 // The third app is at its daily log limit: its lamp, its notice and the
 // confirmation that deletes today's log, as admin, operator and viewer. Creating
 // <flood file> makes its venue fill the day again.
-// Remote desktop rows show IDs and commands to admins, only tool names to viewers.
+// Remote desktop rows show IDs and links to admins, only tool names to viewers.
 //   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir> <operator-free url> <operator-free data dir> <server binary> <app id at its log limit> <flood file>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
@@ -245,45 +245,22 @@ with open(sys.argv[1], 'a') as lock:
         row.querySelector('a').getAttribute('href') === ${JSON.stringify(href)};
     })()`));
   }
-  const commands = {
-    Windows: String.raw`cmd /c start "Team Viewer" "C:\Program Files\TeamViewer\TeamViewer.exe" -i 1122334455`,
-    macOS: '/Applications/TeamViewer.app/Contents/MacOS/TeamViewer -i 1122334455',
-    Linux: 'teamviewer -i 1122334455'
-  };
-  for (const [args, os] of [
-    [['Windows', '', ''], 'Windows'], [['macOS', '', ''], 'macOS'], [['Linux', '', ''], 'Linux'],
-    [['Android', 'Linux armv8l', 'Android Linux'], ''], [['', '', ''], ''],
-    [['', 'Win32', ''], 'Windows'], [['', 'MacIntel', ''], 'macOS'],
-    [['', '', 'X11; Linux x86_64'], 'Linux'], [['', 'Linux armv8l', 'Android Linux'], ''],
-    [['', 'Linux x86_64', 'X11; CrOS x86_64'], ''], [['Chrome OS', 'Linux x86_64', ''], ''],
-    [['iOS', 'MacIntel', 'iPad'], ''], [['', 'MacIntel', 'Macintosh; Mobile/15E148'], '']
-  ]) {
-    check(`remote desktop: operator OS ${JSON.stringify(args)}`, await ev(`rdOperatorOs(...${JSON.stringify(args)}) === ${JSON.stringify(os)}`));
-  }
-  for (const [os, command] of Object.entries(commands))
-    check(`remote desktop: ${os} command`, await ev(`rdCommand(${JSON.stringify(os)}, '1122334455') === ${JSON.stringify(command)}`));
-  check('remote desktop: TeamViewer has no link and three exact command titles in operator OS order', await ev(`(() => {
+  check('remote desktop: TeamViewer shows its ID with Copy ID, no link and no command', await ev(`(() => {
     const row = document.querySelector('#dRd [data-tool=teamviewer]');
-    const buttons = [...row.querySelectorAll('button')].filter(b => b.textContent.startsWith('Copy command'));
-    const os = rdOperatorOs(navigator.userAgentData?.platform, navigator.platform, navigator.userAgent);
-    const systems = ['Windows', 'macOS', 'Linux'];
-    if (os) systems.unshift(...systems.splice(systems.indexOf(os), 1));
-    const commands = ${JSON.stringify(commands)};
-    return !row.querySelector('a') && row.querySelector('.rdId').textContent === '1122334455' &&
-      buttons.length === 3 && buttons.every((b, i) => b.textContent === 'Copy command (' + systems[i] + ')' &&
-        b.title === commands[systems[i]]);
+    return row.querySelector('.rdId').textContent === '1122334455' && !row.querySelector('a') &&
+      [...row.querySelectorAll('button')].map(b => b.textContent).join() === 'Copy ID' &&
+      !/Copy command/.test(document.getElementById('dRd').textContent) && !document.querySelector('#dRd [title]');
   })()`));
-  check('remote desktop: each TeamViewer command button copies exactly its title', await ev(`(async () => {
+  check('remote desktop: Copy ID copies the ID, for each tool that has one', await ev(`(async () => {
     const clipboard = navigator.clipboard;
     const descriptor = Object.getOwnPropertyDescriptor(clipboard, 'writeText');
     const copied = [];
     Object.defineProperty(clipboard, 'writeText', {configurable: true, value: async text => { copied.push(text); }});
     try {
-      const buttons = [...document.querySelectorAll('#dRd [data-tool=teamviewer] button')]
-        .filter(b => b.textContent.startsWith('Copy command'));
-      const titles = buttons.map(b => b.title);
-      for (const button of buttons) { button.click(); await Promise.resolve(); }
-      return titles.length === 3 && JSON.stringify(copied) === JSON.stringify(titles);
+      for (const button of [...document.querySelectorAll('#dRd button')].filter(b => b.textContent === 'Copy ID')) {
+        button.click(); await Promise.resolve();
+      }
+      return copied.join() === '123456789,987654321,1122334455';
     } finally {
       if (descriptor) Object.defineProperty(clipboard, 'writeText', descriptor);
       else delete clipboard.writeText;
@@ -1068,7 +1045,7 @@ with open(sys.argv[1], 'a') as lock:
   const adminCookie = (await fetch(URL + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: newToken }) })).headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
   const asAdmin = async (path, body) => (await fetch(URL + path, { method: body ? 'POST' : 'GET',
-    headers: { 'Content-Type': 'application/json', Cookie: adminCookie }, body: body && JSON.stringify(body) })).json();
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie }, body: body && JSON.stringify(body) })).text().then((t) => { try { return JSON.parse(t); } catch { return t; } });
   const aiCall = async () => {   // queue one, give its id
     fetch(URL + '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + aiToken },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
@@ -1125,15 +1102,71 @@ with open(sys.argv[1], 'a') as lock:
     return lists.length > 1 && lists.every(e => JSON.parse(e.body).every(a => a.id === ${JSON.stringify(APP)})) &&
       loadLog.every(e => !e.body.includes('${MARK}')) && [...cardsSeen].join() === ${JSON.stringify(APP)}; })()`),
     await ev(`[...cardsSeen].join()`));
-  // The session of this browser changes under the page: a list it then gets is not shown.
+  // The session of this browser changes under the page, as from another tab: the
+  // share link is left, then one is opened while the operator's own page is open.
+  const nothingMore = `(() => { window.stale = true;
+    new MutationObserver(() => {
+      const more = [
+        document.querySelectorAll('#grid .card').length > 1 && 'another card',
+        (document.querySelector('#attnApprovals button, #apprPanel button') ||
+         ['attnApprovals', 'apprPanel'].some(id => document.getElementById(id).textContent.includes('${MARK}'))) && 'approvals to decide',
+        document.querySelector('#dRd .rdId, #dRd .rdAlias, #dRd a, #dRd button') && 'remote desktop details',
+      ].filter(Boolean).join(', ');
+      if (more) console.error('in the stale shared view: ' + more);
+    }).observe(document.body, { childList: true, characterData: true, subtree: true }); })()`;
+  const openRd = async () => {   // the detail with the remote desktop box
+    await click(`#app-${APP}`);
+    await until(`document.querySelectorAll('#dRd .rdRow').length === 4`);
+  };
   waitingCall = await aiCall();
   await until(`!!${row}`);
+  await openRd();
+  await ev(nothingMore);
   await ev(`fetch('/api/share/exit', { method: 'POST' }).then(() => 0)`);
-  check('a list for another identity is not kept: the operator\'s in a shared view', await until(`!${row} &&
-    loadLog.some(e => e.path === '/api/approvals' && e.body.includes('${MARK}'))`, 10000) && await ev(nothingOfTheOperator));
+  check('share link left in another tab: the page loads again as the operator', await until(`!window.stale && typeof refresh === 'function' &&
+    !sharedView && myRole === 'operator' && !!${row}`, 10000));
   await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: recorder });
+  await ev(`window.stale = true`);
+  await ev(`fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: ${JSON.stringify(shareToken)} }) }).then(() => 0)`);
+  check('share link opened in another tab: its list is not taken for the operator\'s', await until(`!${row} && stale && myRole === 'operator'`, 10000));
+  await ev(`fetch('/api/share/exit', { method: 'POST' }).then(() => 0)`);
   await go(URL + '/');
   check('back as the operator: the buttons are there', await until(`!!${row} && !!${row}.querySelector('.go')`));
+
+  // The share link ends while its page is open. The page's own polls are held, so
+  // that what the server answers to the stale page is seen first.
+  const allApps = await ev(`lastApps.map(a => a.id).sort().join()`);
+  const endsWell = async (how, end) => {
+    const { token } = await asAdmin('/api/admin/share/new', { scope: ['app:' + APP], days: 1 });
+    await send('Page.navigate', { url: URL + '/?share=' + token });
+    check(how + ': the shared view was open', await until(`typeof refresh === 'function' && sharedView && lastApps.length === 1 && !!${row} &&
+      document.querySelectorAll('#grid .card').length === 1`));
+    await openRd();
+    await ev(`(() => { window.stale = true; window.heldFetch = window.fetch; window.fetch = () => new Promise(() => {}); })()`);
+    await end(createHash('sha256').update(token).digest('hex'));
+    const answers = await ev(`(async () => { const a = [];
+      for (const path of ['/api/apps', '/api/approvals', '/api/thumb/${APP}', '/api/log/${APP}', '/api/logdownload/${APP}?range=today', '/api/tenant'])
+        a.push((await heldFetch(path)).status);
+      for (let i = 0; i < 2; i++) a.push((await heldFetch('/api/approvals/decide', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: ${JSON.stringify(waitingCall)}, approve: false }) })).status);
+      return a.join(); })()`);
+    check(how + ': every request of the stale page is refused, a decision too, also the second time', answers === '401,401,401,401,401,401,401,401', answers);
+    check(how + ': the call still waits', (await asAdmin('/api/approvals')).some((x) => x.id === waitingCall && x.status === 'pending'));
+    await ev(nothingMore);
+    await ev(`window.fetch = window.heldFetch`);
+    check(how + ': the page loads again as the operator, with everything of his', await until(`!window.stale && typeof refresh === 'function' &&
+      !sharedView && myRole === 'operator' && document.getElementById('shareBadge').hidden && document.getElementById('login').hidden &&
+      lastApps.map(a => a.id).sort().join() === ${JSON.stringify(allApps)} && !!${row} && !!${row}.querySelector('.go')`, 10000),
+      await ev(`document.getElementById('who').textContent`));
+  };
+  await endsWell('share link revoked', async (key) => asAdmin('/api/admin/share/revoke',
+    { id: (await asAdmin('/api/admin/shares')).find((x) => key.startsWith(x.id)).id }));
+  await endsWell('share link expired', (key) => {
+    const file = DATA + '/config/shares.json', shares = JSON.parse(fs.readFileSync(file, 'utf8'));
+    shares[key].expires = 1;
+    fs.writeFileSync(file, JSON.stringify(shares));
+  });
   await deny(waitingCall);
   check('operator: the row goes when someone else decides', await until(`!${row}`, 10000));
 
@@ -1182,6 +1215,16 @@ with open(sys.argv[1], 'a') as lock:
   check('viewer: a waiting clear has no link and no button', await until(`!!${row} && ${row}.textContent.includes("Clear today's log")`) &&
     await ev(`!document.querySelector('#attnApprovals a, #attnApprovals button')`));
   await deny((await asAdmin('/api/approvals')).find((a) => a.action === 'clear-log' && a.status === 'pending').id);
+
+  // A share link that ends with no login underneath: signed out, and nothing of it stays.
+  await click('#logoutBtn');
+  await until(`!document.getElementById('login').hidden`);
+  const lone = (await asAdmin('/api/admin/share/new', { scope: ['app:' + APP] })).token;
+  await send('Page.navigate', { url: URL + '/?share=' + lone });
+  check('share link without a login: the shared view opens', await until(`typeof refresh === 'function' && sharedView && !!document.getElementById('app-${APP}')`));
+  await asAdmin('/api/admin/share/revoke', { id: createHash('sha256').update(lone).digest('hex') });
+  check('share link without a login, revoked: the sign-in form, and no app', await until(`typeof refresh === 'function' && !sharedView &&
+    !document.getElementById('login').hidden && !document.querySelector('#grid .card') && !lastApps.length`, 10000));
 
   // The same sign-in page accepts an operator created beside the running server.
   await go(BOOT_URL + '/');
