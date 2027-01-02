@@ -1138,6 +1138,18 @@ GET /api/alert/lobby?date=2026-12-30
   wait for their turn, in order, for up to 10 s. Beyond that the answer is
   `503` with `Retry-After: 5`. Requests without a `date` (the live views) are not
   counted and do not wait.
+- One reader has at most one of these reads running and four waiting, so that it
+  cannot keep the others out. A reader is an operator, in all their sessions and
+  browsers, or a share link, whoever opened it. In open mode nobody signs in, and
+  only the limits for all apply.
+- The MCP tools that read stored days (`search_logs`, `tail_logs`, `get_events`,
+  `get_health_history`) have places of their own: two running and six waiting, one
+  and three for a reader; beyond that the tool answers with an error that says to
+  try again. One answer has at most 4 MB.
+- Downloads (`/api/logdownload/<id>`) have places of their own too: four running
+  and two waiting, one and one for a reader, `503` beyond. A download is made while
+  it is sent, keeps its place until it ends, and has no size in front; if the log is
+  cleared or pruned meanwhile, it breaks off.
 
 ---
 
