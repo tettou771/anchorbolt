@@ -39,6 +39,14 @@ result() {
     case $1 in FAIL) FAILS=$((FAILS + 1)) ;; SKIP) SKIPS=$((SKIPS + 1)) ;; esac
 }
 check() { local label=$1; shift; if "$@"; then result PASS "$label"; else result FAIL "$label"; fi; }
+check_state() {
+    local label=$1; shift
+    if "$@"; then result PASS "$label"
+    else
+        py evidence "$CASE" >> "$CASE/verify-evidence.out" 2>&1
+        result FAIL "$label"
+    fi
+}
 require() { local label=$1; shift; if ! "$@"; then result FAIL "$label"; exit 1; fi; }
 summary() {
     echo 'summary:'
@@ -567,10 +575,13 @@ make_app "$B"
 FA=$(ab_log_folder "$STATE" "$A") FB=$(ab_log_folder "$STATE" "$B")
 start_hook
 start_server
-start_together m
+start_app a "$A" a-together 40 '' "$MCP_A" 1; beat
+PID_A=$START_PID RUN_A=$RUN
+start_app a "$B" b-same-time 40 '' "$MCP_B" 1; beat
+PID_B=$START_PID RUN_B=$RUN
 CHILD_A=$(jq -r .pid "$RUN_A/current.json")
 CHILD_B=$(jq -r .pid "$RUN_B/current.json")
-# Keep both files growing across the conflicts and each child's restart.
+# Keep both files growing as the conflict begins and across each child's restart.
 for second in {1..20}; do
     target=$((40 + second * 5))
     printf '%s\n' "$target" > "$RUN_A/target.next"; mv "$RUN_A/target.next" "$RUN_A/target"
@@ -588,17 +599,17 @@ require 'm. A replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbe
 require 'm. B replacement heartbeat spooled' ab_wait_until 30 py spooled-heartbeat "$FB" "$RUN_B"
 require 'm. A restart and up spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN_A"
 require 'm. B restart and up spooled' ab_wait_until 30 py restarted-events "$CASE" "$RUN_B"
-check 'm. the last log folder names neither start while both send' ab_wait_until 10 py several-senders "$STATE"
+check_state 'm. the last log folder names neither start while both send' ab_wait_until 10 py several-senders "$STATE"
 stop_app "$PID_A" "$RUN_A"
 stop_app "$PID_B" "$RUN_B"
 check 'm. both own folders retained' py shared-folders "$CASE" a "$FA" "$FB"
-check 'm. all lines and records, at most three copies of each record' py verify "$CASE" concurrent
+check_state 'm. all lines and records, at most three copies of each record' py verify "$CASE" concurrent
 check 'm. each restart/up/stop webhook delivered at most three times' ab_wait_until 45 py verify-webhooks "$CASE" concurrent
-check 'm. one note per start and bounded resending' py concurrent-notices "$CASE"
+check_state 'm. one note per start and bounded resending' py concurrent-notices "$CASE"
 start_app a "$A" a-return 40 '' "$MCP_A" 1; beat
 stop_app "$START_PID" "$RUN"
-check 'm. A returns without losing either earlier run' py verify "$CASE" concurrent
-check 'm. returning A adds no conflict note' py concurrent-notices "$CASE"
+check_state 'm. A returns without losing either earlier run' py verify "$CASE" concurrent
+check_state 'm. returning A adds no conflict note' py concurrent-notices "$CASE"
 stop_server
 check 'm. webhook bounds after server drain' py verify-webhooks "$CASE" concurrent
 stop_hook
@@ -614,8 +625,8 @@ stop_app "$PID_B" "$RUN_B"
 stop_app "$PID_A" "$RUN_A"
 start_app a "$B" b-return 40 '' "$MCP_B" 1; beat
 stop_app "$START_PID" "$RUN"
-check 'm2. all lines and records, at most three copies' py verify "$CASE" concurrent
-check 'm2. returning B adds no conflict note' py concurrent-notices "$CASE"
+check_state 'm2. all lines and records, at most three copies' py verify "$CASE" concurrent
+check_state 'm2. returning B adds no conflict note' py concurrent-notices "$CASE"
 stop_server
 
 log 'm3. one start restarts while the other goes on'
@@ -631,10 +642,10 @@ start_app a "$A" a-return 40 '' "$MCP_A" 1; beat
 PID_A=$START_PID RUN_A=$RUN
 # The new run does not know yet that both send: the other one corrects the file.
 sleep 3
-check 'm3. the last log folder names neither start again' ab_wait_until 10 py several-senders "$STATE"
+check_state 'm3. the last log folder names neither start again' ab_wait_until 10 py several-senders "$STATE"
 stop_app "$PID_A" "$RUN_A"
 stop_app "$PID_B" "$RUN_B"
-check 'm3. all lines and records, at most three copies' py verify "$CASE" concurrent
+check_state 'm3. all lines and records, at most three copies' py verify "$CASE" concurrent
 stop_server
 
 log 'n. two starts with one token, logs of equal length'
