@@ -379,37 +379,65 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     skipped += 4;   // fs::absolute takes the "." and ".." out there
     cout << "SKIP 4 spelled paths of install folders (POSIX only)" << endl;
 #endif
-    // "-p ." is the current folder: the app, config and install folder are those without -p.
+    // "-p ." is no -p: the same app, config and install folder in every layout.
     for (const auto& [path, current] : vector<pair<string, bool>>{
              {".", true}, {"./", true}, {"./.", true}, {"", false}, {"..", false}, {"./..", false}, {"app", false},
              {"app/.", false}, {"/", false}})
         expect("current folder spelled '" + path + "'", isCurrentFolder(fs::path(path).make_preferred()) == current);
-    const fs::path empty = root / "empty";
-    fs::create_directories(empty);
+    fs::create_directories(root / "empty");
     write(bare / "bin" / name, "{}");
-    for (const string dot : {".", "./"}) {
-        const string path = fs::path(dot).make_preferred().string();
-        fs::current_path(bare);
-        expect("-p " + dot + " finds the app named like the folder",
-            installFolderName(startResolveApp(path, tried)) == folderName((bare / "bin/bare").make_preferred().string()));
-        expect("-p " + dot + " names the same unread config as no -p",
-            unreadConfigWarning(path, "") == unreadConfigWarning({}, "") && unreadConfigWarning(path, "").size() == 1);
-        fs::current_path(other);
-        expect("-p " + dot + " finds the config's app", reads({"-p", path}, other / name) &&
-            installFolderName(startResolveApp(path, tried)) == inFolder);
-        fs::current_path(empty);
-        expect("-p " + dot + " without an app", startResolveApp(path, tried).empty());
-        // Found with "." before: that install folder stays, "." in its spelling.
+    const string player = R"({"app":"bin/player"})";
+    write(root / "cachedconfig" / cache, "TC_APP_OUTPUT_NAME:INTERNAL=named\n");
+    write(root / "cachedconfig/bin/named", "fixture");
+    write(root / "cachedconfig/bin/player", "fixture");
+    write(root / "cachedconfig" / name, player);
+    write(root / "onlyconfig" / bundle, "fixture");
+    write(root / "onlyconfig/bin/player", "fixture");
+    write(root / "onlyconfig" / name, player);
+    write(root / "noconfigapp/bin/noconfigapp", "fixture");
+    write(root / "noconfigapp" / name, player);
+    write(both / name, player);
+    auto found = [&](const StartOptions& opt) {
+        return findApp(opt.runPath, opt, [&](const fs::path& path) { return resolveApp(path, tried); });
+    };
+    for (const auto& [folder, binary] : vector<pair<string, string>>{
+             {"bare", "bin/bare"}, {"other", "./bin/player"}, {"cached", "bin/player"}, {"only", bundle},
+             {"mixed", "bin/mixed"}, {"stale", "bin/stale"}, {"both", "bin/player"}, {"cachedconfig", "bin/player"},
+             {"onlyconfig", "bin/player"}, {"noconfigapp", ""}, {"empty", ""}}) {
+        fs::current_path(root / folder);
+        const auto none = run({});
+        const fs::path app = found(none.opt);
+        fs::path kept = (root / folder / binary).make_preferred();
 #ifdef _WIN32
-        const string kept;   // fs::absolute takes the "." out there
-#else
-        const string kept = "./";
+        kept = kept.lexically_normal();   // fs::absolute takes the "." out there
 #endif
-        for (const auto& [folder, binary] : vector<pair<string, string>>{{"cached", "bin/player"}, {"only", bundle}}) {
-            fs::current_path(root / folder);
-            keeps("-p " + dot + " " + folder, {"-p", path}, root / folder / (kept + binary));
+        expect("no -p in " + folder, none.ok &&
+            (binary.empty() ? app.empty() : installFolderName(app) == folderName(kept.string())) &&
+            startResolveApp({}, tried) == app);
+        for (const string dot : {".", "./", "./.", ".//"}) {
+            const string path = fs::path(dot).make_preferred().string();
+            r = run({"-p", path});
+            expect("-p " + dot + " as no -p in " + folder, r.ok && !r.opt.runPathSet && r.opt.runPath == none.opt.runPath &&
+                r.opt.configPath == none.opt.configPath && r.opt.configExpected == none.opt.configExpected &&
+                found(r.opt) == app && startResolveApp(path, tried) == app &&
+                unreadConfigWarning(r.opt.runPath, r.opt.configPath) == unreadConfigWarning(none.opt.runPath, none.opt.configPath));
         }
     }
+    fs::current_path(both);
+    expect("-p . after another -p counts as none", found(run({"-p", bare.string(), "--path", "."}).opt) == both / "bin/player");
+    expect("another -p after -p . counts", found(run({"-p", ".", "-p", bare.string()}).opt) == bare / "bin/bare");
+    expect("the whole path of the current folder is a -p folder", found(run({"-p", both.string()}).opt) == both / "bin/both");
+    fs::current_path(bare);
+    for (const auto& args : vector<vector<string>>{{}, {"-p", "."}})
+        expect("--config of another folder brings its app, " + string(args.empty() ? "no -p" : "-p ."), [&] {
+            auto given = args;
+            given.insert(given.end(), {"--config", (other / name).string()});
+            return installFolderName(found(run(given).opt)) == inFolder;
+        }());
+    fs::current_path(both);
+    write(both / name, "{broken");
+    expect("a config that cannot be read does not hide the app of the current folder",
+        startResolveApp({}, tried) == both / "bin/both" && startResolveApp(".", tried) == both / "bin/both");
     fs::remove(bare / "bin" / name);
     fs::current_path(root);
     for (const string folder : {"bin", "Bin", "BIN"}) {

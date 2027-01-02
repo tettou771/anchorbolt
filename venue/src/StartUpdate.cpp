@@ -416,7 +416,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
             if (g_updateFailed)
                 setUpdateMarker({opt.runPath, UpdatePhase::Failed, false, nullopt, gitBefore, gitAfter});
         };
-        auto failed = [&]() {
+        auto endFailed = [&]() {
             if (!markerWritten) return appStopped ? PutBack::Unchanged : PutBack::Running;
             if (!appStopped) {
                 string now = gitHash(opt.projectDir);
@@ -434,6 +434,15 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                 return PutBack::Failed;
             }
             if (state != PutBack::Failed) markUpdateFailed();
+            return state;
+        };
+        // putBack logs the other two states.
+        auto failed = [&]() {
+            const PutBack state = endFailed();
+            if (state == PutBack::Unchanged)
+                eventLog("[update] the binary is still the one from before the update");
+            if (state == PutBack::NoBackup)
+                eventLog("[update] there is no previous binary to put back");
             return state;
         };
         auto alert = [&](const string& text, PutBack state, bool exception = false) {
@@ -603,12 +612,7 @@ UpdateStart startUpdateJob(const StartOptions& opt) {
                     if (endUpdate() != EndUpdate::No) { stopped(cmd, step.left); return; }
                     eventLog("[update] update FAILED (exit " + to_string(step.code) + "): " + cmd +
                              (appStopped ? "" : " - the app keeps running"));
-                    const auto state = failed();   // it logs when it puts the binary back, or cannot
-                    if (state == PutBack::Unchanged)
-                        eventLog("[update] the binary is still the one from before the update");
-                    if (state == PutBack::NoBackup)
-                        eventLog("[update] there is no previous binary to put back");
-                    alert("update failed at step " + to_string(i + 1) + " (exit " + to_string(step.code) + ")", state);
+                    alert("update failed at step " + to_string(i + 1) + " (exit " + to_string(step.code) + ")", failed());
                     return;
                 }
                 // Smart skip, DEFAULT pipeline only (there step 1 IS the pull; a

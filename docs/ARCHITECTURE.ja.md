@@ -47,7 +47,7 @@ venue 側のバイナリには `deploy`、`setup-autostart`、`kiosk`、`where` 
 2. それが無く `-p` がある時は、そのフォルダの `anchorbolt.json`。`-p` がバイナリか `.app` なら、それがあるフォルダの物、次に、そのフォルダの名前が `bin` なら1つ上のフォルダの物です。bundle の中のバイナリ（`X.app/Contents/MacOS/X`）は、その `.app` と同じに扱います。そこに無ければ、設定ファイルは読みません。
 3. `-p` も無い時は、カレントディレクトリの `anchorbolt.json`。
 
-だから `start -p <folder>` は、どこで実行しても同じ設定で動きます。区切り文字で終わるパス（`<folder>/`、`X.app/`）でアプリが見つからない時は、それを除いてもう一度探します（設定ファイルの `app` を使うのはその後です）。先に探すのは書かれたとおりのパスなので、`bin` に `.app` が1つだけある時は、`<folder>/` が `<folder>` とは別のアプリを見つけることがあります。`-p .` はカレントディレクトリの意味です：書かれたとおりのパスでアプリが見つからない時、`start` はそこで `-p` 無しの時と同じアプリを、同じ state ディレクトリで使います。Linux と macOS では、ビルドキャッシュの名前か、`bin` に1つだけある `.app` として `-p .` で見つかったアプリは、`-p` 無しの時とは別の state ディレクトリ（ID とトークンも別）を使います。アプリが2つ以上あるフォルダでは、`-p` 無しの時と別のアプリが動くこともあります：フォルダ名と同じ名前のアプリと、`bin` に1つだけの別の `.app` がある時、`-p .` は `.app` を動かします。この2つのどちらかで見つかるアプリと、設定ファイルの `app` がある時、`-p .` は見つけた方を動かし、設定ファイルの `app` は動かしません。`-p` 無しの時と同じアプリを動かすには、`-p` を書かないでください。`-p` が別のフォルダの時、カレントディレクトリの `anchorbolt.json` は読みません。それを使うには `--config` で渡してください。読んだファイルは `config loaded: ...` の行に出ます。あるのに読まないファイルは、警告に名前が出ます。`-p` がある時は、カレントディレクトリの物についてのその行を、`note` イベントとしても起動ごとに1回送ります。`start` 自身のカレントディレクトリは変わりません。
+だから `start -p <folder>` は、どこで実行しても同じ設定で動きます。区切り文字で終わるパス（`<folder>/`、`X.app/`）でアプリが見つからない時は、それを除いてもう一度探します（設定ファイルの `app` を使うのはその後です）。先に探すのは書かれたとおりのパスなので、`bin` に `.app` が1つだけある時は、`<folder>/` が `<folder>` とは別のアプリを見つけることがあります。`-p .`（`-p ./` も）は `-p` 無しと同じです：カレントディレクトリの同じアプリを、同じ設定ファイルと同じ state ディレクトリ（ID とトークンも同じ）で使います。`--config <file>` を付けた時も同じで、そのファイルの `app` を動かします。`-p` 無しの時と同じく、設定ファイルの `app` が先です。フォルダのパス全体を書いた時（`-p /apps/player`。autostart の entry もこの形です）は、フォルダ名と同じ名前のアプリが先です。`-p` 無しか `-p .` の `send-message` は、`start` がそのディレクトリで動かすアプリを見つけます。`setup-autostart -p .` は、`-p` 無しの時と同じく、カレントディレクトリをパス全体で登録します。以前のバージョンでは、Linux と macOS で、`-p .` が別の state ディレクトリを使うことがありました（ビルドキャッシュの名前か、`bin` に1つだけある `.app` として見つかったアプリ）。このディレクトリはもう使いません。起動コマンドか手で書いた autostart の entry に `-p .` がある venue は、その場合、もう一度ペアリングするまでオフラインです。古いディレクトリはトークンと一緒にディスクに残ります。そのトークンは、同じアプリ ID をもう一度ペアリングするか、サーバーでトークンを失効させるまで有効です。venue を別のアプリ ID でペアリングしても、古いトークンは有効なままです。`-p` が別のフォルダの時、カレントディレクトリの `anchorbolt.json` は読みません。それを使うには `--config` で渡してください。読んだファイルは `config loaded: ...` の行に出ます。あるのに読まないファイルは、警告に名前が出ます。`-p` がある時は、カレントディレクトリの物についてのその行を、`note` イベントとしても起動ごとに1回送ります。`start` 自身のカレントディレクトリは変わりません。
 
 ファイルの中の相対パス（`app`、`cwd`、`log.dir`、`tokenFile`、`urlFile`）は、そのファイルのフォルダから数えます。コマンドラインの相対パス（`--cwd` と `--log-dir` も）は、カレントディレクトリから数えます。`-p` は `app` に優先します。`-p` のフォルダに、フォルダ名と同じ名前のアプリが無い時は、そのフォルダの設定ファイルの `app` を使います。アプリの作業ディレクトリ（`--cwd`、`cwd`）が存在しない時は、起動の時にログに出します。アプリの起動はそのまま試します。
 
@@ -133,7 +133,7 @@ seq は1000件ずつのブロックで使います。`spool.json` は今のブ�
 
 ### send-message
 
-`anchorbolt send-message [-p <path>] [--alert] [--] <text>...` は、アプリの paired identity の隣の `<identity dir>/inbox/` にメッセージのファイルを1つ書きます。パスの解決は `start -p` と同じです（省略時はカレントディレクトリ）。本文を `-` にすれば stdin から読み、`-` で始まる本文の前には `--` を置きます。実行中の `start` は、アプリが正常に応答しない間や再起動を待つ間も、ポーリングのたびに inbox を読み出します。スーパーバイザーの `inbox/.supervisor` マーカーファイルは、その `start` が fleet server に送るかどうかを示します。新しいマーカーが local-only の `start` を示す場合、コマンドは終了コード `5` を返し、何もキューに入れません。新しいマーカーがなければファイルをキューに入れ、stderr に `queued; it will be sent when 'anchorbolt start' is running for <path>` と表示します。
+`anchorbolt send-message [-p <path>] [--alert] [--] <text>...` は、アプリの paired identity の隣の `<identity dir>/inbox/` にメッセージのファイルを1つ書きます。パス（`-p` か `--path`）の解決は `start -p` と同じです（省略時はカレントディレクトリ）。本文を `-` にすれば stdin から読み、`-` で始まる本文の前には `--` を置きます。実行中の `start` は、アプリが正常に応答しない間や再起動を待つ間も、ポーリングのたびに inbox を読み出します。スーパーバイザーの `inbox/.supervisor` マーカーファイルは、その `start` が fleet server に送るかどうかを示します。新しいマーカーが local-only の `start` を示す場合、コマンドは終了コード `5` を返し、何もキューに入れません。新しいマーカーがなければファイルをキューに入れ、stderr に `queued; it will be sent when 'anchorbolt start' is running for <path>` と表示します。
 `--no-disk` では `start` は inbox を作成も読み取りもせず、inbox が無い場合は `send-message` が終了コード `6` を返し、以前キューに入れたファイルは `--no-disk` なしの `start` が読み出すまで残ります。
 
 本文は UTF-8 の1行に整えます：CR、LF、TAB、U+0085、U+2028、U+2029 は空白にします。その他の制御文字、Bidi_Control の文字（U+061C、U+200E、U+200F、U+202A〜U+202E、U+2066〜U+2069）、U+200B、U+FEFF は除きます。連続する空白は1つに、先頭と末尾の空白は削除します。不正な UTF-8 は U+FFFD に置き換えます。整えた後に空、または1000バイトを超える本文は、切り詰めずに断ります。stdin の入力にも 64 KiB の上限があります。Windows では UTF-16 のコマンドラインから引数を読み、非 ASCII の文字も保ちます。Windows PowerShell 5 では `send-message -` にパイプした非 ASCII 文字はプログラムに届く前に PowerShell が `?` に変換するため、本文を引数で渡すか、先に `$OutputEncoding = [Text.Encoding]::UTF8` を設定してください。`start` を動かす OS ユーザーで実行します。このユーザーはすでに token ファイルを読めます。POSIX では新しい inbox ディレクトリとファイルは所有者だけがアクセスできます（0700/0600）。Windows ではファイルシステムの権限を継承します。
@@ -951,13 +951,13 @@ venue のマシンに remote desktop の tool がすでに入っていれば、�
 
 TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は非公式の道です。読めなければ「入っているが ID は不明」になります。
 
-`start` は scan で分かった事を console に1行で出します。scan のたびではなく、内容が変わったときだけです：
+`start` は scan で分かった事を console と supervisor log に1行で出します。scan のたびではなく、内容が変わったときだけです：
 
 ```
 remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
 ```
 
-理由は command の exit status、`timed out`、`no output`、`no valid ID in its output`、`more output than expected`（16 KB を超えた）、`not executable by this user` などです。ID、tool の出力、path は書きません。出るのは console だけで（systemd の user unit が `start` を動かしているなら journal）、supervisor log には書かないので、server には送りません。ID が別の ID に変わっただけなら行は増えません（serve が event に残します。下の「ID が出る場所」）。答えの読み取りは `anchorbolt remote-desktop-selftest`（help には出ない）で確かめます。
+理由は command の exit status、`timed out`、`no output`、`no valid ID in its output`、`more output than expected`（16 KB を超えた）、`not executable by this user` などです。ID、alias、server の address、tool の出力、path は書きません。supervisor log と一緒に server にも送られ、そのアプリのログを読める人（viewer も）に見えます。ID が別の ID に変わっただけなら行は増えません（serve が event に残します。下の「ID が出る場所」）。答えの読み取りは `anchorbolt remote-desktop-selftest`（help には出ない）で確かめます。
 
 **しない事。** `start` 自身は tool の設定を変えません。tool 自身の command で ID と version を聞くだけで、`--get-id`、`--get-alias`、`--version`、`info` 以外の引数で tool を実行しない。聞かれた tool が自分の file に書くかどうかは tool の動作です：RustDesk の `--get-id` は、実行した user の `RustDesk.toml`（ID、salt、password、key pair の入った file）に書く事があり、RustDesk を使った事のない user（`start` だけを動かす専用の user など）ならその file を作ります。秘密の入った file（RustDesk の `RustDesk.toml`、AnyDesk の `service.conf` / `system.conf`、TeamViewer の `global.conf`、Chrome Remote Desktop の host の設定）を `start` が開く事はない。`RustDesk2.toml` からは上の2つの key だけを取り、他の行は捨てます。server は、これらの tool の password、key、token を受け取らず、持ちません。
 

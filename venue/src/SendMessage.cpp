@@ -359,8 +359,8 @@ int cmdSendMessage(const vector<string>& narrowArgs) try {
         if (!literal && (a == "-h" || a == "--help")) { printMessageHelp(); return 0; }
         if (!literal && a == "--") { literal = true; continue; }
         if (!literal && a == "--alert") { level = "alert"; continue; }
-        if (!literal && a == "-p") {
-            if (++i == args.size() || args[i].empty()) return failure(1, "-p needs a value");
+        if (!literal && (a == "-p" || a == "--path")) {
+            if (++i == args.size() || args[i].empty()) return failure(1, a + " needs a value");
 #ifdef _WIN32
             path = haveWide ? fs::path(wide[i]) : fs::path(args[i]);
 #else

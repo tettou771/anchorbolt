@@ -88,14 +88,18 @@ found with a path that ends in a separator (`<folder>/`, `X.app/`), `start` look
 without it, before it uses the `app` of the config. The path is tried as given first: where a
 single `.app` is in `bin`, `<folder>/` can therefore still find another app than `<folder>` does.
 
-`-p .` means the current directory: when no app is found with the path as given, `start` uses
-the app it uses there without `-p`, with the same state directory. On Linux and macOS an app found
-with `-p .` by the name in the build cache, or as the only `.app` in `bin`, has a state directory
-(and so an id and a token) of its own, not the one it has without `-p`. It can also be another
-app than without `-p`, when the folder has more than one: with an app of the folder's name and
-another, single `.app` in `bin`, `-p .` runs the `.app`; with an app found in one of these two
-ways and an `app` in the config, `-p .` runs the one it found and not the config's. To get what
-`start` runs without `-p`, leave `-p` out.
+`-p .` (also `-p ./`) is the same as no `-p`: the current directory, with the same app, the same
+config and the same state directory (and so the same id and token). Also with `--config <file>`:
+the `app` of that file is run. There the config's `app` comes first, as without `-p`; with the
+folder's whole path (`-p /apps/player`, which is also what an autostart entry has) an app of the
+folder's own name comes before it. `send-message`, without `-p` or with `-p .`, finds the app
+that `start` runs in that directory. `setup-autostart -p .` registers the current directory with
+its whole path, as it does without `-p`. In earlier versions, on Linux and macOS, `-p .` could have a state
+directory of its own (an app found by the name in the build cache, or as the only `.app` in
+`bin`). It is not used any more: a venue whose start command or hand-written autostart entry has
+`-p .` is then offline until it is paired again. The old directory stays on disk with its token,
+which is valid until that app id is paired again or its token is revoked on the server; pairing
+the venue under a different app id leaves the old token valid.
 
 When `-p` names another folder, an `anchorbolt.json` in the current directory is not read;
 `--config` is the way to use it. The line
@@ -414,7 +418,7 @@ sent as the most serious of those event types.
 
 `anchorbolt send-message [-p <path>] [--alert] [--] <text>...` writes one
 message file to `<identity dir>/inbox/`, next to the app's paired identity.
-The path resolves as for `start -p` (default: current directory). Use `-` as
+The path (`-p` or `--path`) resolves as for `start -p` (default: current directory). Use `-` as
 the text to read stdin, or `--` before text beginning with `-`.
 The running `start` drains the inbox every poll, even while the app is
 unhealthy or waiting to restart. The supervisor's `inbox/.supervisor` marker
@@ -3042,8 +3046,8 @@ The TeamViewer ID on Windows and macOS and `teamviewer info` without root are
 unofficial paths; when they give nothing the tool shows as installed with the
 ID unknown.
 
-`start` says on its console what the scan found, one line whenever that changes
-(not every scan):
+`start` says on its console and in the supervisor log what the scan found, one line
+whenever that changes (not every scan):
 
 ```
 remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
@@ -3051,9 +3055,9 @@ remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but it
 
 The reason is the command's exit status, `timed out`, `no output`, `no valid ID
 in its output`, `more output than expected` (past the 16 KB), `not executable
-by this user` or the like; the line never has an ID, a tool's output or a path.
-It is on the console only (the journal when the systemd user unit runs
-`start`), not in the supervisor log, so it is not sent to the server. An ID
+by this user` or the like; the line never has an ID, an alias, a server address,
+a tool's output or a path. With the supervisor log it goes to the server, where
+everyone who may read the app's log sees it, viewers too. An ID
 that changes to another one is not a new line (serve records that as an event,
 below). `anchorbolt remote-desktop-selftest` (not in the help) checks how the
 answers are read.

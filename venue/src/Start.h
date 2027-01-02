@@ -14,8 +14,9 @@ int cmdSpoolSelftest(const std::vector<std::string>& args);
 
 // Resolve what `start -p` points at (a binary, a .app bundle or a TrussC
 // project directory) the way `start` does; for a folder without an app of its
-// own name, the "app" of the anchorbolt.json in it. Empty input = the current
-// directory. Returns "" when nothing is found; `tried` lists what was probed.
+// own name, the "app" of the anchorbolt.json in it. Empty input or "." = the
+// current directory, where the config's "app" comes first. Returns "" when
+// nothing is found; `tried` lists what was probed.
 std::filesystem::path startResolveApp(const std::filesystem::path& input,
                                       std::vector<std::string>& tried);
 
