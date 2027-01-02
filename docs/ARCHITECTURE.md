@@ -658,6 +658,10 @@ position, and the venue moves its cursor there and rebuilds the batch:
 - forward, when the venue's cursor lagged (it is saved lazily, below) or was
   lost, so nothing is sent twice.
 
+A position in the middle of a line of the venue's file is not one of its own: another
+start with the same token sent it. The venue then goes on at its own position, with a
+batch that is a reset.
+
 If that position no longer exists on the venue (the file was pruned, or is
 shorter than the position), it resends from the start of the oldest file it
 still has that is not older than the server's file, marked `reset`. Either
