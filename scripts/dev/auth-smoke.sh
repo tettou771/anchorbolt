@@ -10,6 +10,8 @@
 #   d. own-name replacement and open-mode bootstrap keep the browser signed in
 #   e. removing config/ or the data directory keeps sign-in required
 #   f. an empty sessions file at startup is moved aside and sign-in recovers
+#   g. a share link's cookie beside a login: valid, never valid, revoked and
+#      expired; what each request answers, and who drops the cookie
 #
 #   scripts/dev/auth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -97,7 +99,7 @@ serve() {
 req() { CODE=$(curl -s --max-time 5 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@"); }
 is() { [ "$1" = "$2" ]; }
 body_is() { jq -e "$1" "$T/body" >/dev/null 2>&1; }
-cookie() {  # $1 = exact name, $2 = value / secure / plain / expired
+cookie() {  # $1 = exact name, $2 = value / secure / plain / expired / dropped-secure / dropped-plain
     python3 -I - "$T/head" "$1" "$2" <<'PY'
 import sys
 path, name, mode = sys.argv[1:]
@@ -123,11 +125,78 @@ if mode == "value":
     sys.exit(0)
 if mode == "expired":
     sys.exit(0 if value == "" and attrs.get("max-age") == "0" else 1)
+if mode.startswith("dropped-"):   # dropped with the attributes it was set with
+    if value != "" or attrs.pop("max-age", None) != "0":
+        sys.exit(1)
+    value, mode = "os-", mode[len("dropped-"):]
 ok = (value.startswith("os-") and attrs.get("path") == "/"
       and "httponly" in attrs and "domain" not in attrs
       and ("secure" in attrs) == (mode == "secure"))
 sys.exit(0 if ok else 1)
 PY
+}
+# A share link beside a login. $1 = its cookie, $2 = the login's cookie,
+# $3 = that session, $4 = secure / plain, rest = curl options. An ended share is
+# refused, never answered as the login underneath, and only /api/me drops its cookie.
+share_cookies() {
+    local share=$1 cookie=$2 session=$3 attrs=$4 what tok id path state codes key
+    shift 4
+    local admin="Cookie: $cookie=$session"
+    set_cookies() { grep -ci '^set-cookie:' "$T/head"; }
+    new_share() {
+        req -H "$admin" -H 'Content-Type: application/json' -d '{"scope":["app:none"],"days":1}' "$URL/api/admin/share/new"
+        tok=$(jq -r '.token // ""' "$T/body")
+        key=$(printf %s "$tok" | python3 -I -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+    }
+    new_share
+    req "$@" -H 'Content-Type: application/json' -d "{\"token\":\"$tok\"}" "$URL/api/login"
+    check "$share: a share link signs in" [ "$CODE" = 200 ]
+    check "$share: set for the browser session only, $attrs" eval '[ "$(cookie "$share" value)" = "$tok" ] && ! grep -qi "^set-cookie: $share=.*max-age" "$T/head"'
+    for path in "$admin; $share=$tok" "Cookie: $share=$tok"; do
+        req -H "$path" "$URL/api/me"
+        check "$share: a valid share link is the shared view$([ "$path" = "Cookie: $share=$tok" ] || echo ", over a login too")" \
+            eval 'is "$CODE" 200 && body_is ".share == true and .role == \"viewer\"" && [ "$(set_cookies)" = 0 ]'
+    done
+    for what in garbage revoked expired; do
+        case $what in
+            garbage) tok=sh-never-minted ;;
+            revoked)
+                new_share
+                id=$(curl -s -H "$admin" "$URL/api/admin/shares" | jq -r --arg k "$key" '.[] | select(.id as $i | $k | startswith($i)) | .id')
+                req -H "$admin" -H 'Content-Type: application/json' -d "{\"id\":\"$id\"}" "$URL/api/admin/share/revoke" ;;
+            expired)
+                new_share
+                jq --arg k "$key" '.[$k].expires = 1' "$DATA/config/shares.json" > "$T/shares" && cat "$T/shares" > "$DATA/config/shares.json" ;;
+        esac
+        for state in over alone; do
+            path="Cookie: $share=$tok"
+            [ "$state" = alone ] || path="$admin; $share=$tok"
+            codes=
+            for get in /api/apps /api/approvals /api/thumb/none /api/log/none '/api/logdownload/none?range=today' /api/admin/operators; do
+                req -H "$path" "$URL$get"; codes="$codes $CODE/$(set_cookies)"
+            done
+            for post in /api/approvals/decide /api/command/none /api/admin/share/new /api/my/login-code /mcp; do
+                req "$@" -H "$path" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL$post"
+                codes="$codes $CODE/$(set_cookies)"
+            done
+            check "$share: $what share $state a login: 401 for every request, and the cookie stays (status/cookies$codes)" \
+                is "$codes" " 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0"
+            req "$@" -H "$path" "$URL/api/me"
+            check "$share: $what share $state a login: /api/me is 401 and drops the cookie, $attrs" \
+                eval 'is "$CODE" 401 && cookie "$share" dropped-$attrs && [ "$(set_cookies)" = 1 ]'
+        done
+    done
+    req -H "$admin" "$URL/api/me"
+    check "$share: without the cookie the login is itself again" eval 'is "$CODE" 200 && body_is ".role == \"admin\" and (has(\"share\") | not)"'
+    req "$@" -X POST -H "$admin; $share=$tok" "$URL/api/share/exit"
+    check "$share: leaving a share link works after it ended" eval 'is "$CODE" 200 && cookie "$share" dropped-$attrs'
+    req "$@" -H "Cookie: $share=$tok" -H 'Content-Type: application/json' -d "$LOGIN_BODY" "$URL/api/login"
+    check "$share: signing in works with an ended share link's cookie" is "$CODE" 200
+    req -H "$admin; $share=$tok" -H "Authorization: Bearer $(jq -r .token <<< "$LOGIN_BODY")" -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL/mcp"
+    check "$share: an MCP client's own token is not affected by it" is "$CODE" 200
+    req "$URL/api/me"
+    check "$share: no cookie, nothing to drop" eval 'is "$CODE" 401 && [ "$(set_cookies)" = 0 ]'
 }
 login() {
     req -H 'Content-Type: application/json' -d "$LOGIN_BODY" "$@" "$URL/api/login"
@@ -296,6 +365,7 @@ print(sys.argv[1].replace("([^/]+)", "smoke").replace("[^/]+", "x").replace(r"\.
     fi
 done < "$T/routes"
 check "Dashboard route count > 30 ($DASHBOARD_COUNT)" [ "$DASHBOARD_COUNT" -gt 30 ]
+share_cookies __Host-abshare __Host-abtoken "$S4" secure
 stop_serve
 
 log "B: no public URL, same data"
@@ -309,6 +379,8 @@ apps -H "Cookie: abtoken=$SESSION"
 check "plain session works with the current name" is "$CODE" 200
 apps -H "Cookie: __Host-abtoken=$SESSION"
 check "__Host- name cannot authenticate without public URL" is "$CODE" 401
+share_cookies abshare abtoken "$SESSION" plain
+share_cookies abshare abtoken "$SESSION" secure -H 'X-Forwarded-Proto: https'
 
 log "B: registry disappears while signed in"
 OLD_SESSION=$SESSION

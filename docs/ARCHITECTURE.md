@@ -2061,7 +2061,11 @@ one step. `shares.json` and the app roster use
 `shares.lock` and `apps.lock`, each held alone. When a lock is held for longer
 than 1.5 seconds, the change is refused and nothing is written.
 
-The cookies are `abtoken` (login session) and `abshare` (share link). With an
+The cookies are `abtoken` (login session) and `abshare` (share link). While a
+browser has both, the share link counts, and only it: once the link is revoked
+or has expired, every request with its cookie is refused (401), not answered as
+the login underneath. `GET /api/me` also drops the cookie. A page of that link
+then loads again, as the login, or signed out when there is none. With an
 `https` `--public-url`, they are `__Host-abtoken` / `__Host-abshare`; plain names
 never authenticate and are read only to revoke old sessions on login/logout.
 Names follow `--public-url` only. `Secure` is set with an https `--public-url`,

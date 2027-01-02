@@ -7,7 +7,18 @@ let myRole = null;   // null = open mode (everything allowed), once pageOf is se
 // yet, and then nothing else is asked: a share link opened over a login would
 // get its first answers as that login.
 let pageOf = null;
+let sharedView = false;   // the page of a share link
+let leaving = false;      // that link has ended and the page loads again: nothing more is shown
 function identityKey(me) { return JSON.stringify([!!me.open, me.name || '', me.role || '', !!me.share]); }
+// Is this browser still who the page is for? The session changes when a share link
+// is opened, left or ended, also in another tab. null = no answer.
+async function samePage() {
+  try {
+    const r = await fetch('/api/me');
+    if (!r.ok && r.status !== 401) return null;
+    return r.ok && identityKey(await r.json()) === pageOf;
+  } catch { return null; }
+}
 function canDecide() { return myRole !== 'viewer'; }   // approvals; the server enforces it
 // Command groups this server sends (serve --allow-commands); null = all.
 let allowedCmds = null;
@@ -195,14 +206,15 @@ async function pollApprovals() {
     const r = await fetch('/api/approvals');
     if (!r.ok && r.status !== 401) return;
     if (r.ok) list = await r.json();
-    // Asked after the list: still the one this page is for? The session changes
-    // when a share link is opened, left or revoked meanwhile, also in another tab.
-    if (list.length) {
-      const me = await fetch('/api/me');
-      if (!me.ok && me.status !== 401) return;
-      if (!me.ok || identityKey(await me.json()) !== pageOf) list = [];
-    }
   } catch { return; }
+  if (list.length) {
+    const same = await samePage();   // asked after the list
+    if (same === null) return;
+    if (!same) {
+      list = [];
+      if (sharedView) signedOut();
+    }
+  }
   apprList = list;
   orderApprovals();
   const n = list.filter(a => a.status === 'pending').length;
@@ -360,15 +372,28 @@ document.getElementById('apprBtn').addEventListener('click', () => {
 // Browsers slow the timers of a hidden tab: ask at once when it is shown again.
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollApprovals(); });
 
+// The session this page is for has ended. In a shared view the share link was
+// revoked, has expired or was left in another tab: load the page again, as the
+// login underneath or signed out.
+function signedOut() {
+  if (sharedView) { leaving = true; location.reload(); return; }
+  showLogin();
+  // A share link opened in another tab may have ended: this drops its cookie.
+  fetch('/api/me').catch(() => {});
+}
+
 // Who the page is for; false while signed out or without an answer.
 async function askIdentity() {
   try {
-    const r = await fetch('/api/me');
+    let r = await fetch('/api/me');
+    // The cookie of an ended share link goes with that answer: ask without it.
+    if (r.status === 401) r = await fetch('/api/me');
     if (r.status === 401) { showLogin(); return false; }
     if (!r.ok) return false;
     const me = await r.json();
     applyRole(me);
     pageOf = identityKey(me);
+    sharedView = !!me.share;
     return true;
   } catch { return false; }
 }
@@ -2444,9 +2469,14 @@ async function refresh() {
   let apps;
   try {
     const r = await fetch('/api/apps');
-    if (r.status === 401) { showLogin(); return; }
+    if (r.status === 401) { signedOut(); return; }
     apps = await r.json();
   } catch { return; }
+  if (sharedView) {
+    const same = await samePage();     // asked after the list
+    if (same === false) signedOut();
+    if (!same || leaving) return;      // never another's apps under "Shared view"
+  }
   // Signed in again (a poll that raced a session change saw 401 first).
   document.getElementById('login').hidden = true;
   lastApps = apps;

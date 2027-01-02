@@ -512,18 +512,20 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // session (browser-session cookie) that OVERLAYS it while present — so
     // opening a share link shows the shared view without forgetting who you
     // are; exiting the share (or closing the browser) restores the login.
-    auto cookieToken = [dataDir](const httplib::Request& req, httplib::Response& res) -> string {
+    // A share cookie that no longer verifies (revoked, expired) is refused like
+    // any other bad credential, never replaced by the login underneath: the page
+    // that sends it still shows the share. GET /api/me, which a page asks before
+    // anything else, drops that cookie; then the browser is its login again.
+    auto cookieToken = [](const httplib::Request& req) -> string {
         string sh = httpauth::cookieValue(req, g_cookieNames.share);
-        if (!sh.empty() && verifyRequestOperator(dataDir.string(), sh, res)) return sh;
-        if (res.status == 500) return "";
-        return httpauth::cookieValue(req, g_cookieNames.session);
+        return sh.empty() ? httpauth::cookieValue(req, g_cookieNames.session) : sh;
     };
     // Minimum-role gate: viewer=1 operator=2 admin=3. Open mode admits all.
     auto requireRole = [dataDir, cookieToken](const httplib::Request& req,
                                               httplib::Response& res, int minRank) {
         string d = dataDir.string();
         if (!token::signInRequired(d)) return true;
-        auto op = verifyRequestOperator(d, cookieToken(req, res), res);
+        auto op = verifyRequestOperator(d, cookieToken(req), res);
         if (res.status == 500) return false;
         if (op && token::roleRank(op->role) >= minRank) return true;
         // 401 = not signed in (UI shows the login overlay); 403 = signed in
@@ -540,8 +542,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                                               httplib::Response& res, int minRank) {
         if (!requireRole(req, res, minRank)) return false;
         if (!token::signInRequired(dataDir.string())) return true;
-        string credential = cookieToken(req, res);
-        if (res.status == 500) return false;
+        string credential = cookieToken(req);
         if (credential.rfind("os-", 0) != 0) {
             res.status = 401;
             res.set_content("sign in again (dashboard session required)", "text/plain");
@@ -555,7 +556,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     auto currentOp = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res)
         -> optional<token::Operator> {
         if (!token::signInRequired(dataDir.string())) return nullopt;  // open mode
-        auto op = verifyRequestOperator(dataDir.string(), cookieToken(req, res), res);
+        auto op = verifyRequestOperator(dataDir.string(), cookieToken(req), res);
         if (!op && res.status != 500) {
             res.status = 401;
             res.set_content("unauthorized", "text/plain");
@@ -837,7 +838,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // pseudo-identity with no operator record to log into.
     auto loginCodeRefused = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res,
                                                   optional<token::Operator>& op) {
-        op = verifyRequestOperator(dataDir.string(), cookieToken(req, res), res);
+        op = verifyRequestOperator(dataDir.string(), cookieToken(req), res);
         if (res.status == 500) return true;
         if (!op) { res.status = 401; res.set_content("unauthorized", "text/plain"); return true; }
         if (op->name == "share") { res.status = 403; res.set_content("forbidden", "text/plain"); return true; }
@@ -849,8 +850,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
     routes.Post("/api/my/login-code", [dataDir, cookieToken, loginCodeRefused](const httplib::Request& req, httplib::Response& res) {
         string d = dataDir.string();
-        string credential = cookieToken(req, res);
-        if (res.status == 500) return;
+        string credential = cookieToken(req);
         optional<token::Operator> op;
         if (loginCodeRefused(req, res, op)) return;
         string code;
@@ -904,7 +904,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                     return true;
                 }
             } else {
-                op = verifyRequestOperator(d, tok.empty() ? cookieToken(req, res) : tok, res);
+                op = verifyRequestOperator(d, tok.empty() ? cookieToken(req) : tok, res);
                 if (res.status == 500) return true;
             }
             if (!op) {
@@ -1011,9 +1011,13 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             "application/json");
             return;
         }
-        auto op = verifyRequestOperator(d, cookieToken(req, res), res);
+        auto op = verifyRequestOperator(d, cookieToken(req), res);
         if (res.status == 500) return;
         if (!op) {
+            // See cookieToken. Only here: any other answer that dropped the cookie
+            // would let the page that got it go on as the login underneath.
+            if (!httpauth::cookieValue(req, g_cookieNames.share).empty())
+                res.set_header("Set-Cookie", g_cookieNames.share + "=" + cookieFlags(req) + "; Max-Age=0");
             res.status = 401;
             res.set_content("unauthorized", "text/plain");
             return;
@@ -1189,9 +1193,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     });
 
     auto e2eAllowed = [dataDir, cookieToken](const httplib::Request& req, httplib::Response& res, bool write, bool* admin = nullptr) {
-        string credential = cookieToken(req, res);
-        if (res.status == 500) { e2estate::error(res, 500, "server_error"); return false; }
-        return e2estate::authorize(dataDir.string(), credential, write, res, admin);
+        return e2estate::authorize(dataDir.string(), cookieToken(req), write, res, admin);
     };
     routes.gate("GET", "/api/e2e", [e2eAllowed](auto& req, auto& res) { return !e2eAllowed(req, res, false); });
     routes.Get("/api/e2e", [e2eState, e2eAllowed](auto& req, auto& res) {
@@ -1204,7 +1206,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         routes.gate("POST", path, [e2eAllowed](auto& req, auto& res) { return !e2eAllowed(req, res, true); });
         routes.Post(path, [dataDir, e2eState, e2eAllowed, cookieToken, enable](const httplib::Request& req, httplib::Response& res) {
             if (!e2eAllowed(req, res, true)) return;
-            string credential = cookieToken(req, res);
+            string credential = cookieToken(req);
             auto op = token::verifyOperator(dataDir.string(), credential);
             if (!op) { e2estate::error(res, 401, "sign_in_required"); return; }
             if (!requireJson(req, res)) { e2estate::error(res, 415, "bad_request", res.body); return; }
@@ -1283,8 +1285,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (res.status >= 400) return;
         string d = dataDir.string();
         bool decider = !token::signInRequired(d) ||
-                       (op && token::roleRank(op->role) >= 2 && cookieToken(req, res).rfind("os-", 0) == 0);
-        if (res.status == 500) return;
+                       (op && token::roleRank(op->role) >= 2 && cookieToken(req).rfind("os-", 0) == 0);
         int64_t now = time(nullptr);
         Json list = Json::array();
         lock_guard<mutex> lock(g_approvalsMutex);
@@ -1489,8 +1490,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         Stored how = Stored::Ok;
         string tok, session;
         bool denied = false;
-        string requester = cookieToken(req, res);
-        if (res.status == 500) return;
+        string requester = cookieToken(req);
         try { tok = token::mintOperator(dataDir.string(), name, role, parseScope(body.value("scope", Json())),
                                         &how, requester, &session, &denied); }
         catch (const osrandom::Unavailable&) {
@@ -1673,7 +1673,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     auto adminLoginCodeRefused = [dataDir, requireRole, cookieToken](auto& req, auto& res) {
         if (!requireRole(req, res, 3)) return true;
         // Minting a login code needs an admin identity even in open mode.
-        auto op = verifyRequestOperator(dataDir.string(), cookieToken(req, res), res);
+        auto op = verifyRequestOperator(dataDir.string(), cookieToken(req), res);
         if (res.status == 500) return true;
         if (op && token::roleRank(op->role) >= 3) return false;
         res.status = 401; res.set_content("unauthorized", "text/plain"); return true;
@@ -1689,8 +1689,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         bool denied = false;
         // The admin is checked again with the mint. A code is only for an
         // existing operator, so there is no open mode here: no credential, no code.
-        string admin = cookieToken(req, res);
-        if (res.status == 500) return;
+        string admin = cookieToken(req);
         if (admin.empty()) {
             res.status = 401; res.set_content("unauthorized", "text/plain"); return;
         }
@@ -2857,9 +2856,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                                                                                          httplib::Response& res) {
         string id = req.matches[1];
         if (liveRefused(req, res, id)) return;
-        // Resolved before a stream slot is taken, so an error here holds none.
-        string credential = cookieToken(req, res);
-        if (res.status == 500) return;
+        string credential = cookieToken(req);
         LiveView v = parseLiveView(queryParam(req), req.remote_addr);
         if (g_liveStreams.fetch_add(1) >= kMaxLiveStreams) {
             --g_liveStreams;

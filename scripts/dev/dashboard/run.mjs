@@ -1045,7 +1045,7 @@ with open(sys.argv[1], 'a') as lock:
   const adminCookie = (await fetch(URL + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: newToken }) })).headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
   const asAdmin = async (path, body) => (await fetch(URL + path, { method: body ? 'POST' : 'GET',
-    headers: { 'Content-Type': 'application/json', Cookie: adminCookie }, body: body && JSON.stringify(body) })).json();
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie }, body: body && JSON.stringify(body) })).text().then((t) => { try { return JSON.parse(t); } catch { return t; } });
   const aiCall = async () => {   // queue one, give its id
     fetch(URL + '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + aiToken },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
@@ -1102,15 +1102,58 @@ with open(sys.argv[1], 'a') as lock:
     return lists.length > 1 && lists.every(e => JSON.parse(e.body).every(a => a.id === ${JSON.stringify(APP)})) &&
       loadLog.every(e => !e.body.includes('${MARK}')) && [...cardsSeen].join() === ${JSON.stringify(APP)}; })()`),
     await ev(`[...cardsSeen].join()`));
-  // The session of this browser changes under the page: a list it then gets is not shown.
+  // The session of this browser changes under the page, as from another tab: the
+  // share link is left, then one is opened while the operator's own page is open.
+  const noOtherCard = `(() => { window.stale = true;
+    new MutationObserver(() => { if (document.querySelectorAll('#grid .card').length > 1) console.error('another card in the stale shared view'); })
+      .observe(document.getElementById('grid'), { childList: true }); })()`;
   waitingCall = await aiCall();
   await until(`!!${row}`);
+  await ev(noOtherCard);
   await ev(`fetch('/api/share/exit', { method: 'POST' }).then(() => 0)`);
-  check('a list for another identity is not kept: the operator\'s in a shared view', await until(`!${row} &&
-    loadLog.some(e => e.path === '/api/approvals' && e.body.includes('${MARK}'))`, 10000) && await ev(nothingOfTheOperator));
+  check('share link left in another tab: the page loads again as the operator', await until(`!window.stale && typeof refresh === 'function' &&
+    !sharedView && myRole === 'operator' && !!${row}`, 10000));
   await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: recorder });
+  await ev(`window.stale = true`);
+  await ev(`fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: ${JSON.stringify(shareToken)} }) }).then(() => 0)`);
+  check('share link opened in another tab: its list is not taken for the operator\'s', await until(`!${row} && stale && myRole === 'operator'`, 10000));
+  await ev(`fetch('/api/share/exit', { method: 'POST' }).then(() => 0)`);
   await go(URL + '/');
   check('back as the operator: the buttons are there', await until(`!!${row} && !!${row}.querySelector('.go')`));
+
+  // The share link ends while its page is open. The page's own polls are held, so
+  // that what the server answers to the stale page is seen first.
+  const allApps = await ev(`lastApps.map(a => a.id).sort().join()`);
+  const endsWell = async (how, end) => {
+    const { token } = await asAdmin('/api/admin/share/new', { scope: ['app:' + APP], days: 1 });
+    await send('Page.navigate', { url: URL + '/?share=' + token });
+    check(how + ': the shared view was open', await until(`typeof refresh === 'function' && sharedView && lastApps.length === 1 && !!${row} &&
+      document.querySelectorAll('#grid .card').length === 1`));
+    await ev(`(() => { window.stale = true; window.heldFetch = window.fetch; window.fetch = () => new Promise(() => {}); })()`);
+    await end(createHash('sha256').update(token).digest('hex'));
+    const answers = await ev(`(async () => { const a = [];
+      for (const path of ['/api/apps', '/api/approvals', '/api/thumb/${APP}', '/api/log/${APP}', '/api/logdownload/${APP}?range=today', '/api/tenant'])
+        a.push((await heldFetch(path)).status);
+      for (let i = 0; i < 2; i++) a.push((await heldFetch('/api/approvals/decide', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: ${JSON.stringify(waitingCall)}, approve: false }) })).status);
+      return a.join(); })()`);
+    check(how + ': every request of the stale page is refused, a decision too, also the second time', answers === '401,401,401,401,401,401,401,401', answers);
+    check(how + ': the call still waits', (await asAdmin('/api/approvals')).some((x) => x.id === waitingCall && x.status === 'pending'));
+    await ev(noOtherCard);
+    await ev(`window.fetch = window.heldFetch`);
+    check(how + ': the page loads again as the operator, with everything of his', await until(`!window.stale && typeof refresh === 'function' &&
+      !sharedView && myRole === 'operator' && document.getElementById('shareBadge').hidden && document.getElementById('login').hidden &&
+      lastApps.map(a => a.id).sort().join() === ${JSON.stringify(allApps)} && !!${row} && !!${row}.querySelector('.go')`, 10000),
+      await ev(`document.getElementById('who').textContent`));
+  };
+  await endsWell('share link revoked', async (key) => asAdmin('/api/admin/share/revoke',
+    { id: (await asAdmin('/api/admin/shares')).find((x) => key.startsWith(x.id)).id }));
+  await endsWell('share link expired', (key) => {
+    const file = DATA + '/config/shares.json', shares = JSON.parse(fs.readFileSync(file, 'utf8'));
+    shares[key].expires = 1;
+    fs.writeFileSync(file, JSON.stringify(shares));
+  });
   await deny(waitingCall);
   check('operator: the row goes when someone else decides', await until(`!${row}`, 10000));
 
@@ -1159,6 +1202,16 @@ with open(sys.argv[1], 'a') as lock:
   check('viewer: a waiting clear has no link and no button', await until(`!!${row} && ${row}.textContent.includes("Clear today's log")`) &&
     await ev(`!document.querySelector('#attnApprovals a, #attnApprovals button')`));
   await deny((await asAdmin('/api/approvals')).find((a) => a.action === 'clear-log' && a.status === 'pending').id);
+
+  // A share link that ends with no login underneath: signed out, and nothing of it stays.
+  await click('#logoutBtn');
+  await until(`!document.getElementById('login').hidden`);
+  const lone = (await asAdmin('/api/admin/share/new', { scope: ['app:' + APP] })).token;
+  await send('Page.navigate', { url: URL + '/?share=' + lone });
+  check('share link without a login: the shared view opens', await until(`typeof refresh === 'function' && sharedView && !!document.getElementById('app-${APP}')`));
+  await asAdmin('/api/admin/share/revoke', { id: createHash('sha256').update(lone).digest('hex') });
+  check('share link without a login, revoked: the sign-in form, and no app', await until(`typeof refresh === 'function' && !sharedView &&
+    !document.getElementById('login').hidden && !document.querySelector('#grid .card') && !lastApps.length`, 10000));
 
   // The same sign-in page accepts an operator created beside the running server.
   await go(BOOT_URL + '/');
