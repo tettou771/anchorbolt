@@ -394,8 +394,8 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     write(root / "onlyconfig" / bundle, "fixture");
     write(root / "onlyconfig/bin/player", "fixture");
     write(root / "onlyconfig" / name, player);
-    write(root / "gone/bin/gone", "fixture");
-    write(root / "gone" / name, player);
+    write(root / "noconfigapp/bin/noconfigapp", "fixture");
+    write(root / "noconfigapp" / name, player);
     write(both / name, player);
     auto found = [&](const StartOptions& opt) {
         return findApp(opt.runPath, opt, [&](const fs::path& path) { return resolveApp(path, tried); });
@@ -403,7 +403,7 @@ int startConfigSelftest(const fs::path& root, const function<void(const string&,
     for (const auto& [folder, binary] : vector<pair<string, string>>{
              {"bare", "bin/bare"}, {"other", "./bin/player"}, {"cached", "bin/player"}, {"only", bundle},
              {"mixed", "bin/mixed"}, {"stale", "bin/stale"}, {"both", "bin/player"}, {"cachedconfig", "bin/player"},
-             {"onlyconfig", "bin/player"}, {"gone", ""}, {"empty", ""}}) {
+             {"onlyconfig", "bin/player"}, {"noconfigapp", ""}, {"empty", ""}}) {
         fs::current_path(root / folder);
         const auto none = run({});
         const fs::path app = found(none.opt);
