@@ -188,10 +188,13 @@ asset() {  # $1 = path, $2 = content type
 page_headers /help/notify
 check "/help/notify names its icon" grep -qE '<link rel="icon" type="image/svg\+xml" href="/assets/favicon\.[0-9a-f]{16}\.svg">' "$T/body"
 ICON=$(grep -oE '/assets/favicon\.[0-9a-f]{16}\.svg' "$T/body" | head -1)
+check "/help/notify names its touch icon" grep -qE '<link rel="apple-touch-icon" href="/assets/apple-touch-icon\.[0-9a-f]{16}\.png">' "$T/body"
+TOUCH=$(grep -oE '/assets/apple-touch-icon\.[0-9a-f]{16}\.png' "$T/body" | head -1)
 check "/help/notify names its stylesheet" grep -qE 'href="/assets/notify-help\.[0-9a-f]{16}\.css"' "$T/body"
 NOTIFY_CSS=$(grep -oE '/assets/notify-help\.[0-9a-f]{16}\.css' "$T/body" | head -1)
 page_headers /
 check "/ names the same icon" grep -qF "<link rel=\"icon\" type=\"image/svg+xml\" href=\"$ICON\">" "$T/body"
+check "/ names the same touch icon" grep -qF "<link rel=\"apple-touch-icon\" href=\"$TOUCH\">" "$T/body"
 CSS=$(grep -oE '/assets/dashboard\.[0-9a-f]{16}\.css' "$T/body" | head -1)
 JS=$(grep -oE '/assets/dashboard\.[0-9a-f]{16}\.js' "$T/body" | head -1)
 check "/ names its CSS and JS" test -n "$CSS" -a -n "$JS"
@@ -200,6 +203,7 @@ asset "$CSS" "text/css; charset=utf-8"
 asset "$JS" "text/javascript; charset=utf-8"
 asset "$NOTIFY_CSS" "text/css; charset=utf-8"
 asset "$ICON" "image/svg+xml"
+asset "$TOUCH" "image/png"
 req "$URL/favicon.ico"
 check "/favicon.ico: 404" is "$CODE" 404
 req "$URL/assets/dashboard.0000000000000000.js"
@@ -266,6 +270,7 @@ not_page "download (/api/logdownload)" 200 application/zip -b "$T/jar" "$URL/api
 not_page "not signed in (/api/apps)" 401 text/plain "$URL/api/apps"
 not_page "an asset" 200 "text/css; charset=utf-8" "$URL$CSS"
 not_page "the icon without a cookie" 200 "image/svg+xml" "$URL$ICON"
+not_page "the touch icon without a cookie" 200 "image/png" "$URL$TOUCH"
 req "$URL/nope"
 check "an unknown path: 404 with the CSP that allows nothing and nosniff" \
     is "$CODE|$(hval content-security-policy)|$(hval x-content-type-options)" "404|$NONE_CSP|nosniff"
@@ -278,6 +283,7 @@ req -H "Host: localhost:$PORT" "$URL/oauth/authorize"
 check "an OAuth page: its own nonce CSP, once, and nosniff once" \
     is "$(hval content-security-policy | grep -c "script-src 'nonce-")|$(hcount content-security-policy)|$(hcount x-content-type-options)" "1|1|1"
 check "an OAuth page: names the same icon" grep -qF "<link rel=\"icon\" type=\"image/svg+xml\" href=\"$ICON\">" "$T/body"
+check "an OAuth page: names the same touch icon" grep -qF "<link rel=\"apple-touch-icon\" href=\"$TOUCH\">" "$T/body"
 check "an OAuth page: CSP allows its icon" is "$(hval content-security-policy | grep -c "img-src 'self';")" 1
 
 echo "== b. browser"
