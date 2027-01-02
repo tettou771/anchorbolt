@@ -23,12 +23,14 @@
 #   6. Reading days from long ago: /api/days (what is stored, by kind, and how
 #      long each kind is kept), one day's events, the size limit of a day's
 #      heartbeats, refused dates, and who may read them.
+#   7. Large days read by many at once: some get the day, the others 503 with
+#      Retry-After, the live view goes on, and serve's memory stays small.
 #
 #   scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
 # on a free port. Needs python3, curl, jq; liblz4 is required on Linux (optional decode checks elsewhere).
-# Takes about thirty seconds.
+# Takes about forty seconds.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -510,7 +512,7 @@ check "days: each kind's stored days, newest first" \
     reply --arg t "$TODAY" --arg y "$YEAR" --arg q "$QUIET" --arg e "$EVENTS" --arg w "$WIDE" --arg f "$FLOOD" --arg m "$MID" \
     '.heartbeat == [$m, $w, $q, $y] and .event == [$m, $f, $e, $y] and .log == [$t, $m] and .image == [$t, $m]'
 check "days: today, and how long each kind is kept" \
-    reply --arg t "$TODAY" '.today == $t and .keepDays == {"heartbeat": 400, "event": 400, "log": 100, "image": 100}'
+    reply --arg t "$TODAY" --arg n "$(date +%Y-%m-%d)" '(.today == $t or .today == $n) and .keepDays == {"heartbeat": 400, "event": 400, "log": 100, "image": 100}'
 ZONE=$(python3 -I -c 'import time; print("UTC" if time.strftime("%z") == "+0000" else "")')
 check "days: the server's time zone" reply --arg z "$ZONE" '(.zone | length) > 0 and ($z == "" or .zone == $z)'
 check "days: not truncated" reply 'has("truncated") | not'
@@ -582,6 +584,80 @@ for path in "days/$APP" "alert/$APP?date=$YEAR" "history/$APP?date=$YEAR"; do
 done
 check "out of scope, a bad date is 404 too" \
     test "$(get_code -b "$T/outside.jar" "$URLP/alert/$APP?date=2026-99-99")" = 404
+stop_serve
+
+log "7. large days, many readers"
+DATA=$T/large-days
+APP=large
+mkdir -p "$DATA/config" "$DATA/state" "$DATA/apps/$APP"
+HBDAY=$(day_ago 20) EVDAY=$(day_ago 21) LOGDAY=$(day_ago 22)
+# 86 MB of heartbeats, 300,000 events (50 MB), 120 MB of wide log lines.
+python3 -I - "$DATA/apps/$APP" "$HBDAY" "$EVDAY" "$LOGDAY" <<'EOF'
+import json, sys
+folder, hb, ev, lg = sys.argv[1:]
+clock = lambda s: "%02d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)
+pad = {"value%d" % i: i * 1.25 for i in range(150)}
+with open("%s/heartbeat-%s.jsonl" % (folder, hb), "w") as f:
+    for i in range(28800):
+        f.write(json.dumps({"at": hb + "T" + clock(i * 3), "seq": i, "health": {"app": {"fps": 60}, "custom": pad}}) + "\n")
+with open("%s/alert-%s.jsonl" % (folder, ev), "w") as f:
+    for i in range(300000):
+        f.write(json.dumps({"at": ev + "T" + clock(i * 86400 // 300000), "event": "restart" if i == 7 else "note",
+                            "text": "storm %d " % i + "x" * 80}) + "\n")
+with open("%s/log-%s.jsonl" % (folder, lg), "w") as f:
+    for i in range(6000):
+        f.write(json.dumps({"at": clock(i * 14), "src": "app", "text": "wide %d " % i + "y" * 20000}) + "\n")
+EOF
+fab_hb "$DATA/apps/$APP/heartbeat-$TODAY.jsonl" "$TODAY" 2000 1
+passes=$(packed_lines)
+start_serve
+check "large-days startup pass ran" wait_lines 'retention: compressed' "$((passes + 1))"
+stop_serve
+start_serve   # again: the memory below is the readers', not the compression's
+mkdir -p "$T/many"
+PIDS=()
+for i in $(seq 1 64); do
+    case $((i % 3)) in
+        0) path="history/$APP?date=$HBDAY" ;;
+        1) path="alert/$APP?date=$EVDAY" ;;
+        2) path="log/$APP?date=$LOGDAY" ;;
+    esac
+    curl -s --max-time 60 -D "$T/many/$i.head" -o "$T/many/$i.body" -w '%{http_code}' "$URLP/$path" > "$T/many/$i.code" &
+    PIDS+=($!)
+done
+LIVE=$(get_code "$URLP/history/$APP")
+for pid in "${PIDS[@]}"; do wait "$pid"; done
+check "the live view answers meanwhile" test "$LIVE" = 200
+if [ -r "/proc/$SERVE_PID/status" ]; then
+    PEAK=$(awk '$1 == "VmHWM:" { print $2 }' "/proc/$SERVE_PID/status")
+else
+    PEAK=$(ab_rss_kb "$SERVE_PID")
+fi
+log "  serve's memory: ${PEAK:-?} KB"
+check "64 readers of large days: serve stays under 300 MB" test "${PEAK:-999999999}" -lt 300000
+check "each got the whole answer, or 503 with Retry-After; both happened" python3 -I - "$T/many" <<'EOF'
+import json, pathlib, sys
+folder, got, refused = pathlib.Path(sys.argv[1]), 0, 0
+for i in range(1, 65):
+    code = (folder / ("%d.code" % i)).read_text()
+    if code == "503":
+        assert "\nretry-after: 5" in (folder / ("%d.head" % i)).read_text().lower(), i
+        refused += 1
+        continue
+    assert code == "200", (i, code)
+    j = json.loads((folder / ("%d.body" % i)).read_bytes())
+    if i % 3 == 0:
+        assert 1100 < len(j) <= 1200 and j[-1]["seq"] == 28799, i
+    elif i % 3 == 1:
+        assert j["total"] == 300000 and j["truncated"] and len(j["alerts"]) == 1000, i
+        assert j["alerts"][0]["event"] == "restart" and j["alerts"][-1]["text"].startswith("storm 299999 "), i
+    else:
+        assert j["truncated"] and 300 < len(j["lines"]) < 500 and j["lines"][-1]["text"].startswith("wide 5999 "), i
+    got += 1
+print("  %d answered, %d refused" % (got, refused))
+assert got >= 2 and refused >= 1, (got, refused)
+EOF
+check "readable again afterwards" test "$(get_code "$URLP/alert/$APP?date=$EVDAY")" = 200
 stop_serve
 
 echo
