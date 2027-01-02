@@ -27,8 +27,9 @@
 #      admin and operator, not for viewer), what a page asks while it loads (who it
 #      is for first, also for a share link opened over an operator's login) and
 #      that viewers and share links see a waiting AI call without its arguments
-#      and without Approve or Deny,
-#      remote desktop IDs, links and OS commands for admin, tool names only for viewer; logout
+#      and without Approve or Deny, a share link that is revoked or expires while
+#      its page is open (every request refused, then the login's own page),
+#      remote desktop IDs and links for admin, tool names only for viewer; logout
 #      (including sessions.lock held with Python flock, then released for retry), revoke
 #      failures and share list failures (shares.lock held, then released for retry); a thumbnail
 #      opened on its own. Zero CSP or Trusted Types violations, console
