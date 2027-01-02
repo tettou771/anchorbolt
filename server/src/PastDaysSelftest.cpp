@@ -379,9 +379,9 @@ void packChecks(Check& c) {
     string noise = rows(2 * block, 300, true);
     fs::remove(packed);
     put(plain, noise);
-    rlimit small = limit;
-    small.rlim_cur = block + 1000;
-    setrlimit(RLIMIT_FSIZE, &small);
+    rlimit lowered = limit;
+    lowered.rlim_cur = block + 1000;
+    setrlimit(RLIMIT_FSIZE, &lowered);
     bool ok = lz4file::packDay(plain, st);
     setrlimit(RLIMIT_FSIZE, &limit);
     signal(SIGXFSZ, handler);
@@ -513,10 +513,10 @@ void zipChecks(Check& c) {
         wide = n == 0xFFFF;
         if (wide) {
             if (get(z, end - 20, 4) != 0x07064b50) throw runtime_error("no locator");
-            size_t far = (size_t)get(z, end - 12, 8);
-            if (get(z, far, 4) != 0x06064b50) throw runtime_error("no ZIP64 end record");
-            n = get(z, far + 32, 8);
-            at = get(z, far + 48, 8);
+            size_t end64 = (size_t)get(z, end - 12, 8);
+            if (get(z, end64, 4) != 0x06064b50) throw runtime_error("no ZIP64 end record");
+            n = get(z, end64 + 32, 8);
+            at = get(z, end64 + 48, 8);
         }
         for (; n > 0; --n) {
             if (get(z, at, 4) != 0x02014b50) throw runtime_error("no directory entry");
