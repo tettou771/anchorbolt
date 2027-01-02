@@ -24,7 +24,9 @@
 #      long each kind is kept), one day's events, the size limit of a day's
 #      heartbeats, refused dates, and who may read them.
 #   7. Large days read by many at once: some get the day, the others 503 with
-#      Retry-After, the live view goes on, and serve's memory stays small.
+#      Retry-After, the live view goes on, and serve's memory stays small, also
+#      for the export ZIP and the MCP tools. A reader who asks for many days at
+#      once does not keep another one out.
 #
 #   scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
 #
@@ -609,6 +611,10 @@ with open("%s/log-%s.jsonl" % (folder, lg), "w") as f:
         f.write(json.dumps({"at": clock(i * 14), "src": "app", "text": "wide %d " % i + "y" * 20000}) + "\n")
 EOF
 fab_hb "$DATA/apps/$APP/heartbeat-$TODAY.jsonl" "$TODAY" 2000 1
+mkdir -p "$DATA/apps/$APP/thumbs" "$DATA/apps/$APP/images/cam"
+THUMB=$(printf %s "$TODAY" | tr -d -)-000001.jpg
+printf 'thumbnail fixture' > "$DATA/apps/$APP/thumbs/$THUMB"
+printf 'image fixture' > "$DATA/apps/$APP/images/cam/$THUMB"
 passes=$(packed_lines)
 start_serve
 check "large-days startup pass ran" wait_lines 'retention: compressed' "$((passes + 1))"
@@ -628,13 +634,17 @@ done
 LIVE=$(get_code "$URLP/history/$APP")
 for pid in "${PIDS[@]}"; do wait "$pid"; done
 check "the live view answers meanwhile" test "$LIVE" = 200
-if [ -r "/proc/$SERVE_PID/status" ]; then
-    PEAK=$(awk '$1 == "VmHWM:" { print $2 }' "/proc/$SERVE_PID/status")
-else
-    PEAK=$(ab_rss_kb "$SERVE_PID")
-fi
-log "  serve's memory: ${PEAK:-?} KB"
-check "64 readers of large days: serve stays under 300 MB" test "${PEAK:-999999999}" -lt 300000
+small_memory() {
+    local peak
+    if [ -r "/proc/$SERVE_PID/status" ]; then
+        peak=$(awk '$1 == "VmHWM:" { print $2 }' "/proc/$SERVE_PID/status")
+    else
+        peak=$(ab_rss_kb "$SERVE_PID")
+    fi
+    log "  serve's memory: ${peak:-?} KB"
+    [ "${peak:-999999999}" -lt 300000 ]
+}
+check "64 readers of large days: serve stays under 300 MB" small_memory
 check "each got the whole answer, or 503 with Retry-After; both happened" python3 -I - "$T/many" <<'EOF'
 import json, pathlib, sys
 folder, got, refused = pathlib.Path(sys.argv[1]), 0, 0
@@ -658,6 +668,51 @@ print("  %d answered, %d refused" % (got, refused))
 assert got >= 2 and refused >= 1, (got, refused)
 EOF
 check "readable again afterwards" test "$(get_code "$URLP/alert/$APP?date=$EVDAY")" = 200
+curl -s --max-time 120 -o "$T/large.zip" "$URLP/logdownload/$APP?range=all"
+check "export ZIP of the large log: whole, with the images" python3 -I - "$T/large.zip" "$LOGDAY" "$THUMB" <<'EOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None
+assert sorted(z.namelist()) == sorted(["logs.txt", "thumbs/" + sys.argv[3], "images/cam/" + sys.argv[3]]), z.namelist()
+assert z.read("thumbs/" + sys.argv[3]) == b"thumbnail fixture"
+n = 0
+with z.open("logs.txt") as f:
+    for line in f:
+        assert line.startswith(("%s " % sys.argv[2]).encode()) and b" [app] wide %d " % n in line, line[:80]
+        n += 1
+assert n == 6000, n
+EOF
+EV=$(mcp_call get_events '{"app":"'$APP'","limit":3}')
+check "get_events takes the newest of 300,000" \
+    sh -c 'printf "%s\n" "$1" | grep -c "" | grep -qx 3 && printf "%s\n" "$1" | head -1 | grep -q "storm 299999 "' _ "$EV"
+mcp_call search_logs '{"app":"'$APP'","query":"wide","limit":100000}' > "$T/search"
+check "search_logs: newest first, an answer has at most 4 MB" \
+    sh -c 'head -1 "$1" | grep -q "wide 5999 " && tail -2 "$1" | grep -q "older lines left out" && test "$2" -lt 4300000' \
+    _ "$T/search" "$(ab_stat "$T/search" size)"
+H=$(mcp_call get_health_history '{"app":"'$APP'","entries":4}')
+check "get_health_history: evenly spaced, ending with the newest" jq -e --argjson last 2000 'length == 4 and .[0].seq == 1 and .[-1].seq == $last' <<<"$H"
+check "the ZIP and the MCP tools: serve stays under 300 MB" small_memory
+stop_serve
+
+# A reader at the limit, with two sessions, and another one.
+new_op hog --role viewer > "$T/hog.token"
+sign_in() {  # name, token file
+    jq -Rc '{token: .}' "$2" | curl -s --max-time 30 -o /dev/null -c "$T/$1.jar" \
+        -H 'Content-Type: application/json' --data-binary @- "$URLP/login"
+}
+new_op guest --role viewer > "$T/guest.token"
+start_serve
+sign_in hog1 "$T/hog.token"; sign_in hog2 "$T/hog.token"; sign_in guest "$T/guest.token"
+PIDS=()
+for i in $(seq 1 16); do
+    get_code -b "$T/hog$((i % 2 + 1)).jar" "$URLP/alert/$APP?date=$EVDAY" > "$T/many/hog$i" &
+    PIDS+=($!)
+done
+ab_wait_until 20 sh -c "grep -l 503 '$T'/many/hog* >/dev/null 2>&1"
+check "one reader asks for more than its share: 503" grep -lq 503 "$T"/many/hog*
+check "another reader gets its day meanwhile" test "$(get_code -b "$T/guest.jar" "$URLP/history/$APP?date=$HBDAY")" = 200
+for pid in "${PIDS[@]}"; do wait "$pid"; done
+check "the first reader gets days too, one after the other" grep -lq 200 "$T"/many/hog*
 stop_serve
 
 echo
