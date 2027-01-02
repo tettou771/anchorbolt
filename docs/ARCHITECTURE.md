@@ -1087,7 +1087,9 @@ past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
 7x). A row resent later into such a day goes to a plain `<name>.jsonl` beside
 it; the next hourly pass appends it to the `.lz4` as one more frame. Compressing
 takes a few MB of memory however large the day is, and disk space for the new
-`.lz4` beside the old file until it has replaced it. The
+`.lz4` beside the old file until it has replaced it. After a start of serve the
+live log view of an app begins with the last 500 stored lines of its newest log day,
+and with at most 8 MiB of them: fewer lines when they are very wide. The
 dashboard, the MCP tools and the export read both forms; for a backup or a
 manual look, `lz4cat heartbeat-<day>.jsonl.lz4` (plus the plain file, if any)
 gives the day.
