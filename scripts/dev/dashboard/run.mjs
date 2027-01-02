@@ -768,6 +768,13 @@ with open(sys.argv[1], 'a') as lock:
     return row.querySelector('.verb').textContent === "Clear today's log" && row.querySelector('.aname').textContent.endsWith(${JSON.stringify(APP3)}) &&
       row.textContent.includes('Deletes the log stored on this server for ' + ${app3}.log.day + '. This cannot be undone.');
   })()`), await ev(`document.getElementById('attnApprovals').textContent`));
+  check('clear by an AI client: the approval offers today\'s zip, for today only', await until(`(() => {
+    const a = document.querySelector('#attnApprovals .arow a'), waiting = apprList.find(x => x.action === 'clear-log');
+    return !!a && a.textContent === "Download today's log" && a.hasAttribute('download') && a.getClientRects().length > 0 &&
+      a.getAttribute('href') === ${JSON.stringify('/api/logdownload/' + APP3 + '?range=today')} &&
+      a.getAttribute('href') === document.getElementById('dCapDl').getAttribute('href') &&
+      !approvalRow({ ...waiting, args: { day: '2020-01-02' } }).row.querySelector('a') &&
+      !approvalRow({ ...waiting, status: 'denied' }).row.querySelector('a'); })()`));
   await sleep(700);
   await ev(`document.querySelector('#attnApprovals .go').click()`);
   const answer = await asked;
@@ -1170,6 +1177,11 @@ with open(sys.argv[1], 'a') as lock:
 
   await click('#dClose');
   await readOnlyRow('viewer', await aiCall());
+  fetch(URL + '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + aiToken },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'clear_today_log', arguments: { app: APP3 } } }) }).catch(() => {});
+  check('viewer: a waiting clear has no link and no button', await until(`!!${row} && ${row}.textContent.includes("Clear today's log")`) &&
+    await ev(`!document.querySelector('#attnApprovals a, #attnApprovals button')`));
+  await deny((await asAdmin('/api/approvals')).find((a) => a.action === 'clear-log' && a.status === 'pending').id);
 
   // The same sign-in page accepts an operator created beside the running server.
   await go(BOOT_URL + '/');

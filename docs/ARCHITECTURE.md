@@ -1036,7 +1036,8 @@ an app that is not at its cap. It cannot be undone.
   an app at its cap, and only there. It asks first: what will be deleted (the
   numbers of the `GET`), that this cannot be undone, and a link that downloads
   today's log (the `today` zip, with the day's images). Nothing is deleted
-  before **Delete**. An open live log starts over when today's log is cleared,
+  before **Delete**. The approval of an AI client's request has the same link, for
+  whoever can decide it. An open live log starts over when today's log is cleared,
   whoever did it.
 - The new day file starts with a server row (`cap.kind: "clear"`) that says who
   cleared and how much, and a `log-clear` event says the same. The event stays in

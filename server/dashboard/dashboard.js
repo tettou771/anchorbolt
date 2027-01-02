@@ -261,7 +261,18 @@ const REBOOT_NOTE = 'On Windows the reboot is forced: other programs are closed 
 const RESTART_NOTE = 'A restart during an update ends the update.';
 
 // One approval as a row (for keepRows): pending ones carry the buttons, decided ones say how it ended.
-function approvalSig(a) { return JSON.stringify([a.status, a.decidedBy || '', a.outcome || '', apprErr.get(a.id) || '']); }
+function approvalSig(a) {
+  return JSON.stringify([a.status, a.decidedBy || '', a.outcome || '', apprErr.get(a.id) || '', clearDownload(a)]);
+}
+// A waiting request to clear today's log: where to download that log first, or ''.
+// Only while the asked day is the server's today and has a log: the "today" zip
+// is the newest day's.
+function clearDownload(a) {
+  if (a.action !== 'clear-log' || a.status !== 'pending' || !canDecide()) return '';
+  const log = (lastApps.find(x => x.id === a.app) || {}).log || {};
+  return log.bytes > 0 && log.day === (a.args || {}).day ? todayZip(a.app) : '';
+}
+function todayZip(id) { return '/api/logdownload/' + encodeURIComponent(id) + '?range=today'; }
 function approvalRow(a) {
   const pending = a.status === 'pending';
   const row = el('div', 'arow ap');
@@ -279,6 +290,14 @@ function approvalRow(a) {
     const day = (a.args || {}).day;
     line.append(el('span', 'awhat', 'Deletes the log stored on this server' + (day ? ' for ' + day : '') +
                                     '. This cannot be undone.'));
+    const href = clearDownload(a);
+    if (href) {
+      const dl = el('a', 'btn sm', "Download today's log");
+      dl.href = href;
+      dl.download = '';
+      dl.title = 'a zip, with the images of today';
+      line.append(dl);
+    }
   }
   // The tool's arguments (operator+ only; a call's args over 16 KB come as their size).
   if (a.action === 'call' && a.args !== undefined) {
@@ -2195,7 +2214,7 @@ byId('dCapBtn').addEventListener('click', async () => {
   ask.day = r.day;
   byId('dCapWhat').textContent = fmtBytes(r.bytes) + ' (' + fmtLines(r.lines) + ') stored on ' + r.day +
     ' will be deleted from this server. This cannot be undone.';
-  byId('dCapDl').href = '/api/logdownload/' + encodeURIComponent(app.id) + '?range=today';
+  byId('dCapDl').href = todayZip(app.id);
   byId('dCapDlRow').hidden = !r.download;
   byId('dCapGo').disabled = false;
 });

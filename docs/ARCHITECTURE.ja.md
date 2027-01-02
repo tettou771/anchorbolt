@@ -329,7 +329,7 @@ anchorbolt-data/
 - 削除するのは今日の `log-<日>.jsonl` とライブの log だけです。過去の日、イベント、画像は残り、venue の log の file も残ります。venue の位置は変わらないので、削除した行は送り直されず、次の行から保存します。
 - `GET /api/log/<id>/clear`（operator）は何も変えずに、何が削除されるかを返します：`day`、`bytes`、`lines`、`download`（`/api/logdownload/<id>?range=today` に今日の log が入るなら true）。`day` を `POST` に入れて送ります。その間にサーバーの日付が変わっていたら、409 と `{"ok": false, "error": "day_changed", "day": <今日>}` を返し、何も削除しません。
 - `POST` は `ok`、`day`、`cleared`、`bytes`（その日の file の大きさ）、`lines`（その中の venue の行の数）を返します。今日の行が1つも無く、app が止まってもいなければ、`cleared` は false で何も変わりません。同時に2回 clear しても、2回目は何もしません。最初の行が入らずに止まった app は `lines` が 0 で、また保存を始めます。
-- ダッシュボードでは、上限に着いた app の詳細ビューにだけ、operator 以上に **Clear today's log** の button が出ます。押すと先に確認します：何が削除されるか（`GET` の数）、元に戻せない事、今日の log をダウンロードするリンク（`today` の zip。その日の画像も入ります）。**Delete** を押すまで何も削除しません。開いているライブの log は、今日の log が clear されると（誰が clear しても）そこから始め直します。
+- ダッシュボードでは、上限に着いた app の詳細ビューにだけ、operator 以上に **Clear today's log** の button が出ます。押すと先に確認します：何が削除されるか（`GET` の数）、元に戻せない事、今日の log をダウンロードするリンク（`today` の zip。その日の画像も入ります）。**Delete** を押すまで何も削除しません。AI クライアントの clear の承認にも、決定できる人には同じリンクが出ます。開いているライブの log は、今日の log が clear されると（誰が clear しても）そこから始め直します。
 - 新しい日の file は、誰がどれだけ clear したかを書いたサーバーの行（`cap.kind: "clear"`）から始まり、同じ内容の `log-clear` event も残ります。event は event の file に残り、バッジには数えず、通知はほかの event と同じです。
 - その間に届いた行は、clear の前に保存されて一緒に削除されるか、clear の後に保存されるかのどちらかです。`notStored` に数えた行は数えたままです。その日の枠をまた使い切った app はまた止まり、新しい marker の行が入ります。その日の2回目の alert はありません。
 - crash や電源断の後は、前の file か新しい file のどちらかが残ります。どちらでも venue の位置は残ります。
