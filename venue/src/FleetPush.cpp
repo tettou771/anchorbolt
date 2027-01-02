@@ -553,6 +553,16 @@ private:
                n.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") == string::npos;
     }
 
+    // Ordinary batches end at newlines; long lines can end at raw slab boundaries.
+    bool insideLine(VenueStore& store, const string& active, const LogPos& pos, const LogSpan& span) const {
+        if (pos.second == span.base || (pos.first != active && pos.second == span.end)) return false;
+        int64_t bytes = min(pos.second - span.base, kMaxBatchBytes);
+        int64_t start = pos.second - bytes, at = start;
+        string before = store.readLog(pos.first, at, bytes);
+        if (at != start || (int64_t)before.size() != bytes || before.empty()) return false;
+        return before.back() != '\n' && (bytes < kMaxBatchBytes || before.find('\n') != string::npos);
+    }
+
     // The server holds `pos` for this source, not what we sent as prev:
     // continue from there. If that spot no longer exists here (file pruned,
     // or shorter than pos), resend from the oldest file we still have that
@@ -563,8 +573,11 @@ private:
         const string& pf = pos.first;
         bool mine = ours(pf);
         string shown = mine ? pf : "a file that is not ours";
-        if (acceptedThisRun_ && acked_ && pos != *acked_) {
-            if (signs_.sign(pos > *acked_)) {
+        optional<LogSpan> span = mine ? store.logSpan(pf) : nullopt;
+        bool held = span && pos.second >= span->base && span->end >= pos.second;
+        bool midLine = held && insideLine(store, active, pos, *span);
+        if (acked_ && (midLine || (acceptedThisRun_ && pos != *acked_))) {
+            if (signs_.sign(midLine || pos > *acked_)) {
                 // A reset is always accepted, so this frozen batch cannot loop on Moved.
                 resetNext_ = saveNow_ = dirty_ = true;
                 if (!exchange(otherStartSaid_, true))
@@ -576,9 +589,8 @@ private:
         string was = file_ + ":" + to_string(offset_);
         inflight_.reset();
         maxLines_ = kMaxBatchLines;
-        optional<LogSpan> span = mine ? store.logSpan(pf) : nullopt;
         dirty_ = true;
-        if (span && pos.second >= span->base && span->end >= pos.second) {
+        if (held && !midLine) {
             file_ = pf;
             offset_ = pos.second;
             acked_ = pos;
@@ -586,7 +598,7 @@ private:
                      to_string(pos.second) + " (cursor was " + was + "); resuming from there");
             return;
         }
-        if (store.olderLogs()) {
+        if (store.olderLogs() && !midLine) {
             // A position outside this folder belongs to another start. Keep our
             // confirmed offset even when its file name sorts before that reply.
             if (acked_) { file_ = acked_->first; offset_ = acked_->second; }
@@ -934,6 +946,54 @@ bool logPositionSelftest(const fs::path& root) {
             string phrase = "[log] the fleet server's position for the " + src + " log is another start's (";
             auto first = events.find(phrase);
             check("one conflict event per source", first != string::npos && events.find(phrase, first + 1) == string::npos);
+        }
+
+        for (bool afterAcceptance : {true, false}) {
+            LogShipper s("app", "app-");
+            s.init({{"file", oldest}, {"offset", 6}, {"acked", {{"file", oldest}, {"end", 6}}}}, *store);
+            if (afterAcceptance) {
+                s.inflight_ = LogBatch{oldest, 6, 13, {"second"}};
+                s.accepted(*store);
+            }
+            s.inflight_ = LogBatch{oldest, s.offset_, s.offset_ + 6, {"pending"}};
+            auto own = s.cursorJson(); own["reset"] = true;
+            auto batch = frozen(s);
+            s.clearDirty();
+            s.moveTo(*store, active, {oldest, 9});
+            check(afterAcceptance ? "first mid-line below accepted keeps own cursor and frozen batch" :
+                                    "mid-line above saved cursor before acceptance keeps own cursor and frozen batch",
+                  s.cursorJson() == own && frozen(s) == batch && s.dirty() && s.takeSaveNow() && s.resetMode());
+            int64_t at = 0;
+            auto noted = store->readLog(store->activeLog("anchorbolt-"), at, 65536);
+            s.moveTo(*store, active, {oldest, 9});
+            at = 0;
+            check("repeated mid-line conflict adds no event", s.otherStartSaid_ &&
+                  store->readLog(store->activeLog("anchorbolt-"), at, 65536) == noted);
+        }
+        {
+            LogShipper s("app", "app-");
+            s.init({}, *store);
+            s.moveTo(*store, active, {oldest, 9});
+            check("mid-line without ack starts at base as reset", s.file_ == oldest && s.offset_ == 0 &&
+                  !s.acked_ && s.resetNext_ && s.takeSaveNow());
+        }
+        {
+            LogShipper s("app", "app-");
+            s.init(saved["app"], *store);
+            s.moveTo(*store, active, {oldest, 6});
+            check("line start still follows server", s.file_ == oldest && s.offset_ == 6 &&
+                  s.acked_ == LogPos(oldest, 6) && !s.resetNext_ && !s.resetMode());
+            const string edge = "app-2000-01-03.log";
+            fileutil::writeAtomic(folder / edge, "unfinished");
+            s.moveTo(*store, active, {edge, 10});
+            check("finished file's unterminated end still follows server", s.file_ == edge && s.offset_ == 10 &&
+                  s.acked_ == LogPos(edge, 10) && !s.resetNext_ && !s.resetMode());
+            fileutil::writeAtomic(folder / edge, "first\n" + string(LogShipper::kMaxBatchBytes + 20, 'x') + "\n");
+            int64_t slabEnd = 6 + LogShipper::kMaxBatchBytes;
+            s.moveTo(*store, active, {edge, slabEnd});
+            check("inside oversized line still follows server", s.file_ == edge && s.offset_ == slabEnd &&
+                  s.acked_ == LogPos(edge, slabEnd) && !s.resetNext_ && !s.resetMode());
+            fs::remove(folder / edge);
         }
 
         // Each case starts with its own sign history and confirmed position.
