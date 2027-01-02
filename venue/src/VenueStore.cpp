@@ -1304,26 +1304,22 @@ public:
     void acceptedId(const string& id, PushKind kind) override {
         if (idSaved_ != id && setLogFolderId(dir_, id)) idSaved_ = id;
         if (lastLogFolder_.empty()) return;
-        if (lastSentStale_[(int)kind]) {
-            readLastSent();
-            lastSentStale_[(int)kind] = false;
-        }
+        readLastSent();
         const char* key = kind == PushKind::Logs ? "logs" : "records";
-        const string self = records().id();
-        if (jsafe::str(lastSent_, key) == self) return;
         Json now = lastSent_;
-        now[key] = self;
+        if (severalSenders_) now["logs"] = now["records"] = kSeveralSenders;
+        else now[key] = records().id();
+        if (now == lastSent_) return;
         if (fileutil::writeAtomic(lastLogFolder_, dumpSafe(now) + "\n")) lastSent_ = std::move(now);
     }
 
-    void forgetLastSent() override { lastSentStale_[0] = lastSentStale_[1] = true; }
+    void severalSenders(bool value) override { severalSenders_ = value; }
 
     void preparePush(Json& saved) override {
         if (lastLogFolder_.empty()) return;
         // A folder is named by its spool's id: no path that JSON might not hold.
         const string self = records().id();
         readLastSent();
-        lastSentStale_[0] = lastSentStale_[1] = false;
         auto logs = jsafe::str(lastSent_, "logs"), recs = jsafe::str(lastSent_, "records");
         if (!recs.empty() && recs != self) records().resumeAfterAck(records().savedAcked());
         if (!logs.empty() && logs != self) {
@@ -1415,8 +1411,7 @@ private:
     const fs::path dir_, cursorPath_, lastLogFolder_;
     string idSaved_;
     Json lastSent_ = Json::object();   // The token's last accepted log and record spool ids.
-    // Re-read once per kind after a sign: another start can write between their first acceptances.
-    bool lastSentStale_[2] = {};
+    bool severalSenders_ = false;
     const int spoolKeepDays_;
     const int64_t spoolMaxBytes_;
     const string initialId_;

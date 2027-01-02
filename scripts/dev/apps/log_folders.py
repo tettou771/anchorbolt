@@ -286,8 +286,12 @@ def verify(case, exact, max_copies=1, only_owner=None):
         app_expected = collections.Counter(l for m in manifests if m['owner'] == owner for l in m['lines'])
         app_expected.update(r['text'] for r in old['log'] if r['src'] == 'app')
         app_actual = collections.Counter(r['text'] for r in actual['log'] if r['src'] == 'app')
-        require(app_expected and not (app_expected - app_actual) and app_actual.keys() == app_expected.keys(),
-                owner + ': app lines missing or foreign')
+        missing = app_expected - app_actual
+        foreign = {line: n for line, n in app_actual.items() if line not in app_expected}
+        require(app_expected and not missing and not foreign,
+                owner + ': app lines missing or foreign: missing %d [%s]; foreign %d [%s]' %
+                (sum(missing.values()), ', '.join(repr(line[:80]) for line in list(missing)[:3]),
+                 sum(foreign.values()), ', '.join(repr(line[:80]) for line in list(foreign)[:3])))
         if max_copies == 1:
             require(app_actual == app_expected, owner + ': duplicate app lines')
         sup_expected = collections.Counter(r['text'] for r in old['log'] if r['src'] == 'sup')
@@ -366,6 +370,8 @@ def verify(case, exact, max_copies=1, only_owner=None):
 def evidence(case):
     def emit(path):
         item = dict(file=os.path.relpath(path, case))
+        if path.name.startswith('last-log-folder-'):
+            item['file'] = str(Path(item['file']).with_name('last-log-folder-....json'))
         try:
             content = ([json.loads(line) for line in path.read_text().splitlines()]
                        if path.suffix == '.jsonl' else read(path))
@@ -374,6 +380,8 @@ def evidence(case):
             item['content'] = content
         except (OSError, ValueError, AttributeError) as error:
             item['error'] = str(error)
+            if path.name.startswith('last-log-folder-'):
+                item['error'] = item['error'].replace(path.name, 'last-log-folder-....json')
         print(json.dumps(item, sort_keys=True))
         return item.get('content')
 
@@ -395,7 +403,10 @@ def evidence(case):
             emit(folder / name)
         for pattern in ('rec-*.jsonl', 'take-*.json'):
             matching(folder / 'spool', pattern)
-    for pattern in ('apps/*/heartbeat-*.jsonl', 'apps/*/alert-*.jsonl'):
+    state = case / ('home/Library/Logs/anchorbolt' if sys.platform == 'darwin' else 'state/anchorbolt')
+    matching(state, 'last-log-folder-*.json')
+    for pattern in ('apps/*/heartbeat-*.jsonl', 'apps/*/alert-*.jsonl',
+                    'apps/*/log-*.jsonl', 'apps/*/recpos.json', 'apps/*/logpos.json'):
         matching(case / 'data', pattern)
 
 
@@ -503,6 +514,10 @@ def main(args):
         verify_webhooks(Path(args[0]), 3 if args[1:] == ['concurrent'] else 1)
     elif mode == 'concurrent-notices':
         concurrent_notices(Path(args[0]))
+    elif mode == 'several-senders':
+        paths = list(Path(args[0]).glob('last-log-folder-*.json'))
+        require(len(paths) == 1, 'expected one last log folder file')
+        require(read(paths[0]) == dict(logs='several', records='several'), 'last log folder still names a start')
     elif mode == 'equal-line-lengths':
         equal_line_lengths(list(map(Path, args)))
     elif mode == 'verify-suffix':

@@ -103,6 +103,8 @@ struct LogSpan {
 };
 
 enum class PushKind { Logs, Records };
+// Not a spool id: every returning sender must resume its own position.
+inline constexpr const char* kSeveralSenders = "several";
 
 class VenueStore {
 public:
@@ -154,8 +156,9 @@ public:
     virtual void preparePush(Json&) {}
     // The server took logs or records under this app id.
     virtual void acceptedId(const string&, PushKind) {}
-    // Another sender or a restore: persist each kind on its next acceptance.
-    virtual void forgetLastSent() {}
+    // On while another start sends with the same token: the next acceptance
+    // names neither, and then nothing is written until this changes.
+    virtual void severalSenders(bool) {}
 
     // The record spool (created on first use: only a venue with a server has one).
     virtual RecordStore& records() = 0;

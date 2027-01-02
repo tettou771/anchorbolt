@@ -580,6 +580,10 @@ by answering whoami. Only the first id confirmed in a run counts.
   was confirmed as confirmed, says so in a `note` event (once per run), and its log
   goes on at its own position with batches that are resets; this lasts while the signs
   go on, and a minute longer (2 minutes for the log). So nothing is sent over and over.
+  Meanwhile `last-log-folder-….json` names neither of them (`several`), so each of them
+  that comes back after both have stopped, or after a power cut, goes on above what it
+  has saved as confirmed. One that comes back while the other still sends finds its
+  records replaced anew, and sends again once.
   What remains: a few records are stored twice, and when both logs have the same length,
   log lines of up to about 15 seconds after the second start can be missing on the
   server. Some can be missing then, too, when no heartbeats go out for 2 minutes while
@@ -653,6 +657,10 @@ position, and the venue moves its cursor there and rebuilds the batch:
   older copy — so the missing lines are sent again;
 - forward, when the venue's cursor lagged (it is saved lazily, below) or was
   lost, so nothing is sent twice.
+
+A position in the middle of a line of the venue's file is not one of its own: another
+start with the same token sent it. The venue then goes on at its own position, with a
+batch that is a reset.
 
 If that position no longer exists on the venue (the file was pruned, or is
 shorter than the position), it resends from the start of the oldest file it
