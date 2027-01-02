@@ -639,16 +639,36 @@ function niceStep(range, target) {
 }
 
 function niceTimeStepSec(spanSec, target) {
-  for (const s of [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200])
+  for (const s of [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800])
     if (spanSec / target <= s) return s;
-  return 14400;
+  return 21600;
 }
 
-// Line graph with nice-number bounds, subtle grid (values + time), and a
-// hover crosshair showing the value/time under the cursor. opt.faint: a
-// second series drawn as a faint line; opt.guide: a value the range always
-// covers (from 0) and marks with a brighter line.
-function makeGraph(canvas, pts, times, color, opt = {}) {
+// A heartbeat's "at" is the server's wall clock without a zone. It is read and
+// written as if it were UTC, so the browser's own zone and its clock changes
+// never move a point or a label.
+function rowTime(at) { return Date.parse(String(at).slice(0, 19) + 'Z'); }
+function clockText(t, seconds) { return new Date(t).toISOString().slice(11, seconds ? 19 : 16); }
+
+// The time axis the graphs of these rows share: from the first row to the last.
+// Rows further apart than gap (three times the usual distance) are not joined.
+function timeAxis(rows) {
+  const times = rows.map(e => rowTime(e.at));
+  const known = times.filter(isFinite);
+  const t1 = known.length ? known[known.length - 1] : 0;
+  const t0 = known.length && known[0] < t1 ? known[0] : t1 - 60000;
+  const steps = known.slice(1).map((t, i) => t - known[i]).filter(d => d > 0).sort((a, b) => a - b);
+  return { times, t0, t1, gap: steps.length ? 3 * steps[steps.length >> 1] : Infinity };
+}
+
+// Line graph over time with nice-number bounds, subtle grid (values + time),
+// and a hover crosshair showing the value/time under the cursor. axis: what
+// timeAxis() gives, pts[i] belongs to axis.times[i]; the line breaks at a
+// missing value and over axis.gap, and a point with no neighbour is a dot.
+// opt.faint: a second series drawn as a faint line; opt.guide: a value the
+// range always covers (from 0) and marks with a brighter line; opt.zone: the
+// time zone of the labels, written at the start of the time axis.
+function makeGraph(canvas, pts, axis, color, opt = {}) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth, h = canvas.clientHeight;
   canvas.width = w * dpr; canvas.height = h * dpr;
@@ -666,16 +686,29 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
   const min = Math.floor(lo / step) * step;
   const max = Math.ceil(hi / step) * step;
 
-  const PADB = 13;                  // room for time labels
+  const PADB = 16;                  // room for the zone and time labels
   const PADT = 12;                  // room for the topmost value label
   const plotH = h - PADB;
-  const n = Math.max(pts.length - 1, 1);
   const PADL = 40;                  // the value labels' gutter
-  const X = i => PADL + i / n * (w - PADL - 4);
+  const { times, t0, t1, gap } = axis;
+  const plotW = Math.max(w - PADL - 4, 1);
+  const X = t => PADL + (t - t0) / (t1 - t0) * plotW;
   const Y = v => plotH - 3 - (v - min) / (max - min) * (plotH - 3 - PADT);
 
-  const hasTime = times.length > 1 && isFinite(times[0]) && times[times.length - 1] > times[0];
-  const t0 = hasTime ? times[0] : 0, t1 = hasTime ? times[times.length - 1] : 1;
+  // What to draw of a series: runs of points that belong together.
+  const has = (series, i) => series[i] != null && isFinite(series[i]) && isFinite(times[i]);
+  const runsOf = series => {
+    const runs = [];
+    let last = null;
+    series.forEach((p, i) => {
+      if (!has(series, i)) { last = null; return; }
+      if (last === null || times[i] - last > gap) runs.push([]);
+      runs[runs.length - 1].push([X(times[i]), Y(p)]);
+      last = times[i];
+    });
+    return runs;
+  };
+  const runs = runsOf(pts), faintRuns = runsOf(faint);
 
   function render(hoverI) {
     ctx.clearRect(0, 0, w, h);
@@ -691,21 +724,21 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
       ctx.textAlign = 'right'; ctx.fillText(fmtVal(v), PADL - 7, y + 3.5); ctx.textAlign = 'left';
     }
 
-    // vertical grid + time labels (on nice time steps)
-    if (hasTime) {
-      const ts = niceTimeStepSec((t1 - t0) / 1000, 3) * 1000;
-      for (let t = Math.ceil(t0 / ts) * ts; t <= t1; t += ts) {
-        const x = PADL + (t - t0) / (t1 - t0) * (w - PADL - 4);
-        ctx.strokeStyle = cssVar('--line');
-        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
-        const d = new Date(t);
-        const hh = String(d.getHours()).padStart(2, '0');
-        const mm = String(d.getMinutes()).padStart(2, '0');
-        const lbl = ts < 60000 ? hh + ':' + mm + ':' + String(d.getSeconds()).padStart(2, '0')
-                               : hh + ':' + mm;
-        ctx.fillStyle = cssVar('--subtle');
-        ctx.fillText(lbl, Math.min(x + 3, w - 40), h - 3);
-      }
+    // the zone, then vertical grid + time labels (on nice time steps)
+    ctx.fillStyle = cssVar('--subtle');
+    let free = opt.zone ? ctx.measureText(opt.zone).width + 8 : 0;   // labels never touch
+    if (opt.zone) ctx.fillText(opt.zone, 0, h - 3);
+    const ts = niceTimeStepSec((t1 - t0) / 1000, 3) * 1000;
+    for (let t = Math.ceil(t0 / ts) * ts; t <= t1; t += ts) {
+      const x = X(t);
+      ctx.strokeStyle = cssVar('--line');
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
+      const lbl = clockText(t, ts < 60000);
+      const tw = ctx.measureText(lbl).width;
+      const lx = Math.min(x + 3, w - tw - 2);
+      if (lx < free) continue;
+      ctx.fillText(lbl, lx, h - 3);
+      free = lx + tw + 6;
     }
 
     if (opt.guide != null) {
@@ -716,23 +749,21 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
 
     // the series (the faint one first, under the main line)
     const line = (series, width, alpha) => {
-      ctx.strokeStyle = color; ctx.lineWidth = width; ctx.globalAlpha = alpha;
-      ctx.beginPath();
-      let started = false;
-      series.forEach((p, i) => {
-        if (p == null || !isFinite(p)) { started = false; return; }
-        started ? ctx.lineTo(X(i), Y(p)) : ctx.moveTo(X(i), Y(p));
-        started = true;
-      });
-      ctx.stroke();
+      ctx.strokeStyle = ctx.fillStyle = color; ctx.lineWidth = width; ctx.globalAlpha = alpha;
+      for (const run of series) {
+        ctx.beginPath();
+        if (run.length === 1) { ctx.arc(run[0][0], run[0][1], width, 0, 2 * Math.PI); ctx.fill(); continue; }
+        run.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+        ctx.stroke();
+      }
       ctx.globalAlpha = 1;
     };
-    if (faint.length) line(faint, 1, 0.35);
-    line(pts, 1.5, 1);
+    line(faintRuns, 1, 0.35);
+    line(runs, 1.5, 1);
 
     // hover crosshair + readout
-    if (hoverI >= 0 && hoverI < pts.length && pts[hoverI] != null && isFinite(pts[hoverI])) {
-      const x = X(hoverI), y = Y(pts[hoverI]);
+    if (hoverI >= 0) {
+      const x = X(times[hoverI]), y = Y(pts[hoverI]);
       ctx.strokeStyle = cssVar('--frame');
       ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plotH); ctx.stroke();
       ctx.fillStyle = color;
@@ -740,12 +771,7 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
 
       let lbl = fmtVal(pts[hoverI]);
       if (faint[hoverI] != null && isFinite(faint[hoverI])) lbl += ' (' + fmtVal(faint[hoverI]) + ')';
-      if (hasTime && isFinite(times[hoverI])) {
-        const d = new Date(times[hoverI]);
-        lbl += '  ' + String(d.getHours()).padStart(2, '0') + ':'
-             + String(d.getMinutes()).padStart(2, '0') + ':'
-             + String(d.getSeconds()).padStart(2, '0');
-      }
+      lbl += '  ' + clockText(times[hoverI], true);
       ctx.font = '11px ' + cssVar('--mono');
       const tw = ctx.measureText(lbl).width;
       const lx = (x + 10 + tw + 6 > w) ? x - tw - 14 : x + 10;
@@ -760,10 +786,102 @@ function makeGraph(canvas, pts, times, color, opt = {}) {
 
   render(-1);
   canvas.onmousemove = e => {
-    const r = canvas.getBoundingClientRect();
-    render(Math.min(n, Math.max(0, Math.round((e.clientX - r.left - PADL) / (r.width - PADL - 4) * n))));
+    // The nearest point in time; none in the middle of a gap.
+    const t = t0 + (e.clientX - canvas.getBoundingClientRect().left - PADL) / plotW * (t1 - t0);
+    let best = -1;
+    pts.forEach((p, i) => {
+      if (has(pts, i) && (best < 0 || Math.abs(times[i] - t) < Math.abs(times[best] - t))) best = i;
+    });
+    const near = Math.max(gap, 8 / plotW * (t1 - t0));
+    render(best >= 0 && Math.abs(times[best] - t) <= near ? best : -1);
   };
   canvas.onmouseleave = () => render(-1);
+}
+
+// The graphs to draw for these heartbeats, each with one value per row (null =
+// none): fps, CPU, memory, then every custom value a row marks mode=graph, the
+// newest rows' first. Only what the rows hold counts, not what the app sends
+// now; a value no row has gets no graph. Rows from before 0.13.0 kept their
+// figures directly under health: they are counted in old and give no values.
+const MAX_CUSTOM_GRAPHS = 60;
+function graphsOf(rows) {
+  const part = (e, name) => (e.health || {})[name] || {};
+  const num = v => typeof v === 'number' ? v : null;
+  const mb = v => typeof v === 'number' ? v / 1048576 : null;
+  const valuesOf = e => {
+    const vs = (part(e, 'venue').custom || {}).values;
+    return Array.isArray(vs) ? vs.filter(x => x && typeof x.value === 'number') : [];
+  };
+  const thread = rows.map(e => num(part(e, 'venue').cpuThreadMaxPercent));
+  // The busiest thread is not measured on Windows venues: no faint line.
+  const hasThread = thread.some(p => p !== null);
+  const graphs = [
+    { label: 'fps', pts: rows.map(e => num(part(e, 'app').fps)) },
+    { label: 'CPU (%)', guide: 100, faint: thread,
+      title: 'CPU time used by this app. 100% is one busy core, so a multi-threaded app ' +
+             'can go above 100%.' + (hasThread ? ' The faint line is its busiest thread.' : ''),
+      pts: rows.map(e => num(part(e, 'venue').cpuPercent)) },
+    // Process RSS, optional private memory and machine-wide available memory.
+    // Sokol-tracked bytes stay in the JSONL for deep dives but aren't graphed.
+    { label: 'process MB', pts: rows.map(e => mb(part(e, 'app').rssBytes ?? part(e, 'app').memoryBytes)) },
+    { label: 'private MB', pts: rows.map(e => mb(part(e, 'app').privateBytes)) },
+    { label: 'machine free MB', pts: rows.map(e => mb((part(e, 'venue').machine || {}).memAvailBytes || null)) },
+  ];
+  const custom = new Map();   // name -> its points
+  const more = new Set();
+  for (let i = rows.length; i--;)
+    for (const v of valuesOf(rows[i]))
+      if (v.mode === 'graph' && !custom.has(v.name)) {
+        if (custom.size < MAX_CUSTOM_GRAPHS) custom.set(v.name, rows.map(() => null));
+        else more.add(v.name);
+      }
+  rows.forEach((e, i) => {
+    for (const v of valuesOf(e)) {
+      const pts = custom.get(v.name);
+      if (pts && pts[i] === null) pts[i] = v.value;
+    }
+  });
+  custom.forEach((pts, name) => graphs.push({ label: name, pts }));
+  const old = rows.filter(e => {
+    const h = e.health || {};
+    return h.app === undefined && h.venue === undefined && typeof h.fps === 'number';
+  }).length;
+  return { graphs: graphs.filter(g => g.pts.some(p => p !== null)), old, more: more.size };
+}
+
+// The server's zone for the day shown, asked once per app and day.
+let graphZone = { id: '', day: '', text: '' };
+let graphRows = [];
+
+async function askGraphZone(id, day) {
+  const zone = graphZone = { id, day, text: '' };
+  try { zone.text = (await (await fetch('/api/days/' + encodeURIComponent(id))).json()).zone || ''; } catch {}
+  if (zone.text && graphZone === zone && detailId === id) drawGraphs();
+}
+
+function drawGraphs() {
+  const cont = document.getElementById('dGraphs');
+  // Don't rebuild while the pointer is inspecting a graph — a rebuild would
+  // wipe the hover crosshair mid-read. Data resumes once the mouse leaves.
+  if (cont.matches(':hover')) return;
+  const { graphs, old, more } = graphsOf(graphRows);
+  const axis = timeAxis(graphRows);
+  const note = document.getElementById('dGraphNote');
+  note.textContent = [
+    old ? 'Heartbeats in the format from before 0.13.0 are not drawn.' : '',
+    more ? more + ' more custom values are not drawn.' : '',
+  ].filter(Boolean).join(' ');
+  note.hidden = !note.textContent;
+  cont.replaceChildren(...graphs.map(g => {
+    const box = el('div', 'graph');
+    if (g.title) box.title = g.title;
+    const label = el('div', 'glabel');
+    label.append(el('span', '', g.label), el('span', 'gval', fmtVal(g.pts.findLast(p => p !== null))));
+    box.append(label, document.createElement('canvas'));
+    return box;
+  }));
+  graphs.forEach((g, i) => makeGraph(cont.children[i].querySelector('canvas'), g.pts, axis, cssVar('--accent'),
+                                     { faint: g.faint, guide: g.guide, zone: graphZone.text }));
 }
 
 async function renderDetail() {
@@ -869,84 +987,16 @@ async function renderDetail() {
   await pollLog(app.id);
   await pollEvents(app.id);
 
-  // Graphs: fps + CPU (when reported) + memory + every mode=graph custom value
+  // Graphs: today's newest heartbeats (at most 1,200, an hour at one every 3 s)
   let hist = [];
   try {
     hist = await (await fetch('/api/history/' + encodeURIComponent(app.id))).json();
   } catch { return; }
-  if (detailId !== app.id) return;   // closed/switched while fetching
-
-  // Memory graphs: process RSS, optional private memory, and machine-wide
-  // available memory. Sokol-tracked bytes stay in the JSONL for deep dives
-  // but aren't graphed.
-  const graphs = [
-    { label: 'fps',        color: cssVar('--accent'), get: e => ((e.health || {}).app || {}).fps },
-  ];
-  // CPU only for apps that report it (TrussC builds with cpuSeconds): the
-  // process total, its busiest thread faint, a guide at one core. The
-  // history counts too: the first reply after a restart has no CPU value.
-  if (typeof v.cpuPercent === 'number' ||
-      hist.some(e => typeof ((e.health || {}).venue || {}).cpuPercent === 'number')) {
-    // The busiest thread is not measured on Windows venues: no faint line.
-    const hasThread = hist.some(e => typeof ((e.health || {}).venue || {}).cpuThreadMaxPercent === 'number');
-    graphs.push({ label: 'CPU (%)', color: cssVar('--accent'), guide: 100,
-      title: 'CPU time used by this app. 100% is one busy core, so a multi-threaded app ' +
-             'can go above 100%.' + (hasThread ? ' The faint line is its busiest thread.' : ''),
-      get: e => typeof ((e.health || {}).venue || {}).cpuPercent === 'number' ? ((e.health || {}).venue || {}).cpuPercent : null,
-      faint: e => typeof ((e.health || {}).venue || {}).cpuThreadMaxPercent === 'number' ? ((e.health || {}).venue || {}).cpuThreadMaxPercent : null });
-  }
-  graphs.push({ label: 'process MB', color: cssVar('--accent'),
-    get: e => e.health && e.health.app ? (e.health.app.rssBytes ?? e.health.app.memoryBytes) / 1048576 : null });
-  if (h.privateBytes != null) {
-    graphs.push({ label: 'private MB', color: cssVar('--accent'),
-      get: e => ((e.health || {}).app || {}).privateBytes != null ? e.health.app.privateBytes / 1048576 : null });
-  }
-  if (v.machine && v.machine.memAvailBytes) {
-    graphs.push({ label: 'machine free MB', color: cssVar('--accent'),
-      get: e => ((e.health || {}).venue || {}).machine ? e.health.venue.machine.memAvailBytes / 1048576 : null });
-  }
-
-  custom.filter(v => v.mode === 'graph').forEach(v => {
-    graphs.push({
-      label: v.name,
-      color: cssVar('--accent'),
-      get: e => {
-        const custom = ((e.health || {}).venue || {}).custom;
-        const vs = custom && custom.values;
-        if (!vs) return null;
-        const found = vs.find(x => x.name === v.name);
-        return found && typeof found.value === 'number' ? found.value : null;
-      },
-    });
-  });
-
-  // A value the app never sent has no graph.
-  for (let i = graphs.length; i--;)
-    if (!hist.some(e => { const p = graphs[i].get(e); return p != null && isFinite(p); })) graphs.splice(i, 1);
-
-  const times = hist.map(e => Date.parse(e.at));
-  const cont = document.getElementById('dGraphs');
-  // Don't rebuild while the pointer is inspecting a graph — a rebuild would
-  // wipe the hover crosshair mid-read. Data resumes once the mouse leaves.
-  if (cont.matches(':hover')) return;
-  cont.replaceChildren(...graphs.map(g => {
-    const el = document.createElement('div');
-    el.className = 'graph';
-    if (g.title) el.title = g.title;
-    const label = Object.assign(document.createElement('div'), { className: 'glabel' });
-    label.append(document.createElement('span'), Object.assign(document.createElement('span'), { className: 'gval' }));
-    el.append(label, document.createElement('canvas'));
-    el.querySelector('.glabel span').textContent = g.label;
-    return el;
-  }));
-  graphs.forEach((g, i) => {
-    const el = cont.children[i];
-    const pts = hist.map(g.get);
-    makeGraph(el.querySelector('canvas'), pts, times, g.color,
-              { faint: g.faint && hist.map(g.faint), guide: g.guide });
-    const last = [...pts].reverse().find(p => p != null && isFinite(p));
-    el.querySelector('.gval').textContent = last != null ? fmtVal(+last) : '-';
-  });
+  if (detailId !== app.id || !Array.isArray(hist)) return;   // closed/switched while fetching
+  graphRows = hist;
+  const day = hist.length ? String(hist[hist.length - 1].at).slice(0, 10) : '';
+  if (day && (graphZone.id !== app.id || graphZone.day !== day)) askGraphZone(app.id, day);
+  drawGraphs();
 }
 
 // ---- remote control (restart + tool console) ----
