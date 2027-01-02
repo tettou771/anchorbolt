@@ -1385,7 +1385,7 @@ up to the tool: RustDesk can write the `RustDesk.toml` of the user that runs
 `start`, the file with its ID, password and key pair, and creates it for a
 user that never ran RustDesk. `start` does not open that file.) A tool whose ID
 can't be read (or looks wrong) shows as "installed, ID unknown", without a
-link; the `remote desktop scan:` line on `start`'s console says why.
+link; the `remote desktop scan:` line on `start`'s console and in the app's log says why.
 
 Before you rely on it:
 

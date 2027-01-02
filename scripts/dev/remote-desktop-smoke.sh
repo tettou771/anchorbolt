@@ -301,6 +301,13 @@ scan_reason() {  # $1 = the current RustDesk failure reason
     grep 'remote desktop scan: ' "$S_LOG" | tail -1 | \
         grep -qF "RustDesk found, but its ID could not be read: $1;"
 }
+# The scan lines in the order they came, without what stands before each: start's console,
+# and the supervisor log as the server gives it to a viewer.
+scan_lines() { grep -o 'remote desktop scan: .*' "$S_LOG"; }
+server_scan_lines() {
+    curl -sf --max-time 5 -b "$JAR_VW" "$URL/api/log/smoke" | jq -r '.lines[].text' | grep -o 'remote desktop scan: .*'
+}
+server_has_scan_lines() { [ "$(server_scan_lines)" = "$(scan_lines)" ]; }
 scan_count() { grep -c '^rustdesk --get-id' "$RD_FAKE/calls.log"; }
 scanned_twice() { [ "$(scan_count)" -ge "$1" ]; }
 require_scans() {
@@ -509,8 +516,9 @@ check "a. at least three RustDesk scans" ab_wait_until 30 scanned_twice 3
 check "a. one unchanged scan summary, with all four tools" \
     eval '[ "$(grep -c "remote desktop scan: " "$S_LOG")" = 1 ] && grep -q "remote desktop scan: RustDesk found; AnyDesk found; TeamViewer found; Chrome Remote Desktop found$" "$S_LOG"'
 
-check "a. the scan summary is on the console only: not in the supervisor log, not on the server" \
-    eval 'grep -rqaF "supervisor started" "$DATA" && ! grep -rqaF "remote desktop scan: " "$T/venue-logs" "$DATA"'
+check "a. the scan summary is in the supervisor log on the server, once" ab_wait_until 30 server_has_scan_lines
+check "a. the scan summary is not an event" \
+    eval '! curl -sf --max-time 2 -b "$JAR_OP" "$URL/api/alert/smoke" | grep -qF "remote desktop scan: "'
 
 rd_visibility a 123456789
 
@@ -592,6 +600,9 @@ echo 987654321 > "$RD_FAKE/anydesk.id"
 check "c. AnyDesk ID restored after the change" wait_rd anydesk '.id == "987654321"'
 check "c. scan log contains no ID or long digit run" \
     eval '! grep -qE "123456789|987654321|1122334455|998877665|222333444|555666777|9{10}|7{10}" "$S_LOG"'
+
+check "c. every change of the scan summary is on the server, once each" \
+    eval '[ "$(scan_lines | wc -l)" -gt 5 ] && ab_wait_until 30 server_has_scan_lines'
 
 log "g. IDs stay in the panel"
 rd_visibility g 222333444

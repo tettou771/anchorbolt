@@ -949,13 +949,13 @@ venue のマシンに remote desktop の tool がすでに入っていれば、�
 
 TeamViewer の Windows / macOS の ID と、root 無しの `teamviewer info` は非公式の道です。読めなければ「入っているが ID は不明」になります。
 
-`start` は scan で分かった事を console に1行で出します。scan のたびではなく、内容が変わったときだけです：
+`start` は scan で分かった事を console と supervisor log に1行で出します。scan のたびではなく、内容が変わったときだけです：
 
 ```
 remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
 ```
 
-理由は command の exit status、`timed out`、`no output`、`no valid ID in its output`、`more output than expected`（16 KB を超えた）、`not executable by this user` などです。ID、tool の出力、path は書きません。出るのは console だけで（systemd の user unit が `start` を動かしているなら journal）、supervisor log には書かないので、server には送りません。ID が別の ID に変わっただけなら行は増えません（serve が event に残します。下の「ID が出る場所」）。答えの読み取りは `anchorbolt remote-desktop-selftest`（help には出ない）で確かめます。
+理由は command の exit status、`timed out`、`no output`、`no valid ID in its output`、`more output than expected`（16 KB を超えた）、`not executable by this user` などです。ID、alias、server の address、tool の出力、path は書きません。supervisor log と一緒に server にも送られ、そのアプリのログを読める人（viewer も）に見えます。ID が別の ID に変わっただけなら行は増えません（serve が event に残します。下の「ID が出る場所」）。答えの読み取りは `anchorbolt remote-desktop-selftest`（help には出ない）で確かめます。
 
 **しない事。** `start` 自身は tool の設定を変えません。tool 自身の command で ID と version を聞くだけで、`--get-id`、`--get-alias`、`--version`、`info` 以外の引数で tool を実行しない。聞かれた tool が自分の file に書くかどうかは tool の動作です：RustDesk の `--get-id` は、実行した user の `RustDesk.toml`（ID、salt、password、key pair の入った file）に書く事があり、RustDesk を使った事のない user（`start` だけを動かす専用の user など）ならその file を作ります。秘密の入った file（RustDesk の `RustDesk.toml`、AnyDesk の `service.conf` / `system.conf`、TeamViewer の `global.conf`、Chrome Remote Desktop の host の設定）を `start` が開く事はない。`RustDesk2.toml` からは上の2つの key だけを取り、他の行は捨てます。server は、これらの tool の password、key、token を受け取らず、持ちません。
 

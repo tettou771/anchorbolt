@@ -63,8 +63,9 @@ private:
                 if (stop_) break;
                 string summary = rdesk::scanSummary(findings);
                 if (summary != lastSummary) {
-                    // No ID, no tool output and no path in the line.
+                    // No ID, no tool output and no path in the line: viewers can read the log.
                     logNotice("anchorbolt") << summary;
+                    eventLog(summary, false);
                     lastSummary = summary;
                 }
                 lock_guard<mutex> lock(m_);

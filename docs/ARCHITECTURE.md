@@ -3024,8 +3024,8 @@ The TeamViewer ID on Windows and macOS and `teamviewer info` without root are
 unofficial paths; when they give nothing the tool shows as installed with the
 ID unknown.
 
-`start` says on its console what the scan found, one line whenever that changes
-(not every scan):
+`start` says on its console and in the supervisor log what the scan found, one line
+whenever that changes (not every scan):
 
 ```
 remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but its ID could not be read: exit status 1; Chrome Remote Desktop found
@@ -3033,9 +3033,9 @@ remote desktop scan: RustDesk found; AnyDesk not found; TeamViewer found, but it
 
 The reason is the command's exit status, `timed out`, `no output`, `no valid ID
 in its output`, `more output than expected` (past the 16 KB), `not executable
-by this user` or the like; the line never has an ID, a tool's output or a path.
-It is on the console only (the journal when the systemd user unit runs
-`start`), not in the supervisor log, so it is not sent to the server. An ID
+by this user` or the like; the line never has an ID, an alias, a server address,
+a tool's output or a path. With the supervisor log it goes to the server, where
+everyone who may read the app's log sees it, viewers too. An ID
 that changes to another one is not a new line (serve records that as an event,
 below). `anchorbolt remote-desktop-selftest` (not in the help) checks how the
 answers are read.
