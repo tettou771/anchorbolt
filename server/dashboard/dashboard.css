@@ -304,7 +304,7 @@
   .graph .gval { position: absolute; top: -9px; right: 10px; background: var(--lift); padding: 0 8px; font: 600 13px/18px var(--mono);
                  color: var(--text); font-variant-numeric: tabular-nums; }
   .graph[title] .glabel > span:first-child { cursor: help; }
-  .graph canvas { width: 100%; height: 84px; display: block; }
+  .graph canvas { width: 100%; height: 87px; display: block; }
   #dImages { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
   #dImages:empty { display: none; }
   #dImages figure { margin: 0; border: 1px solid var(--line2); }
