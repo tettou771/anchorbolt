@@ -98,7 +98,8 @@ its whole path, as it does without `-p`. In earlier versions, on Linux and macOS
 directory of its own (an app found by the name in the build cache, or as the only `.app` in
 `bin`). It is not used any more: a venue whose start command or hand-written autostart entry has
 `-p .` is then offline until it is paired again. The old directory stays on disk with its token,
-which is valid until that app id is paired again.
+which is valid until that app id is paired again or its token is revoked on the server; pairing
+the venue under a different app id leaves the old token valid.
 
 When `-p` names another folder, an `anchorbolt.json` in the current directory is not read;
 `--config` is the way to use it. The line
