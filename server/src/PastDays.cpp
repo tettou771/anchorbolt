@@ -1,10 +1,11 @@
 #include "PastDays.h"
 #include "ServeInternal.h"
+#include "common/JsonSafe.h"
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <set>
-#include <sstream>
 
 using namespace std;
 using tc::Json;
@@ -59,88 +60,150 @@ Listing list(const fs::path& appDir, size_t maxDays) {
     return out;
 }
 
-Events events(const string& text, size_t maxRows, size_t maxBytes) {
-    struct Event {
-        string at;
-        Json row;
-        bool note = false, keep = false;
-    };
-    vector<Event> day;
-    istringstream in(text);
-    string line;
-    while (getline(in, line)) {
-        Json j = jsafe::parse(line, jsafe::kMaxStoredNesting);
-        if (!j.is_object()) continue;
-        string at = jsafe::str(j, "at"), ev = jsafe::str(j, "event", "alert"), origin = jsafe::str(j, "origin");
-        Json row = {{"at", at}, {"event", ev}, {"text", jsafe::str(j, "text")}};
-        if (!origin.empty()) row["origin"] = origin;
-        day.push_back({std::move(at), std::move(row), ev == "note"});
+namespace {
+// The newest rows within a number of rows and bytes, whatever order they are
+// added in: at every moment what choosing from all rows so far would keep.
+class Newest {
+public:
+    using Key = pair<string, uint64_t>;   // time, then order of arrival
+    Newest(size_t maxRows, size_t maxBytes) : maxRows_(maxRows), maxBytes_(maxBytes) {}
+    // Whether a row at this key can still be one of them.
+    bool wants(const Key& key) {
+        if (left_ && key < newestLeft_) return false;
+        if (rows.size() < maxRows_ || (!rows.empty() && rows.begin()->first < key)) return true;
+        leave(key);
+        return false;
     }
-    // Stored in the order of arrival: a resent backlog comes after newer ones.
-    stable_sort(day.begin(), day.end(), [](const Event& a, const Event& b) { return a.at < b.at; });
-    size_t rows = 0, bytes = 0;
-    for (bool note : {false, true}) {
-        bool full = false;
-        for (auto it = day.rbegin(); it != day.rend(); ++it) {
-            if (it->note != note) continue;
-            size_t size = serveimpl::dumpSafeS(it->row).size() + 1;
-            if (size > maxBytes) continue;   // too large on its own: only this one is left out
-            full = rows == maxRows || size > maxBytes - bytes;
-            if (full) break;
-            it->keep = true;
-            ++rows;
-            bytes += size;
+    void add(Key key, string row) {
+        if (row.size() + 1 > maxBytes_) return;   // too large on its own: only this one is left out
+        bytes += row.size() + 1;
+        rows.emplace(std::move(key), std::move(row));
+        trim(maxRows_, maxBytes_);
+    }
+    void trim(size_t maxRows, size_t maxBytes) {
+        while (rows.size() > maxRows || bytes > maxBytes) {
+            leave(rows.begin()->first);
+            bytes -= rows.begin()->second.size() + 1;
+            rows.erase(rows.begin());
         }
-        if (full) break;   // no older or less important event takes the room left
     }
+    bool left() const { return left_; }
+    map<Key, string> rows;
+    size_t bytes = 0;
+
+private:
+    // Nothing older than a row that did not fit is kept: no gaps.
+    void leave(const Key& key) {
+        if (!left_ || newestLeft_ < key) newestLeft_ = key;
+        left_ = true;
+    }
+    size_t maxRows_, maxBytes_;
+    Key newestLeft_;
+    bool left_ = false;
+};
+}  // namespace
+
+Events events(const EachLine& lines, size_t maxRows, size_t maxBytes) {
+    Newest notes(maxRows, maxBytes), others(maxRows, maxBytes);
     Events out;
-    out.total = day.size();
-    for (auto& e : day)
-        if (e.keep) out.rows.push_back(std::move(e.row));
+    lines([&](string_view line) {
+        Json j = jsafe::parse(line, jsafe::kMaxStoredNesting);
+        if (!j.is_object()) return;
+        // The order of arrival is not the order of time: a resent backlog
+        // comes after newer events.
+        Newest::Key key{jsafe::str(j, "at"), out.total++};
+        string ev = jsafe::str(j, "event", "alert");
+        auto& kind = ev == "note" ? notes : others;
+        if (!kind.wants(key)) return;
+        Json row = {{"at", key.first}, {"event", ev}, {"text", jsafe::str(j, "text")}};
+        if (string origin = jsafe::str(j, "origin"); !origin.empty()) row["origin"] = origin;
+        kind.add(std::move(key), serveimpl::dumpSafeS(row));
+    });
+    // Notes get the room the others leave.
+    if (others.left()) notes.trim(0, 0);
+    else notes.trim(maxRows - others.rows.size(), maxBytes - others.bytes);
+    others.rows.merge(notes.rows);
+    for (auto& [key, row] : others.rows) out.rows.push_back(std::move(row));
     return out;
 }
 
-string history(const string& text, size_t maxRows, size_t maxBytes) {
-    // Views into `text`: a day is tens of MB, so it is not copied again.
-    struct Row { string_view at, line; };
-    vector<Row> day;
-    for (size_t p = 0; p < text.size();) {
-        size_t end = text.find('\n', p);
-        if (end == string::npos) end = text.size();
-        string_view line(text.data() + p, end - p);
-        p = end + 1;
-        if (line.empty()) continue;
-        size_t at = line.find("\"at\":\"");   // ISO local time sorts as text
-        day.push_back({at == string_view::npos ? string_view() : line.substr(at + 6, 19), line});
-    }
-    stable_sort(day.begin(), day.end(), [](const Row& a, const Row& b) { return a.at < b.at; });
-    vector<size_t> pick;
-    size_t bytes = 0;
+string history(const EachLine& lines, size_t maxRows, size_t maxBytes) {
+    // A row's place in time order, from the number of rows in each second of
+    // the day: rows of one second stay as stored, rows without a time come first.
+    constexpr size_t kSeconds = 86400 + 1;
+    auto second = [](string_view line) -> size_t {
+        size_t at = line.find("\"at\":\"");
+        if (at == string_view::npos) return 0;
+        string_view t = line.substr(at + 6, 19);   // YYYY-MM-DDTHH:MM:SS
+        if (t.size() != 19 || t[13] != ':' || t[16] != ':') return 0;
+        auto two = [&](size_t i) {
+            unsigned a = (unsigned char)t[i] - '0', b = (unsigned char)t[i + 1] - '0';
+            return a > 9 || b > 9 ? 100u : a * 10 + b;
+        };
+        unsigned h = two(11), m = two(14), s = two(17);
+        return h > 23 || m > 59 || s > 59 ? 0 : 1 + h * 3600 + m * 60 + s;
+    };
+    vector<size_t> count(kSeconds), first(kSeconds), seen;
+    lines([&](string_view line) { ++count[second(line)]; });
+    size_t total = 0;
+    for (size_t i = 0; i < kSeconds; ++i) { first[i] = total; total += count[i]; }
+    if (total == 0) return "[]";
     for (size_t rows = maxRows;;) {
-        size_t step = day.size() <= rows ? 1
-                    : rows < 2 ? day.size()
-                    : (day.size() + rows - 2) / (rows - 1);   // room for the last row
-        pick.clear();
-        for (size_t i = 0; i < day.size(); i += step) pick.push_back(i);
-        if (!day.empty() && pick.back() != day.size() - 1) {
-            if (rows < 2) pick.clear();
-            pick.push_back(day.size() - 1);
+        size_t step = total <= rows ? 1
+                    : rows < 2 ? 0                      // the last row only
+                    : (total + rows - 2) / (rows - 1);   // room for the last row
+        size_t even = step ? (total - 1) / step + 1 : 0;
+        bool lastToo = !step || (total - 1) % step != 0;
+        vector<string> pick(even + lastToo);
+        size_t bytes = 2;
+        seen.assign(kSeconds, 0);
+        lines([&](string_view line) {
+            size_t s = second(line);
+            if (seen[s] == count[s]) return;   // added since the count
+            size_t at = first[s] + seen[s]++;
+            size_t slot = step && at % step == 0 ? at / step : at == total - 1 ? pick.size() - 1 : pick.size();
+            if (slot == pick.size()) return;
+            bytes += line.size() + 1;
+            if (bytes <= maxBytes || pick.size() == 1) pick[slot] = line;
+        });
+        if (bytes > maxBytes && pick.size() > 1) {
+            // Fewer rows, by how much these are over (at least one fewer).
+            rows = min(pick.size() - 1, (size_t)((double)pick.size() * (double)maxBytes / (double)bytes));
+            continue;
         }
-        bytes = 2;
-        for (size_t i : pick) bytes += day[i].line.size() + 1;
-        if (bytes <= maxBytes || pick.size() <= 1) break;
-        // Fewer rows, by how much these are over (at least one fewer).
-        rows = min(pick.size() - 1, (size_t)((double)pick.size() * (double)maxBytes / (double)bytes));
+        pick.erase(remove(pick.begin(), pick.end(), string()), pick.end());   // gone since the count
+        return jsonArray(pick);
     }
-    string out;
-    out.reserve(bytes);
-    out += '[';
-    for (size_t i : pick) {
-        if (out.size() > 1) out += ',';
-        out += day[i].line;
+}
+
+void LogTail::add(string row, size_t maxRows, size_t maxBytes) {
+    bytes += row.size() + 1;
+    rows.push_back(std::move(row));
+    while (rows.size() > maxRows || (bytes > maxBytes && rows.size() > 1)) {
+        bytes -= rows.front().size() + 1;
+        rows.pop_front();
+        truncated = true;
     }
-    out += ']';
-    return out;
+}
+
+shared_ptr<void> Gate::enter() {
+    unique_lock<mutex> lock(mutex_);
+    if (running_ >= maxRunning_ || !waiting_.empty()) {
+        if (waiting_.size() >= maxWaiting_) return nullptr;
+        uint64_t me = next_++;
+        waiting_.push_back(me);
+        bool mine = turn_.wait_until(lock, chrono::steady_clock::now() + wait_,
+                                     [&] { return running_ < maxRunning_ && waiting_.front() == me; });
+        waiting_.erase(find(waiting_.begin(), waiting_.end(), me));
+        turn_.notify_all();   // the next in line may be free to go
+        if (!mine) return nullptr;
+    }
+    ++running_;
+    return shared_ptr<void>(this, [this](void*) {
+        lock_guard<mutex> lock(mutex_);
+        --running_;
+        turn_.notify_all();
+    });
 }
 
 }  // namespace pastday

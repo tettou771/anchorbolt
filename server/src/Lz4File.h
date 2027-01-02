@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <string_view>
 
 // Old daily JSONL files on the fleet server are stored as `<name>.jsonl.lz4`:
 // the standard LZ4 frame format (readable with `lz4cat`), written by hand
@@ -12,7 +14,7 @@
 // arrived for that day after it was compressed (a venue resending a backlog).
 // The next retention pass folds them into the `.lz4` as one more frame
 // (concatenated frames are a valid LZ4 stream). Readers use readDay(), which
-// returns both parts as one text.
+// returns both parts as one text, or eachLine().
 
 namespace lz4file {
 
@@ -31,6 +33,12 @@ bool decode(const std::string& in, std::string& out, std::size_t* lastFrameAt = 
 // (if any). `plain` is the `.jsonl` path. Safe against a concurrent packDay()
 // without holding its lock (see Lz4File.cpp).
 std::string readDay(const std::filesystem::path& plain);
+
+// The same text line by line, without the empty lines, holding a few
+// blocks (4 MB) at most however large the day is. A line over kMaxLine, which
+// is more than serve takes in one request, is left out.
+constexpr std::size_t kMaxLine = 16 * 1024 * 1024;
+void eachLine(const std::filesystem::path& plain, const std::function<void(std::string_view)>& line);
 
 // True if the day has any stored content (plain or packed).
 bool dayExists(const std::filesystem::path& plain);
