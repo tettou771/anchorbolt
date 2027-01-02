@@ -8,9 +8,10 @@
 # figures (the process's rssBytes, the machine's memAvailBytes) unless
 # --no-memory is given. --monitor-only advertises
 # refused commands while keeping images available. --remote-desktop reports
-# four installed tools. Runs until killed.
+# four installed tools. --logs <file> sends log lines all the time, first (and
+# again whenever <file> appears; it is removed) 1.2 MB of them. Runs until killed.
 #
-#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version> [--no-cpu] [--no-memory] [--monitor-only] [--remote-desktop]
+#   fake-venue.py <server url> <app id> <agent token> <AnchorBolt version> [--no-cpu] [--no-memory] [--monitor-only] [--remote-desktop] [--logs <file>]
 import base64
 import json
 import math
@@ -28,6 +29,7 @@ CPU = "--no-cpu" not in sys.argv[5:]
 MEMORY = "--no-memory" not in sys.argv[5:]
 MONITOR_ONLY = "--monitor-only" in sys.argv[5:]
 REMOTE_DESKTOP = "--remote-desktop" in sys.argv[5:]
+FLOOD_FILE = sys.argv[sys.argv.index("--logs") + 1] if "--logs" in sys.argv[5:] else None
 PROTO = proto_fields()
 FRAMES = "application/vnd.anchorbolt.frames"
 # A 64x36 JPEG, one colour.
@@ -51,7 +53,7 @@ def post(path, body, ctype):
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             body = r.read()
-            return json.loads(body) if path == "/control" else None
+            return json.loads(body) if path in ("/control", "/log") else None
     except Exception as e:  # the server may be stopping; keep going
         print("fake-venue: %s: %s" % (path, e), file=sys.stderr, flush=True)
 
@@ -60,8 +62,26 @@ def ms():
     return int(time.time() * 1000)
 
 
+log_pos = None
+log_no = 0
+
+
+def send_log(count, size):
+    """One batch of lines, continuing the last confirmed position."""
+    global log_pos, log_no
+    lines = [("line %d " % (log_no + i)).ljust(size, "x") for i in range(count)]
+    end = (log_pos["end"] if log_pos else 0) + sum(len(t) + 1 for t in lines)
+    reply = post("/log", json.dumps({**PROTO, "version": VER, "src": "app", "file": "venue.log",
+                                     "end": end, "lines": lines, "prev": log_pos}).encode(), "application/json")
+    if reply and reply.get("ok"):
+        log_pos = {"file": "venue.log", "end": end}
+        log_no += count
+
+
 seq = 0
 frame_no = 0
+next_log = 0.0
+flood = FLOOD_FILE is not None
 next_records = 0.0
 next_control = 0.0
 acks = []
@@ -85,6 +105,16 @@ while True:
                     result = {"id": cid, "ok": True, "result": {"done": True}}
                 results.append(result)
         next_control = now + 0.5
+    if FLOOD_FILE and os.path.exists(FLOOD_FILE):
+        os.remove(FLOOD_FILE)
+        flood = True
+    if flood:
+        flood = False
+        for _ in range(4):
+            send_log(500, 600)
+    if FLOOD_FILE and now >= next_log:
+        send_log(2, 30)
+        next_log = now + 1
     if now >= next_records:
         # A heartbeat, a thumbnail and a status image: two thumbnails a
         # second apart give the detail view its time slider.

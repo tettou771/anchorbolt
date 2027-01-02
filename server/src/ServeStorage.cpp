@@ -609,15 +609,19 @@ time_t nextLocalMidnight(time_t wall) {
 }
 }
 
-// When today's log ends, for a text: "00:00 JST". The zone is the one in force
-// at that midnight; Windows' zone names are long and localized, so no name there.
-string logDayEndText(int64_t now) {
-    int64_t midnight = (int64_t)nextLocalMidnight((time_t)(now / 1000)) * 1000;
+// The time zone in force at that moment, for a text: "JST". Windows' zone names
+// are long and localized, so no name there.
+static string zoneTextAt(int64_t ms) {
     string abbreviation;
 #ifndef _WIN32
-    abbreviation = localStampMs(midnight, "%Z");
+    abbreviation = localStampMs(ms, "%Z");
 #endif
-    return "00:00 " + logcap::zoneText(abbreviation, localStampMs(midnight, "%z"));
+    return logcap::zoneText(abbreviation, localStampMs(ms, "%z"));
+}
+
+// When today's log ends, for a text: "00:00 JST".
+string logDayEndText(int64_t now) {
+    return "00:00 " + zoneTextAt((int64_t)nextLocalMidnight((time_t)(now / 1000)) * 1000);
 }
 
 // Describe today's cap from the app snapshot without touching disk.
@@ -629,8 +633,12 @@ Json logCapJson(const AppState& st, chrono::system_clock::time_point now) {
     bool closed = current && logcap::full(day, g_maxLogBytesPerDay);
     Json j = {{"day", date}, {"bytes", view.date == date ? view.bytes : 0},
               {"limitBytes", g_maxLogBytesPerDay}, {"full", closed},
-              {"resetsAt", (int64_t)nextLocalMidnight(chrono::system_clock::to_time_t(now))}};
-    if (closed) j["since"] = day.since;
+              {"resetsAt", (int64_t)nextLocalMidnight(chrono::system_clock::to_time_t(now))},
+              {"resetsText", logDayEndText((int64_t)chrono::system_clock::to_time_t(now) * 1000)}};
+    if (closed) {
+        j["since"] = day.since;
+        j["sinceText"] = localStampMs(day.since * 1000, "%H:%M") + " " + zoneTextAt(day.since * 1000);
+    }
     if (current) {
         Json dropped = logcap::notStored(day);
         if (!dropped.is_null()) { dropped.erase("limitBytes"); j["notStored"] = std::move(dropped); }
