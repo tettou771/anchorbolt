@@ -43,18 +43,24 @@ static bool earlyArgument(const vector<string>& args, const vector<string>& name
 }
 
 bool configArgument(const vector<string>& args, fs::path& path) { return earlyArgument(args, {"--config"}, path); }
-bool pathArgument(const vector<string>& args, fs::path& path) { return earlyArgument(args, {"-p", "--path"}, path); }
+// "-p ." is the same as no -p.
+bool pathArgument(const vector<string>& args, fs::path& path) {
+    if (!earlyArgument(args, {"-p", "--path"}, path)) return false;
+    if (isCurrentFolder(path)) path.clear();
+    return true;
+}
 
 bool parseArgs(const vector<string>& args, StartOptions& opt) {
     fs::path config;
     if (!configArgument(args, config)) return false;
     int configs = 0;
+    const string configured = opt.runPath;   // the config's "app", which counts without -p
     for (size_t i = 0; i < args.size(); ++i) {
         const string& a = args[i];
         const auto known = startFlags().find(a);
         auto next = [&](const char* flag) -> optional<string> {
             if (!known->second || i + 1 >= args.size()) {
-                cerr << "anchorbolt agent: " << flag << " needs a value" << endl;
+                cerr << "anchorbolt start: " << flag << " needs a value" << endl;
                 return nullopt;
             }
             return args[++i];
@@ -112,7 +118,12 @@ bool parseArgs(const vector<string>& args, StartOptions& opt) {
             ++i; // Loaded in the pre-pass; report a repeated option only here.
             if (++configs == 2) configWarning(opt, "--config is given twice; the last one counts");
         }
-        else if (a == "-p" || a == "--path") { auto v = next("-p"); if (!v) return false; opt.runPath = *v; opt.runPathSet = true; }
+        else if (a == "-p" || a == "--path") {
+            auto v = next(a.c_str());
+            if (!v) return false;
+            opt.runPathSet = !isCurrentFolder(*v);   // "-p ." is the same as no -p
+            opt.runPath = opt.runPathSet ? *v : configured;
+        }
         else if (a == "--") {
             // Everything after -- goes to the app verbatim.
             opt.appArgs.assign(args.begin() + i + 1, args.end());
@@ -264,8 +275,21 @@ fs::path configAppInFolder(const StartOptions& opt) {
     return folder / opt.configApp;
 }
 
-// "-p ." (also "./"). Such a path has no folder name to find an app by, and keeps its "."
-// in the spelling of an app found another way.
+fs::path findApp(const fs::path& given, const StartOptions& opt,
+                 const function<fs::path(const fs::path&)>& resolve, bool* fromConfig) {
+    fs::path found = resolve(given);
+    if (!found.empty()) return found;
+    const fs::path trimmed = withoutTrailingSeparator(given);
+    if (trimmed.string() != given.string()) found = resolve(trimmed);
+    if (!found.empty()) return found;
+    const fs::path app = configAppInFolder(opt);
+    if (!app.empty()) found = resolve(app);
+    if (fromConfig) *fromConfig = !found.empty();
+    return found;
+}
+
+// "-p ." (also "./"), which counts as no -p: an app found with the "." in its path would get
+// a state folder of its own.
 bool isCurrentFolder(const fs::path& path) {
     return !path.empty() && all_of(path.begin(), path.end(),
         [](const fs::path& part) { return part.empty() || part == "."; });
@@ -560,25 +584,27 @@ void printConfigTemplate() { cout << configTemplate(); }
 using namespace startimpl;
 
 fs::path startResolveApp(const fs::path& input, vector<string>& tried) {
-    fs::path found = resolveApp(input, tried);
-    if (!found.empty()) return found;
-    const fs::path trimmed = withoutTrailingSeparator(input);
-    if (trimmed.string() != input.string()) found = resolveApp(trimmed, tried);
-    if (!found.empty()) return found;
-    const auto choice = findConfig(input);
-    if (choice.found) {
-        string text;
-        if (!readConfigFile(choice.file, text).empty()) return {};
-        const auto config = parseConfig(text);
-        if (!config.error.empty()) return {};
-        StartOptions opt;
-        opt.runPath = input.string();
-        opt.runPathSet = true;
-        opt.configPath = choice.file.string();
-        opt.configApp = jsafe::str(config.json, "app");
-        if (const fs::path app = configAppInFolder(opt); !app.empty()) return resolveApp(app, tried);
+    auto resolve = [&](const fs::path& path) { return resolveApp(path, tried); };
+    fs::path given = isCurrentFolder(input) ? fs::path() : input;
+    StartOptions opt;
+    opt.runPathSet = !given.empty();
+    if (opt.runPathSet) {
+        opt.runPath = given.string();
+        // The config counts only for a folder without an app of its own.
+        if (fs::path found = findApp(given, opt, resolve); !found.empty()) return found;
     }
-    return isCurrentFolder(input) ? resolveApp({}, tried) : fs::path();
+    string text;
+    if (const auto choice = findConfig(given); choice.found && readConfigFile(choice.file, text).empty()) {
+        const auto config = parseConfig(text);
+        if (config.error.empty() && config.json.contains("app") && config.json["app"].is_string()) {
+            opt.configPath = choice.file.string();
+            opt.configApp = config.json["app"].get<string>();
+            if (!opt.runPathSet) given = choice.file.parent_path() / opt.configApp;   // as applyConfig
+        }
+    }
+    if (!opt.runPathSet) return findApp(given, opt, resolve);
+    const fs::path app = configAppInFolder(opt);
+    return app.empty() ? app : resolve(app);
 }
 
 fs::path withoutTrailingSeparator(fs::path path) {

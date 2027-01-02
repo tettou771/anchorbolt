@@ -384,6 +384,11 @@ bool loadConfig(const fs::path& path, StartOptions& opt);
 bool loadStartConfig(const vector<string>& args, StartOptions& opt);
 fs::path configAppInFolder(const StartOptions& opt);
 bool isCurrentFolder(const fs::path& path);
+// The app of `start` and of the commands that find it as start does: the path as spelled (the
+// spelling names the state folder), then without the separator at its end, then the config's
+// "app" for a -p folder without an app of its own.
+fs::path findApp(const fs::path& given, const StartOptions& opt,
+                 const function<fs::path(const fs::path&)>& resolve, bool* fromConfig = nullptr);
 string installFolderName(const fs::path& runPath);
 fs::path pairTokenFile(const fs::path& runPath);
 

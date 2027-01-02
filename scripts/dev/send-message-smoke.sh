@@ -319,12 +319,14 @@ log "temp dir $T, serve port $PORT"
 send x; RC=$?
 [ "$RC" -eq 2 ] && result PASS '1b. app before first start exits 2' || result FAIL "1b. unpaired app exits $RC, expected 2"
 
-"$BIN" send-message -p '' x > "$T/empty.out" 2> "$T/empty.err"; RC=$?
-if [ "$RC" -eq 1 ] && [ "$(cat "$T/empty.err")" = 'anchorbolt send-message: -p needs a value' ]; then
-    result PASS '1c. empty -p exits 1'
-else
-    result FAIL "1c. empty -p exits $RC, expected 1, or another message"
-fi
+for flag in -p --path; do
+    "$BIN" send-message "$flag" '' x > "$T/empty.out" 2> "$T/empty.err"; RC=$?
+    if [ "$RC" -eq 1 ] && [ "$(cat "$T/empty.err")" = "anchorbolt send-message: $flag needs a value" ]; then
+        result PASS "1c. empty $flag exits 1"
+    else
+        result FAIL "1c. empty $flag exits $RC, expected 1, or another message"
+    fi
+done
 mkdir -p "$T/dot/bin" && cp "$T/app/smokeapp" "$T/dot/bin/dot" || fatal '1d. cannot create the app folder'
 (cd "$T/dot" && "$BIN" send-message x > /dev/null 2> "$T/dot-none.err"); RC=$?
 for dot in . ./; do
@@ -336,6 +338,49 @@ for dot in . ./; do
         result FAIL "1d. -p $dot finds another app than no -p (exit $DOT_RC and $RC)"
     fi
 done
+
+# start in the app's folder, without -p and with -p .: the same app and the same state directory,
+# and send-message finds that start. An app is found as the only .app in bin, by the name in the
+# build cache, or as the config's "app" next to one of the folder's name.
+mkdir -p "$T/single/bin/N.app/Contents/MacOS" "$T/cached/bin" "$T/cached/build-linux" "$T/two/bin"
+cp "$T/app/smokeapp" "$T/single/bin/N.app/Contents/MacOS/N"
+cp "$T/app/smokeapp" "$T/cached/bin/player"
+echo 'TC_APP_OUTPUT_NAME:INTERNAL=player' > "$T/cached/build-linux/CMakeCache.txt"
+cp "$T/app/smokeapp" "$T/two/bin/two"
+cp "$T/app/smokeapp" "$T/two/bin/player"
+echo '{"app":"bin/player"}' > "$T/two/anchorbolt.json"
+state_dirs() { ls "$STATE_DIR" 2>/dev/null | grep -E -- '-[0-9a-f]{16}$' | sort; }
+local_ready() { grep -Fq "supervising $LOCAL_APP (" "$T/start-local.log" && [ -s "$T/app.pid" ]; }
+for layout in single/bin/N.app/Contents/MacOS/N cached/bin/player two/bin/player; do
+    folder=$T/${layout%%/*} LOCAL_APP=$(cd "$T" && pwd -P)/$layout
+    for start_path in '' . ./; do
+        rm -f "$T/app.pid"
+        : > "$T/start-local.log"
+        before=$(state_dirs)
+        (cd "$folder" && exec "$BIN" start ${start_path:+-p "$start_path"} --no-server --port "$NODISK_PORT" \
+            --log-dir "$T/local-logs") > "$T/start-local.log" 2>&1 &
+        NODISK_PID=$!
+        name="1e. ${layout%%/*}: start ${start_path:+-p }${start_path:-without -p}"
+        await 45 local_ready && result PASS "$name runs $layout" || result FAIL "$name does not run $layout"
+        new=$(comm -13 <(printf '%s\n' "$before") <(state_dirs) | wc -l | tr -d ' ')
+        # The first start makes the state directory, the others use it.
+        [ "$new" = "$([ -n "$start_path" ] && echo 0 || echo 1)" ] && result PASS "$name: its state directory" ||
+            result FAIL "$name: $new new state directories"
+        for args in '' '-p .' '--path ./'; do
+            # shellcheck disable=SC2086
+            (cd "$folder" && "$BIN" send-message $args x > /dev/null 2> "$T/local.err"); RC=$?
+            # 5: it found that start, which has no fleet server.
+            [ "$RC" -eq 5 ] && result PASS "$name: send-message ${args:-without -p} finds it" ||
+                result FAIL "$name: send-message ${args:-without -p} exits $RC, expected 5"
+        done
+        kill -TERM "$NODISK_PID" 2>/dev/null
+        await 45 exited "$NODISK_PID" || fatal "$name: does not stop"
+        wait "$NODISK_PID"
+        NODISK_PID=
+        kill_app "$T/app.pid" "$LOCAL_APP"
+    done
+done
+rm -f "$T/app.pid"
 
 TOKEN=$("$SBIN" token agent new smoke --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
 [ -n "$TOKEN" ] || fatal 'setup: token minting failed'
