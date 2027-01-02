@@ -20,6 +20,9 @@
 #      graph right after fps; neither for the app without CPU fields, live
 #      view), refused command controls hidden while Live/Screenshot stay usable,
 #      no tool list or call sent to the refusing app, missing caps still allowed,
+#      graphs drawn by time (positions recorded from the canvas calls: gaps, uneven
+#      steps, a custom value that stopped, labels in the server's zone, a whole day,
+#      rows from before 0.13.0, phone width),
 #      approvals and every
 #      settings tab, own-name re-creation across refresh, the webhook guide,
 #      an app at its daily log limit (lamp, Not ok, notice, the confirmation that

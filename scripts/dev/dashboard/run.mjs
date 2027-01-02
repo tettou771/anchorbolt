@@ -411,6 +411,166 @@ with open(sys.argv[1], 'a') as lock:
     await ev(`window.fetch = window.refusalFetch; delete window.refusalFetch`);
   }
 
+  // 3a. Graphs are drawn by time. The page gets rows the test controls, and every
+  // stroke, dot and text on a graph's canvas is recorded, so positions are the drawn ones.
+  await ev(`(() => {
+    window.graphFetch = window.fetch; window.graphDaysAsked = 0; window.graphRowsNow = null; window.graphZoneNow = null;
+    window.fetch = (input, init) => {
+      if (input === ${JSON.stringify('/api/days/' + APP)}) {
+        graphDaysAsked++;
+        if (graphZoneNow) return Promise.resolve(new Response(JSON.stringify({ zone: graphZoneNow })));
+      }
+      if (graphRowsNow && input === ${JSON.stringify('/api/history/' + APP)})
+        return Promise.resolve(new Response(JSON.stringify(graphRowsNow)));
+      return graphFetch.call(window, input, init);
+    };
+    const proto = CanvasRenderingContext2D.prototype, real = window.graphReal = {};
+    const on = (name, note) => {
+      real[name] = proto[name];
+      proto[name] = function (...args) { note(this, this.canvas.drawn ||= { path: [], strokes: [], dots: [], texts: [] }, args); return real[name].apply(this, args); };
+    };
+    on('clearRect', (c) => { c.canvas.drawn = { path: [], strokes: [], dots: [], texts: [] }; });
+    on('beginPath', (c, d) => { d.path = []; });
+    on('moveTo', (c, d, [x, y]) => d.path.push([x, y]));
+    on('lineTo', (c, d, [x, y]) => d.path.push([x, y]));
+    on('arc', (c, d, [x, y, r]) => d.path.push([x, y, r]));
+    on('stroke', (c, d) => d.strokes.push({ width: c.lineWidth, faint: c.globalAlpha < 1, path: d.path }));
+    on('fill', (c, d) => d.dots.push({ faint: c.globalAlpha < 1, x: d.path[0][0] }));
+    on('fillText', (c, d, [text, x, y]) => d.texts.push({ text, x, y, width: c.measureText(text).width }));
+    // The graph with that label: its width, its line as runs of x, its dots and its texts.
+    window.graphOf = label => {
+      const g = [...document.querySelectorAll('#dGraphs .graph')].find(g => g.querySelector('.glabel span').textContent === label);
+      if (!g) return null;
+      const c = g.querySelector('canvas'), d = c.drawn;
+      return { w: c.clientWidth, h: c.clientHeight, value: g.querySelector('.gval').textContent,
+               runs: d.strokes.filter(s => s.width === 1.5).map(s => s.path.map(p => p[0])),
+               faint: d.strokes.filter(s => s.faint).length,
+               ticks: d.strokes.filter(s => s.path.length === 2 && s.path[0][0] === s.path[1][0] && s.path[0][1] === 0).map(s => s.path[0][0]),
+               dots: d.dots.filter(p => !p.faint).map(p => p.x), texts: d.texts };
+    };
+    window.graphAt = (clock, fps, more = {}) => ({ at: '2027-01-02T' + clock, health: {
+      app: { fps, rssBytes: 200 * 1048576 }, venue: { machine: { memAvailBytes: 4096 * 1048576 }, ...more } } });
+  })()`);
+  const realZone = await ev(`(async () => (await (await graphFetch.call(window, ${JSON.stringify('/api/days/' + APP)})).json()).zone)()`);
+  await click(`#app-${APP}`);
+  check("graph: the server's zone is at the start of the time axis", typeof realZone === 'string' && realZone !== '' &&
+        await until(`graphOf('fps')?.texts.some(t => t.text === ${JSON.stringify(realZone)} && t.x === 0 && t.y === graphOf('fps').h - 3)`), realZone);
+  const polls = await ev(`(async () => { const before = graphDaysAsked; for (let i = 0; i < 3; i++) await renderDetail(); return [before, graphDaysAsked]; })()`);
+  check('graph: the zone is asked for once, not on every poll', polls.join() === '1,1', polls.join());
+  await ev(`closeDetail()`);
+
+  // A browser in another zone, whose clocks went forward at 02:00 on 2027-03-14.
+  await send('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' });
+  // Every 3 s for 5 min with one unanswered poll; nothing for 5 min; one row;
+  // nothing for 5 min; then uneven steps. visitors stops with the first part;
+  // the app sends none of these custom values now.
+  await ev(`(() => {
+    const clock = s => new Date(Date.UTC(2027, 0, 2, 10) + s * 1000).toISOString().slice(11, 19);
+    const custom = (...values) => ({ custom: { values } });
+    const queue = { name: 'queue', value: 3, mode: 'graph' }, room = { name: 'room', value: 21, mode: 'status' };
+    graphZoneNow = 'UTC+09:00';
+    graphZone = { id: '', day: '', text: '' };   // ask again, also when the fixture's day is today
+    graphRowsNow = [];
+    for (let s = 0; s <= 300; s += 3) {
+      const row = graphAt(clock(s), 60, custom({ name: 'visitors', value: s, mode: 'graph' }, queue, room));
+      if (s === 120) delete row.health.app;
+      graphRowsNow.push(row);
+    }
+    graphRowsNow.push(graphAt(clock(600), 60, custom(queue, room)));
+    for (const s of [900, 902, 906, 915, 925, 928, 931]) graphRowsNow.push(graphAt(clock(s), 50, custom(queue, room)));
+    for (let s = 935; s <= 1200; s += 5) graphRowsNow.push(graphAt(clock(s), 50, custom(queue, room)));
+    window.graphX = (g, s) => 40 + s / 1200 * (g.w - 44);
+    window.graphEnds = (g, want) => g.runs.length === want.length && g.runs.every((r, i) =>
+      Math.abs(r[0] - graphX(g, want[i][0])) < 0.01 && Math.abs(r[r.length - 1] - graphX(g, want[i][1])) < 0.01);
+  })()`);
+  await click(`#app-${APP}`);
+  check('graph: fixture shown', await until(`graphOf('fps')?.texts.some(t => t.text === 'UTC+09:00') && !!graphOf('visitors')`));
+  const graphDrawn = async (label) => JSON.stringify(await ev(`(g => g && { w: g.w, runs: g.runs.map(r => [r[0], r[r.length - 1], r.length]), dots: g.dots })(graphOf('${label}'))`));
+  check('graph: the line breaks at gaps and at an unanswered poll, each part where its time is',
+        await ev(`graphEnds(graphOf('fps'), [[0, 117], [123, 300], [900, 915], [925, 1200]])`), await graphDrawn('fps'));
+  check('graph: a value the app itself does not give goes on through the unanswered poll',
+        await ev(`graphEnds(graphOf('machine free MB'), [[0, 300], [900, 915], [925, 1200]])`), await graphDrawn('machine free MB'));
+  check('graph: uneven steps are spaced by time', await ev(`(() => { const g = graphOf('fps'), r = g.runs[2];
+    return r.length === 4 && [900, 902, 906, 915].every((s, i) => Math.abs(r[i] - graphX(g, s)) < 0.01); })()`), await graphDrawn('fps'));
+  check('graph: a row alone between two gaps is a dot', await ev(`(() => { const g = graphOf('fps');
+    return g.dots.length === 1 && Math.abs(g.dots[0] - graphX(g, 600)) < 0.01; })()`), await graphDrawn('fps'));
+  check('graph: a custom value that stopped is drawn where it was, and ends there',
+        await ev(`graphEnds(graphOf('visitors'), [[0, 300]])`), await graphDrawn('visitors'));
+  check('graph: one graph per value the rows have, none for a status value or one no row has', await until(
+        `(${labels}).join('|') === 'fps|process MB|machine free MB|queue|visitors'`), await ev(`(${labels}).join('|')`));
+  check("graph: time labels are the server's clock at their own grid lines, in any browser zone", await ev(`(() => {
+    const g = graphOf('fps'), marks = g.texts.filter(t => /^\\d\\d:\\d\\d$/.test(t.text));
+    return g.ticks.length === 3 && g.ticks.every((x, i) => Math.abs(x - graphX(g, i * 600)) < 0.01) &&
+      marks.some(t => t.text === '10:10' && Math.abs(t.x - g.ticks[1] - 3) < 0.01) && marks.some(t => t.text === '10:20') &&
+      marks.every(t => t.x >= 0 && t.x + t.width <= g.w);
+  })()`), JSON.stringify(await ev(`graphOf('fps').texts`)));
+  const hover = (s) => ev(`(() => {
+    const c = document.querySelector('#dGraphs .graph canvas'), g = graphOf('fps');
+    c.onmousemove({ clientX: c.getBoundingClientRect().left + graphX(g, ${s}) });
+    const text = graphOf('fps').texts.map(t => t.text).filter(t => /\\d\\d:\\d\\d:\\d\\d/.test(t)).join();
+    c.onmouseleave();
+    return text;
+  })()`);
+  const hovers = [await hover(600), await hover(450), await hover(1200)];
+  check('graph: the readout is the nearest row in time, and nothing in a gap',
+        /^60 +10:10:00$/.test(hovers[0]) && hovers[1] === '' && /^50 +10:20:00$/.test(hovers[2]), hovers.join(' | '));
+
+  // A whole day, with the hour the browser's own clock skips.
+  await ev(`(() => {
+    graphRowsNow = Array.from({ length: 1153 }, (_, i) => {
+      const row = graphAt('', 60);
+      row.at = new Date(Date.UTC(2027, 2, 14) + i * 75000).toISOString().slice(0, 19);
+      return row;
+    });
+    return renderDetail();
+  })()`);
+  check('graph: a whole day is one line with labels that do not touch', await until(`(() => {
+    const g = graphOf('fps');
+    if (!g || g.runs.length !== 1 || g.runs[0].length !== 1153) return false;
+    const step = (g.w - 44) / 1152;
+    const marks = g.texts.filter(t => t.y === g.h - 3).sort((a, b) => a.x - b.x);
+    return g.runs[0].every((x, i) => Math.abs(x - 40 - i * step) < 0.01) && marks.some(t => t.text === '12:00') &&
+      marks.every((t, i) => !i || t.x >= marks[i - 1].x + marks[i - 1].width);
+  })()`), JSON.stringify(await ev(`graphOf('fps').texts`)));
+
+  // Rows as versions before 0.13.0 stored them: alone, then before newer ones.
+  const older = `Array.from({ length: 20 }, (_, i) => ({ at: '2027-01-02T09:59:' + String(i * 3).padStart(2, '0'), health: { fps: 60, rssBytes: 1e8 } }))`;
+  await ev(`(() => { graphRowsNow = ${older}; return renderDetail(); })()`);
+  check('graph: rows from before 0.13.0 give no graph, and a line that says so', await until(`(${labels}).length === 0 &&
+    document.getElementById('dGraphNote').getClientRects().length > 0 && /before 0\\.13\\.0/.test(document.getElementById('dGraphNote').textContent)`));
+  await ev(`(() => { graphRowsNow = ${older}.concat([graphAt('10:00:00', 60), graphAt('10:00:03', 60)]); return renderDetail(); })()`);
+  check('graph: they do not stop newer rows from being drawn', await until(`graphOf('fps')?.runs.length === 1 &&
+    graphOf('fps').runs[0].length === 2 && !document.getElementById('dGraphNote').hidden`), await graphDrawn('fps'));
+  await ev(`(() => { graphRowsNow = [graphAt('10:00:00', 60), { at: '2027-01-02T10:00:03', health: null },
+    { at: '2027-01-02T10:00:06', health: { venue: { custom: { values: 'x' } } } },
+    { at: '2027-01-02T10:00:09', health: { app: {}, venue: { custom: { values: [null, { name: 'n', value: 'text', mode: 'graph' }] } } } }];
+    return renderDetail(); })()`);
+  check('graph: rows without figures do not break the page, and the line about old rows goes', await until(`(${labels}).join('|') === 'fps|process MB|machine free MB' &&
+    graphOf('fps').dots.length === 1 && document.getElementById('dGraphNote').hidden`), await ev(`(${labels}).join('|')`));
+  await ev(`(() => { const values = n => ({ custom: { values: Array.from({ length: n }, (_, i) => ({ name: 'v' + i, value: i, mode: 'graph' })) } });
+    graphRowsNow = [graphAt('10:00:00', 60, values(70)), graphAt('10:00:03', 60, values(2))]; return renderDetail(); })()`);
+  check('graph: at most 60 custom values are drawn, and the rest is said', await until(`(${labels}).filter(l => /^v\\d+$/.test(l)).length === 60 &&
+    (${labels}).includes('v1') && document.getElementById('dGraphNote').textContent === '10 more custom values are not drawn.'`),
+        await ev(`document.getElementById('dGraphNote').textContent`));
+
+  // Phone width: one graph per line, nothing wider than the page.
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await ev(`(() => { graphRowsNow = [0, 3, 6, 600, 603].map(s => graphAt('10:' + String(Math.floor(s / 60)).padStart(2, '0') + ':0' + s % 60, 60)); return renderDetail(); })()`);
+  check('graph: at phone width each graph is as wide as the page allows, with its gap', await until(`(() => {
+    const g = graphOf('fps'), end = s => 40 + s / 603 * (g.w - 44);
+    return g.w > 250 && g.w < 390 && document.documentElement.scrollWidth <= 390 &&
+      new Set([...document.querySelectorAll('#dGraphs .graph')].map(e => e.getBoundingClientRect().left)).size === 1 &&
+      g.runs.length === 2 && Math.abs(g.runs[0][2] - end(6)) < 0.01 && Math.abs(g.runs[1][0] - end(600)) < 0.01;
+  })()`), await graphDrawn('fps'));
+  await send('Emulation.clearDeviceMetricsOverride');
+  await send('Emulation.setTimezoneOverride', { timezoneId: '' });
+  await click('#dClose');
+  await ev(`(() => {
+    window.fetch = graphFetch;
+    Object.assign(CanvasRenderingContext2D.prototype, graphReal);
+    for (const k of ['graphFetch', 'graphReal', 'graphOf', 'graphAt', 'graphX', 'graphEnds', 'graphRowsNow', 'graphZoneNow', 'graphDaysAsked']) delete window[k];
+  })()`);
+
   // 3b. Tables by app id: ids that name a property of every object are apps like
   // any other, and nothing is written into Object or its prototype.
   const odd = await ev(`(async () => {
