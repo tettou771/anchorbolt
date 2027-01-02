@@ -94,7 +94,11 @@ the `app` of that file is run. There the config's `app` comes first, as without 
 folder's whole path (`-p /apps/player`, which is also what an autostart entry has) an app of the
 folder's own name comes before it. `send-message`, without `-p` or with `-p .`, finds the app
 that `start` runs in that directory. `setup-autostart -p .` registers the current directory with
-its whole path, as it does without `-p`.
+its whole path, as it does without `-p`. In earlier versions, on Linux and macOS, `-p .` could have a state
+directory of its own (an app found by the name in the build cache, or as the only `.app` in
+`bin`). It is not used any more: a venue whose start command or hand-written autostart entry has
+`-p .` is then offline until it is paired again. The old directory stays on disk with its token,
+which is valid until that app id is paired again.
 
 When `-p` names another folder, an `anchorbolt.json` in the current directory is not read;
 `--config` is the way to use it. The line
