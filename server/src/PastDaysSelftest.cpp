@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
-#include <random>
 #include <sstream>
 #include <thread>
 
@@ -32,6 +31,17 @@ struct TempDir {
         throw runtime_error("cannot create selftest directory");
     }
     ~TempDir() { error_code ec; fs::remove_all(path, ec); }
+};
+
+// Made-up test data: the same numbers on every run and platform (SplitMix64).
+struct Sequence {
+    uint64_t state;
+    uint32_t operator()() {
+        uint64_t z = state += 0x9E3779B97F4A7C15u;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBu;
+        return (uint32_t)((z ^ (z >> 31)) >> 32);
+    }
 };
 
 string two(int n) { return (n < 10 ? "0" : "") + to_string(n); }
@@ -148,21 +158,21 @@ void eventChecks(Check& c) {
 
 // Reading line by line keeps what sorting the whole day and choosing would.
 void eventOrderChecks(Check& c) {
-    mt19937 random(7);
-    int differ = 0;
+    Sequence pick{7};
+    string differ;   // the rounds, which are the same on every run
     for (int round = 0; round < 300; ++round) {
         struct E { string at, row; bool note; };
         vector<E> day;
         string text;
-        int n = (int)(random() % 40);
+        int n = (int)(pick() % 40);
         for (int i = 0; i < n; ++i) {
-            bool note = random() % 2;
-            Json row = {{"at", stamp((int)(random() % 20))}, {"event", note ? "note" : "up"},
-                        {"text", to_string(i) + string(random() % 60, 'x')}};
+            bool note = pick() % 2;
+            Json row = {{"at", stamp((int)(pick() % 20))}, {"event", note ? "note" : "up"},
+                        {"text", to_string(i) + string(pick() % 60, 'x')}};
             day.push_back({row["at"], row.dump(), note});
             text += row.dump() + "\n";
         }
-        size_t maxRows = random() % 20, maxBytes = random() % 2000;
+        size_t maxRows = pick() % 20, maxBytes = pick() % 2000;
         stable_sort(day.begin(), day.end(), [](const E& a, const E& b) { return a.at < b.at; });
         vector<bool> keep(day.size());
         size_t rows = 0, bytes = 0;
@@ -179,9 +189,9 @@ void eventOrderChecks(Check& c) {
         vector<string> expected;
         for (size_t i = 0; i < day.size(); ++i) if (keep[i]) expected.push_back(day[i].row);
         auto got = events(in(text), maxRows, maxBytes);
-        if (got.rows != expected || got.total != (size_t)n) ++differ;
+        if (got.rows != expected || got.total != (size_t)n) differ += " " + to_string(round);
     }
-    c.expect(differ == 0, "300 random days: the same events as sorting the whole day, " + to_string(differ) + " differ");
+    c.expect(differ.empty(), "300 made-up days: the same events as sorting the whole day; not in rounds" + differ);
 }
 
 void logChecks(Check& c) {
