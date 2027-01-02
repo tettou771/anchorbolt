@@ -16,6 +16,7 @@
 #include "MessageLimit.h"
 #include "OAuth.h"
 #include "Oidc.h"
+#include "PastDays.h"
 #include "ScheduledHours.h"
 #include "Token.h"
 #include "common/Control.h"
@@ -2239,6 +2240,29 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(Json({{"dates", dates}, {"today", getTimestampString("%Y-%m-%d")}}).dump(), "application/json");
     });
 
+    // Which days of each kind are stored for this app (newest first), and how
+    // long each kind is kept, so a page can tell a day past its retention from
+    // a day without records. File names only; no day is read.
+    routes.gate("GET", R"(/api/days/([^/]+))", [requireRole](auto& req, auto& res) {
+        return !requireRole(req, res, 1);
+    });
+    routes.Get(R"(/api/days/([^/]+))", [requireRole, appVisible, dataDir, keep = opt.retention](
+                                           const httplib::Request& req, httplib::Response& res) {
+        if (!requireRole(req, res, 1)) return;
+        string id = req.matches[1];
+        if (!validAppId(id)) { res.status = 400; return; }
+        if (!appVisible(req, res, id)) return;
+        string today = getTimestampString("%Y-%m-%d");
+        auto days = pastday::list(appContentDir(dataDir, id));
+        Json out = {{"today", today}, {"zone", dayZoneText(today)},
+                    {"keepDays", {{"heartbeat", keep.heartbeatDays}, {"event", keep.eventDays},
+                                  {"log", keep.logDays}, {"image", keep.imageDays}}},
+                    {"heartbeat", days.heartbeat}, {"event", days.event},
+                    {"log", days.log}, {"image", days.image}};
+        if (days.truncated) out["truncated"] = true;
+        res.set_content(out.dump(), "application/json");
+    });
+
     // Bulk export as a ZIP: logs.txt (concatenated daily files, oldest first) +
     // every thumbnail and statusImage JPEG in the range. range = today|month|all.
     routes.gate("GET", R"(/api/logdownload/([^/]+))", [requireRole](auto& req, auto& res) {
@@ -2360,9 +2384,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         // no date = the live in-memory ring via the ?after= cursor.
         if (req.has_param("date")) {
             string date = req.get_param_value("date");
-            bool ok = date.size() == 10 && date[4] == '-' && date[7] == '-';
-            for (char c : date) if (c != '-' && !isdigit((unsigned char)c)) ok = false;
-            if (!ok) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+            if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
             LogCapView view;
             {
                 lock_guard<mutex> lock(g_appsMutex);
@@ -2437,15 +2459,27 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         res.set_content(Json({{"next", next}, {"lines", lines}}).dump(), "application/json");
     });
 
-    // Alerts newer than ?after=<seq> (0 = everything buffered).
+    // Alerts newer than ?after=<seq> (0 = everything buffered). ?date=YYYY-MM-DD
+    // reads that whole day from disk instead, today included: also what a
+    // restart or a Clear took out of the buffer.
     routes.gate("GET", R"(/api/alert/([^/]+))", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
     });
-    routes.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, res, id)) return;
+        if (req.has_param("date")) {
+            string date = req.get_param_value("date");
+            if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+            auto day = pastday::events(lz4file::readDay(appContentDir(dataDir, id) / ("alert-" + date + ".jsonl")));
+            bool truncated = day.rows.size() < day.total;
+            res.set_content(dumpSafeS(Json{{"date", date}, {"zone", dayZoneText(date)}, {"total", day.total},
+                                          {"truncated", truncated}, {"alerts", std::move(day.rows)}}),
+                            "application/json");
+            return;
+        }
         uint64_t after = 0;
         if (req.has_param("after")) {
             try { after = stoull(req.get_param_value("after")); } catch (...) {}
@@ -2491,7 +2525,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // time order. Rows are appended in arrival order, and a resent backlog
     // arrives after the newest records, so the file tail is sorted by "at".
     // ?date=YYYY-MM-DD reads that whole day instead (compressed or not),
-    // spread evenly over at most 1200 rows.
+    // spread evenly over at most 1200 rows and 8 MiB.
     routes.gate("GET", R"(/api/history/([^/]+))", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
     });
@@ -2500,21 +2534,21 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
         if (!appVisible(req, res, id)) return;
-        string date = getTimestampString("%Y-%m-%d");
-        bool wholeDay = req.has_param("date");
-        if (wholeDay) {
-            date = req.get_param_value("date");
-            bool ok = date.size() == 10 && date[4] == '-' && date[7] == '-';
-            for (char c : date) if (c != '-' && !isdigit((unsigned char)c)) ok = false;
-            if (!ok) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+        if (req.has_param("date")) {
+            string date = req.get_param_value("date");
+            if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+            res.set_content(pastday::history(lz4file::readDay(appContentDir(dataDir, id) / ("heartbeat-" + date + ".jsonl"))),
+                            "application/json");
+            return;
         }
+        string date = getTimestampString("%Y-%m-%d");
         istringstream in(lz4file::readDay(appContentDir(dataDir, id) / ("heartbeat-" + date + ".jsonl")));
         deque<string> lines;
         string line;
         while (getline(in, line)) {
             if (line.empty()) continue;
             lines.push_back(line);
-            if (!wholeDay && lines.size() > 2400) lines.pop_front();
+            if (lines.size() > 2400) lines.pop_front();
         }
         // Sort key: the "at" string (ISO local time sorts as text).
         vector<pair<string, size_t>> order;
@@ -2523,13 +2557,6 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
             order.push_back({p == string::npos ? "" : lines[i].substr(p + 6, 19), i});
         }
         stable_sort(order.begin(), order.end());
-        if (wholeDay && order.size() > 1200) {
-            vector<pair<string, size_t>> spread;
-            size_t step = (order.size() + 1198) / 1199;   // room for the last row
-            for (size_t i = 0; i < order.size(); i += step) spread.push_back(order[i]);
-            if (spread.back() != order.back()) spread.push_back(order.back());
-            order.swap(spread);
-        }
         if (order.size() > 1200) order.erase(order.begin(), order.end() - 1200);
         string body = "[";
         for (size_t i = 0; i < order.size(); ++i) {
@@ -2661,6 +2688,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!appVisible(req, res, id)) return;
         string date = req.has_param("date") ? req.get_param_value("date")
                                             : fmtTimePoint(chrono::system_clock::now(), "%Y-%m-%d");
+        if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
         string ymd;                                    // YYYYMMDD
         for (char c : date) if (c != '-') ymd += c;
         error_code ec;

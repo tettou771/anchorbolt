@@ -903,6 +903,7 @@ Json logClearResult(const LogClear& result);
 void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st);
 int64_t nowUnixMs();
 string localStampMs(int64_t ms, const char* fmt);
+string dayZoneText(const string& day);
 string dumpSafeRow(const Json& j);
 IngestReply ingestRecords(const fs::path& dataDir, const string& id, const string& spool,
                           uint64_t from, int64_t sentAtMs, vector<InRecord>& recs,

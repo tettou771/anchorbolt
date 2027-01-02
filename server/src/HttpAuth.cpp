@@ -199,6 +199,7 @@ const vector<Route>& routeTable() {
         {"POST", R"(/api/command/([^/]+))", Caller::Dashboard, 2, true, "", kToolBody, kBodySeconds},
         {"GET", R"(/api/image/([^/]+)/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/logdays/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
+        {"GET", R"(/api/days/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/logdownload/([^/]+))", Caller::Dashboard, 1, false, "", 0, 0},
         {"GET", R"(/api/log/([^/]+)/clear)", Caller::Dashboard, 2, false, "", 0, 0},
         {"POST", R"(/api/log/([^/]+)/clear)", Caller::Dashboard, 2, true, "", kSmallBody, kBodySeconds},

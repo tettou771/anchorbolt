@@ -619,6 +619,19 @@ static string zoneTextAt(int64_t ms) {
     return logcap::zoneText(abbreviation, localStampMs(ms, "%z"));
 }
 
+// The time zone of a local date ("YYYY-MM-DD"), by its noon.
+string dayZoneText(const string& day) {
+    tm noon{};
+    if (sscanf(day.c_str(), "%4d-%2d-%2d", &noon.tm_year, &noon.tm_mon, &noon.tm_mday) != 3)
+        return logcap::zoneText("", "");
+    noon.tm_year -= 1900;
+    --noon.tm_mon;
+    noon.tm_hour = 12;
+    noon.tm_isdst = -1;
+    time_t t = mktime(&noon);
+    return t == (time_t)-1 ? logcap::zoneText("", "") : zoneTextAt((int64_t)t * 1000);
+}
+
 // When today's log ends, for a text: "00:00 JST".
 string logDayEndText(int64_t now) {
     return "00:00 " + zoneTextAt((int64_t)nextLocalMidnight((time_t)(now / 1000)) * 1000);

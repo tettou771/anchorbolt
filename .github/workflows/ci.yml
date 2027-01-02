@@ -210,6 +210,8 @@ jobs:
           "$server" hours-selftest
           # The server's retention cutoffs and option counts.
           "$server" limits-selftest
+          # The stored days an app has, and reading one back.
+          "$server" past-days-selftest
           # The server's signed login assertions.
           "$server" assertion-selftest
           # Outbound HTTPS policy and the OIDC relying party (no network).
@@ -739,6 +741,8 @@ jobs:
           "$server" hours-selftest
           # The server's retention cutoffs and option counts.
           "$server" limits-selftest
+          # The stored days an app has, and reading one back.
+          "$server" past-days-selftest
           # The server's signed login assertions.
           "$server" assertion-selftest
           # Outbound HTTPS policy and the OIDC relying party (no network).
