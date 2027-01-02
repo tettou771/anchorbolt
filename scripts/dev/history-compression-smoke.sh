@@ -694,25 +694,35 @@ check "get_health_history: evenly spaced, ending with the newest" jq -e --argjso
 check "the ZIP and the MCP tools: serve stays under 300 MB" small_memory
 stop_serve
 
-# A reader at the limit, with two sessions, and another one.
+# A reader at the limit, in two browsers, and another one: an operator with two
+# sessions, then a share link opened twice, once over the other reader's login.
+new_op root --role admin > "$T/root.token"
 new_op hog --role viewer > "$T/hog.token"
-sign_in() {  # name, token file
-    jq -Rc '{token: .}' "$2" | curl -s --max-time 30 -o /dev/null -c "$T/$1.jar" \
+new_op guest --role viewer > "$T/guest.token"
+sign_in() {  # jar, token file
+    jq -Rc '{token: .}' "$2" | curl -s --max-time 30 -o /dev/null -b "$T/$1.jar" -c "$T/$1.jar" \
         -H 'Content-Type: application/json' --data-binary @- "$URLP/login"
 }
-new_op guest --role viewer > "$T/guest.token"
 start_serve
-sign_in hog1 "$T/hog.token"; sign_in hog2 "$T/hog.token"; sign_in guest "$T/guest.token"
-PIDS=()
-for i in $(seq 1 16); do
-    get_code -b "$T/hog$((i % 2 + 1)).jar" "$URLP/alert/$APP?date=$EVDAY" > "$T/many/hog$i" &
-    PIDS+=($!)
+for name in root guest; do sign_in $name "$T/$name.token"; done
+sign_in hog1 "$T/hog.token"; sign_in hog2 "$T/hog.token"
+curl -s --max-time 30 -b "$T/root.jar" -H 'Content-Type: application/json' -d '{"scope":["app:'$APP'"]}' \
+    "$URLP/admin/share/new" | jq -r .token > "$T/link.token"
+sign_in link1 "$T/link.token"
+sign_in link2 "$T/guest.token"; sign_in link2 "$T/link.token"
+for who in hog link; do
+    PIDS=()
+    for i in $(seq 1 16); do
+        get_code -b "$T/$who$((i % 2 + 1)).jar" "$URLP/alert/$APP?date=$EVDAY" > "$T/many/$who$i" &
+        PIDS+=($!)
+    done
+    ab_wait_until 20 sh -c "grep -l 503 '$T'/many/$who* >/dev/null 2>&1"
+    check "$who: one reader in two browsers asks for more than its share: 503" grep -lq 503 "$T/many/$who"*
+    check "$who: another reader gets its day meanwhile" \
+        test "$(get_code -b "$T/guest.jar" "$URLP/history/$APP?date=$HBDAY")" = 200
+    for pid in "${PIDS[@]}"; do wait "$pid"; done
+    check "$who: the first reader gets days too, one after the other" grep -lq 200 "$T/many/$who"*
 done
-ab_wait_until 20 sh -c "grep -l 503 '$T'/many/hog* >/dev/null 2>&1"
-check "one reader asks for more than its share: 503" grep -lq 503 "$T"/many/hog*
-check "another reader gets its day meanwhile" test "$(get_code -b "$T/guest.jar" "$URLP/history/$APP?date=$HBDAY")" = 200
-for pid in "${PIDS[@]}"; do wait "$pid"; done
-check "the first reader gets days too, one after the other" grep -lq 200 "$T"/many/hog*
 stop_serve
 
 echo
