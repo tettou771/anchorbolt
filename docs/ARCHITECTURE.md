@@ -2924,7 +2924,8 @@ approve tool, so an AI cannot approve its own request:
   holds them, only for whom may decide it: an operator or admin dashboard
   session whose scope covers the app (anyone in open mode). Viewers and share
   links get the entry without them (a `clear-log` entry has its `day` there, in
-  the same way); arguments over 16 KB are left out and
+  the same way): their dashboard shows that something waits, without buttons;
+  arguments over 16 KB are left out and
   `argsBytes` gives their size. MCP replies (`get_approval`, the ticket) and
   notifications never include them.
 - **Server machine:** `anchorbolt-server approvals list | approve [id] | deny [id]`.

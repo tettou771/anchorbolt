@@ -24,7 +24,10 @@
 #      settings tab, own-name re-creation across refresh, the webhook guide,
 #      an app at its daily log limit (lamp, Not ok, notice, the confirmation that
 #      deletes today's log, the same by an AI client's approval; the button for
-#      admin and operator, not for viewer),
+#      admin and operator, not for viewer), what a page asks while it loads (who it
+#      is for first, also for a share link opened over an operator's login) and
+#      that viewers and share links see a waiting AI call without its arguments
+#      and without Approve or Deny,
 #      remote desktop IDs, links and OS commands for admin, tool names only for viewer; logout
 #      (including sessions.lock held with Python flock, then released for retry), revoke
 #      failures and share list failures (shares.lock held, then released for retry); a thumbnail

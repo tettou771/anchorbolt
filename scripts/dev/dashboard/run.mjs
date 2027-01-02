@@ -1054,6 +1054,82 @@ with open(sys.argv[1], 'a') as lock:
   await click('#dClose');
   await fillAgain();
 
+  // Who the page is for comes first: what it asks and gets while loading, in order.
+  // A waiting AI call with arguments, a share link opened over an operator's login,
+  // then a viewer: neither gets a button, an argument or anything of that operator.
+  const MARK = 'only-for-who-decides';
+  const adminCookie = (await fetch(URL + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: newToken }) })).headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+  const asAdmin = async (path, body) => (await fetch(URL + path, { method: body ? 'POST' : 'GET',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie }, body: body && JSON.stringify(body) })).json();
+  const aiCall = async () => {   // queue one, give its id
+    fetch(URL + '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + aiToken },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'app_call', arguments: { app: APP, tool: 'set_text', args: { text: MARK } } } }) }).catch(() => {});
+    for (let i = 0; i < 100; i++) {
+      const a = (await asAdmin('/api/approvals')).find((x) => x.action === 'call' && x.status === 'pending');
+      if (a) return a.id;
+      await sleep(100);
+    }
+    throw new Error('precondition: the AI call was not queued');
+  };
+  const deny = (id) => asAdmin('/api/approvals/decide', { id, approve: false });
+  const row = `document.querySelector('#attnApprovals .arow')`;
+  const nothingOfTheOperator = `!document.documentElement.outerHTML.includes('${MARK}') &&
+    !JSON.stringify([apprList, [...apprSeen], [...apprGone], lastApps]).includes('${MARK}')`;
+  // Shown, readable, without a button, and alive: its age moves, and it goes when decided.
+  const readOnlyRow = async (who, callId) => {
+    check(who + ': what waits is shown, without Approve, Deny or the arguments', await until(`!!${row} && ${row}.textContent.includes('set_text') &&
+      document.getElementById('attnAskRule').textContent === 'Waiting for approval / 1'`) &&
+      await ev(`(() => { renderApprovals(); return !document.querySelector('#attnApprovals button, #apprPanel button') && ${nothingOfTheOperator}; })()`),
+      await ev(`document.getElementById('attn').textContent.slice(0, 200)`));
+    const was = await ev(`${row}?.textContent`);
+    check(who + ': the row is kept fresh', await until(`!!${row} && ${row}.textContent !== ${JSON.stringify(was)}`, 10000));
+    await deny(callId);
+    check(who + ': the row goes when someone else decides', await until(`!${row} && document.getElementById('attnAsk').hidden`, 10000));
+  };
+  const recorder = (await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    const real = window.fetch; window.loadLog = []; window.cardsSeen = new Set();
+    window.fetch = async (input, init) => {
+      const e = { path: String(input), body: '' }; loadLog.push(e);
+      const r = await real.call(window, input, init);
+      if (/json/.test(r.headers.get('Content-Type') || '')) e.body = await r.clone().text();
+      return r;
+    };
+    new MutationObserver(() => { for (const c of document.querySelectorAll('#grid .card')) cardsSeen.add(c.dataset.id); })
+      .observe(document, { childList: true, subtree: true });
+  })();` })).result.identifier;
+  let waitingCall = await aiCall();
+  await go(URL + '/');
+  check('operator: sees the waiting call with its arguments and buttons', await until(`!!${row} && ${row}.textContent.includes('${MARK}') &&
+    !!${row}.querySelector('.go')`));
+  check('operator: the page asks who it is for before anything else', await ev(`loadLog[0].path === '/api/me' && loadLog.length > 2`),
+    await ev(`loadLog.slice(0, 4).map(e => e.path).join()`));
+  const shareToken = (await asAdmin('/api/admin/share/new', { scope: ['app:' + APP] })).token;
+  await send('Page.navigate', { url: URL + '/?share=' + shareToken });
+  check('share link over an operator login: the shared view opens', await until(`typeof refresh === 'function' && myRole === 'viewer' &&
+    !document.getElementById('shareBadge').hidden && lastApps.length > 0`));
+  check('share link over an operator login: signed in and identified before any other request', await ev(`(() => {
+    const first = loadLog.slice(0, 2).map(e => e.path).join(), me = JSON.parse(loadLog[1].body);
+    return first === '/api/login,/api/me' && me.share === true && me.role === 'viewer'; })()`), await ev(`loadLog.slice(0, 5).map(e => e.path).join()`));
+  await readOnlyRow('share link over an operator login', waitingCall);
+  check('share link over an operator login: no answer or card was the operator\'s', await ev(`(() => {
+    const lists = loadLog.filter(e => e.path === '/api/apps' && e.body);
+    return lists.length > 1 && lists.every(e => JSON.parse(e.body).every(a => a.id === ${JSON.stringify(APP)})) &&
+      loadLog.every(e => !e.body.includes('${MARK}')) && [...cardsSeen].join() === ${JSON.stringify(APP)}; })()`),
+    await ev(`[...cardsSeen].join()`));
+  // The session of this browser changes under the page: a list it then gets is not shown.
+  waitingCall = await aiCall();
+  await until(`!!${row}`);
+  await ev(`fetch('/api/share/exit', { method: 'POST' }).then(() => 0)`);
+  check('a list for another identity is not kept: the operator\'s in a shared view', await until(`!${row} &&
+    loadLog.some(e => e.path === '/api/approvals' && e.body.includes('${MARK}'))`, 10000) && await ev(nothingOfTheOperator));
+  await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: recorder });
+  await go(URL + '/');
+  check('back as the operator: the buttons are there', await until(`!!${row} && !!${row}.querySelector('.go')`));
+  await deny(waitingCall);
+  check('operator: the row goes when someone else decides', await until(`!${row}`, 10000));
+
   // A real viewer session receives no remote desktop IDs, in app state either.
   const viewerCreated = execFileSync(SBIN, ['token', 'operator', 'new', 'rdviewer', '--role', 'viewer', '--data', DATA],
     { cwd: WORK, encoding: 'utf8', timeout: 10000 });
@@ -1091,6 +1167,9 @@ with open(sys.argv[1], 'a') as lock:
   await sleep(3500);
   check("log limit: ...also after the next poll", await ev(`(() => {
     return ${shown('#dCapText')} && document.getElementById('dCapBtn').getClientRects().length === 0; })()`));
+
+  await click('#dClose');
+  await readOnlyRow('viewer', await aiCall());
 
   // The same sign-in page accepts an operator created beside the running server.
   await go(BOOT_URL + '/');

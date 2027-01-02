@@ -2,7 +2,13 @@
 // flag that fires the offline notification (--offline-after) — so the dot
 // and the page are one state, never two thresholds drifting apart. Real
 // crashes surface earlier anyway, via the restart/down incident badges.
-let myRole = null;   // null = open mode (everything allowed)
+let myRole = null;   // null = open mode (everything allowed), once pageOf is set
+// Whose page this is: who /api/me named when the page loaded. null = not known
+// yet, and then nothing else is asked: a share link opened over a login would
+// get its first answers as that login.
+let pageOf = null;
+function identityKey(me) { return JSON.stringify([!!me.open, me.name || '', me.role || '', !!me.share]); }
+function canDecide() { return myRole !== 'viewer'; }   // approvals; the server enforces it
 // Command groups this server sends (serve --allow-commands); null = all.
 let allowedCmds = null;
 function cmdOk(group) { return !allowedCmds || allowedCmds.includes(group); }
@@ -130,8 +136,9 @@ function applyRole(me) {
 
 // ---- approvals: queued AI mutating calls (fleet /mcp) --------------------
 // Pending ones are rows in "Waiting for you" with Approve / Deny (operator+;
-// the server enforces role + scope regardless). The header button opens the
-// recent ones, decided included.
+// the server enforces role + scope regardless). Viewers and share links see that
+// something waits, without buttons; the server leaves the arguments out. The
+// header button opens the recent ones, decided included.
 let apprOpen = false;
 let apprList = [];
 const apprErr = new Map();        // approval id -> why the last decision was refused
@@ -182,19 +189,26 @@ for (const id of ['attnApprovals', 'apprPanel'])
     renderAttention();
   });
 async function pollApprovals() {
-  if (myRole === 'viewer') return;
+  if (!pageOf) return;
   let list = [];
   try {
     const r = await fetch('/api/approvals');
-    if (!r.ok) return;
-    list = await r.json();
+    if (!r.ok && r.status !== 401) return;
+    if (r.ok) list = await r.json();
+    // Asked after the list: still the one this page is for? The session changes
+    // when a share link is opened, left or revoked meanwhile, also in another tab.
+    if (list.length) {
+      const me = await fetch('/api/me');
+      if (!me.ok && me.status !== 401) return;
+      if (!me.ok || identityKey(await me.json()) !== pageOf) list = [];
+    }
   } catch { return; }
   apprList = list;
   orderApprovals();
   const n = list.filter(a => a.status === 'pending').length;
   const btn = document.getElementById('apprBtn');
   document.getElementById('apprN').textContent = n ? String(n) : '';
-  btn.classList.toggle('pri', n > 0);
+  btn.classList.toggle('pri', n > 0 && canDecide());
   // Keep the button while the panel is open even if the list just emptied.
   btn.hidden = list.length === 0 && !apprOpen;
   if (apprOpen) renderApprovals();
@@ -281,7 +295,7 @@ function approvalRow(a) {
     line.append(el('span', 'awhat', a.tool));
   }
   const act = el('span', 'aact');
-  if (pending) {
+  if (pending && canDecide()) {
     const ok = el('button', 'btn sm go', 'Approve');
     const no = el('button', 'btn sm', 'Deny');
     ok.addEventListener('click', () => decideApprovalUi(a.id, true));
@@ -324,11 +338,21 @@ document.getElementById('apprBtn').addEventListener('click', () => {
   document.getElementById('apprPanel').hidden = !apprOpen;
   if (apprOpen) { renderApprovals(); pollApprovals(); }
 });
-setInterval(pollApprovals, 3000);
 // Browsers slow the timers of a hidden tab: ask at once when it is shown again.
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollApprovals(); });
-pollApprovals();
 
+// Who the page is for; false while signed out or without an answer.
+async function askIdentity() {
+  try {
+    const r = await fetch('/api/me');
+    if (r.status === 401) { showLogin(); return false; }
+    if (!r.ok) return false;
+    const me = await r.json();
+    applyRole(me);
+    pageOf = identityKey(me);
+    return true;
+  } catch { return false; }
+}
 
 (async () => {
   // Share link: ?share=<token> logs in read-only, then we strip it from the URL
@@ -338,11 +362,12 @@ pollApprovals();
     try { await fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: share})}); } catch {}
     history.replaceState(null, '', location.pathname);
   }
-  try {
-    const r = await fetch('/api/me');
-    if (r.status === 401) { showLogin(); return; }
-    if (r.ok) applyRole(await r.json());
-  } catch {}
+  while (!await askIdentity()) await new Promise(r => setTimeout(r, 3000));
+  // Everything that asks for data starts here.
+  refresh();
+  pollApprovals();
+  setInterval(refresh, 3000);
+  setInterval(pollApprovals, 3000);
 })();
 const seq = new Map();  // app id -> last rendered thumbSeq (wall)
 let lastApps = [];
@@ -2561,7 +2586,7 @@ function renderAttention() {
   }
   const id = x => document.getElementById(x);
   id('attn').hidden = shown.length === 0;
-  setText(id('attnAskRule'), 'Waiting for you / ' + pending.length);
+  setText(id('attnAskRule'), (canDecide() ? 'Waiting for you / ' : 'Waiting for approval / ') + pending.length);
   setText(id('attnRule'), 'Not ok / ' + now.length);
   // (A request that stopped waiting under the pointer still has its row: asks, not pending.)
   id('attnAsk').hidden = !asks.length;
@@ -3303,6 +3328,3 @@ byId('sPairBtn').addEventListener('click', () => {
   const app = byId('sPairApp').value.trim();
   if (app) { mintPairCode(app); byId('sPairApp').value = ''; }
 });
-
-refresh();
-setInterval(refresh, 3000);
