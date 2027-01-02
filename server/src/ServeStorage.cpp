@@ -381,16 +381,18 @@ LogClear countTodaysLog(const fs::path& appDir, const string& date) {
     LogClear out;
     out.day = date;
     fs::path path = appDir / ("log-" + date + ".jsonl");
+    auto countLine = [&](string_view line) {
+        if (line.find("\"cap\"") != string_view::npos) {
+            Json row = jsafe::parse(line, jsafe::kMaxStoredNesting);
+            if (row.is_object() && row.contains("cap")) return;
+        }
+        ++out.lines;
+    };
     auto count = [&](istream& in) {
         string line;
         while (getline(in, line)) {
             out.bytes += line.size() + (in.eof() ? 0 : 1);
-            if (line.empty()) continue;
-            if (line.find("\"cap\"") != string::npos) {
-                Json row = jsafe::parse(line, jsafe::kMaxStoredNesting);
-                if (row.is_object() && row.contains("cap")) continue;
-            }
-            ++out.lines;
+            if (!line.empty()) countLine(line);
         }
         return !in.bad();
     };
@@ -398,8 +400,7 @@ LogClear countTodaysLog(const fs::path& appDir, const string& date) {
     bool packed = fs::exists(path.string() + ".lz4", ec);
     bool ok = !ec;
     if (ok && packed) {
-        istringstream in(lz4file::readDay(path));
-        ok = count(in);
+        out.bytes = lz4file::eachLine(path, countLine);
     } else if (ok) {
         bool exists = fs::exists(path, ec);
         ok = !ec;
@@ -526,20 +527,13 @@ LogClear clearTodaysLog(const fs::path& dataDir, const string& id, const string&
 // from the tail of its most recent on-disk log-YYYY-MM-DD.jsonl. Done per-app on
 // contact (not for every dir at boot) so long-gone apps aren't resurrected.
 // Caller holds g_appsMutex.
+constexpr size_t kLogPreloadBytes = 8 * 1024 * 1024;
 void preloadAppLogs(const fs::path& dataDir, const string& id, AppState& st) {
     if (st.preloaded) return;
     st.preloaded = true;
     auto days = dailyFiles(dataDir, id, "log-");
     if (days.empty()) return;
-    istringstream in(lz4file::readDay(days[0]));
-    deque<string> tail;
-    string ln;
-    while (getline(in, ln)) {
-        if (ln.empty()) continue;
-        tail.push_back(std::move(ln));
-        if (tail.size() > kLogRingSize) tail.pop_front();
-    }
-    for (auto& line : tail) {
+    for (auto& line : lz4file::lastLines(days[0], kLogRingSize, kLogPreloadBytes)) {
         try {
             Json j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting);
             st.logs.push_back(LogLine{st.nextLogSeq++, j.value("at", ""),

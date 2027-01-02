@@ -5,6 +5,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // Old daily JSONL files on the fleet server are stored as `<name>.jsonl.lz4`:
 // the standard LZ4 frame format (readable with `lz4cat`), written by hand
@@ -36,9 +37,13 @@ std::string readDay(const std::filesystem::path& plain);
 
 // The same text line by line, without the empty lines, holding a few
 // blocks (4 MB) at most however large the day is. A line over kMaxLine, which
-// is more than serve takes in one request, is left out.
+// is more than serve takes in one request, is left out. Returns the size of the text.
 constexpr std::size_t kMaxLine = 16 * 1024 * 1024;
-void eachLine(const std::filesystem::path& plain, const std::function<void(std::string_view)>& line);
+std::uint64_t eachLine(const std::filesystem::path& plain, const std::function<void(std::string_view)>& line);
+
+// The last `lines` lines of a day, at most maxBytes of them (but always the
+// last one). Of a plain day only the end is read.
+std::vector<std::string> lastLines(const std::filesystem::path& plain, std::size_t lines, std::size_t maxBytes);
 
 // True if the day has any stored content (plain or packed).
 bool dayExists(const std::filesystem::path& plain);

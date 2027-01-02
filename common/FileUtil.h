@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <string_view>
 #ifdef _WIN32
 #include <chrono>
 #include <fcntl.h>
@@ -76,8 +77,11 @@ inline int createForDirOwner(const std::filesystem::path& p, int flags) {
 // (created owner-only on POSIX), flushed and closed. The caller moves tmp into
 // place or removes it. False, and no file left, on any failure.
 // dirOwner as for writeAtomic. isTempSuffix() in FileUtil.cpp knows the form of the name.
-inline bool writeTemp(const std::filesystem::path& target, const std::string& data, bool sync,
-                      std::filesystem::path& tmp, bool dirOwner = false) {
+// `fill` gives the data in pieces: it calls its argument with each one, and
+// returns false to give up (also when that call returned false).
+using WritePiece = std::function<bool(std::string_view)>;
+inline bool writeTemp(const std::filesystem::path& target, const std::function<bool(const WritePiece&)>& fill,
+                      bool sync, std::filesystem::path& tmp, bool dirOwner = false) {
     namespace fs = std::filesystem;
     std::error_code ec;
     int fd = -1;
@@ -100,19 +104,24 @@ inline bool writeTemp(const std::filesystem::path& target, const std::string& da
         if (errno != EEXIST) return false;
     }
     if (fd < 0) return false;
-    size_t done = 0;
-    bool ok = true;
-    while (done < data.size()) {
+    auto write = [fd](std::string_view data) {
+        size_t done = 0;
+        while (done < data.size()) {
 #ifdef _WIN32
-        int n = ::_write(fd, data.data() + done,
-                         (unsigned)(std::min)(data.size() - done, (std::size_t)(std::numeric_limits<int>::max)()));
+            int n = ::_write(fd, data.data() + done,
+                             (unsigned)(std::min)(data.size() - done, (std::size_t)(std::numeric_limits<int>::max)()));
 #else
-        ssize_t n = ::write(fd, data.data() + done, data.size() - done);
+            ssize_t n = ::write(fd, data.data() + done, data.size() - done);
 #endif
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = false; break; }
-        done += (size_t)n;
-    }
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            done += (size_t)n;
+        }
+        return true;
+    };
+    bool ok;
+    try { ok = fill(write); }
+    catch (...) { ok = false; }
 #ifdef _WIN32
     if (ok && sync && ::_commit(fd) != 0) ok = false;
     if (::_close(fd) != 0) ok = false;
@@ -123,6 +132,10 @@ inline bool writeTemp(const std::filesystem::path& target, const std::string& da
 #endif
     if (!ok) { fs::remove(tmp, ec); return false; }
     return true;
+}
+inline bool writeTemp(const std::filesystem::path& target, const std::string& data, bool sync,
+                      std::filesystem::path& tmp, bool dirOwner = false) {
+    return writeTemp(target, [&](const WritePiece& write) { return write(data); }, sync, tmp, dirOwner);
 }
 
 // Write a file atomically: the data goes to a temp file in the same directory
@@ -138,6 +151,16 @@ inline bool writeAtomic(const std::filesystem::path& target, const std::string& 
     std::error_code ec;
     std::filesystem::path tmp;
     if (!writeTemp(target, data, sync, tmp, dirOwner)) return false;
+    if (!replaceFile(tmp, target)) { std::filesystem::remove(tmp, ec); return false; }
+    return true;
+}
+
+// The same with the data given in pieces (see writeTemp), for one too large to hold.
+inline bool writeAtomicPieces(const std::filesystem::path& target,
+                              const std::function<bool(const WritePiece&)>& fill) {
+    std::error_code ec;
+    std::filesystem::path tmp;
+    if (!writeTemp(target, fill, true, tmp)) return false;
     if (!replaceFile(tmp, target)) { std::filesystem::remove(tmp, ec); return false; }
     return true;
 }
