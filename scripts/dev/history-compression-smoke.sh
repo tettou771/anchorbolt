@@ -20,12 +20,15 @@
 #   5b. The same tree with only --keep-days 5 uses the old shared cutoff and
 #       24h complete thumbnail/status-image window.
 #   5c. Invalid retention counts fail quickly with one diagnostic line.
+#   6. Reading days from long ago: /api/days (what is stored, by kind, and how
+#      long each kind is kept), one day's events, the size limit of a day's
+#      heartbeats, refused dates, and who may read them.
 #
 #   scripts/dev/history-compression-smoke.sh <path to anchorbolt binary>
 #
 # Everything lives in a temp dir (honors TMPDIR); the server binds 127.0.0.1
 # on a free port. Needs python3, curl, jq; liblz4 is required on Linux (optional decode checks elsewhere).
-# Takes about twenty seconds.
+# Takes about thirty seconds.
 # Checked SMOKE_<NAME> overrides (empty = unset); plain PORT etc. ignored; SMOKE_PORT_MIN / SMOKE_PORT_MAX set the range (lib/ports.sh).
 set -u
 
@@ -58,6 +61,7 @@ fi
 
 VER=$("$SBIN" --version | awk '{print $2}')   # requests carry the checkout protocol range and this version
 source "$(cd "$(dirname "$0")" && pwd)/lib/ports.sh"
+source "$(cd "$(dirname "$0")" && pwd)/lib/day-files.sh"
 pick_port PORT BAD_PORT
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/ab-hcomp.XXXXXX") || exit 2
@@ -174,59 +178,6 @@ print("  liblz4: %s -> %d bytes, %d frame(s)" % (sys.argv[1].rsplit("/", 1)[-1],
 EOF
 }
 
-# fab_hb <file> <day> <rows> <first seq>: a day of heartbeats every 86400/rows s
-# shaped like a real venue's (fps, rssBytes, uptimeSec, frameCount, cpuPercent,
-# cpuThreadMaxPercent vary).
-fab_hb() {
-    python3 - "$@" <<'EOF'
-import json, random, sys
-path, day, n, seq = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
-rnd = random.Random(day)
-step = 86400 / n
-rss, frames = 412_000_000, 0
-with open(path, "w") as f:
-    for i in range(n):
-        s = int(i * step)
-        at = "%sT%02d:%02d:%02d" % (day, s // 3600, s // 60 % 60, s % 60)
-        fps = round(60 - abs(rnd.gauss(0, 0.6)), 2)
-        frames += int(fps * step)
-        rss += rnd.randint(-40000, 48000)
-        h = {"app": {"fps": fps, "frameCount": frames, "uptimeSec": round(s + 812.4 + rnd.random(), 1),
-                     "rssBytes": rss, "privateBytes": rss - 61_000_000 + rnd.randint(0, 9000),
-                     "cpuSeconds": round(s * 1.31 + 1060.5, 3),
-                     "pid": 48213, "version": "1.4.2"},
-             "venue": {"cpuPercent": round(rnd.uniform(118, 145), 1),
-                       "cpuThreadMaxPercent": round(rnd.uniform(70, 99), 1),
-                       "git": "3f9c2a1d7e8b6c5a4f3e2d1c0b9a8f7e6d5c4b3a",
-                       "machine": {"memTotalBytes": 34_359_738_368,
-                                   "memAvailBytes": 21_000_000_000 + rnd.randint(-80_000_000, 80_000_000)},
-                       "caps": {"control": True, "update": True, "reboot": True,
-                                "screenshots": True, "mcp": "ReadOnly"}}}
-        f.write(json.dumps({"at": at, "seq": seq + i, "health": h}, separators=(",", ":")) + "\n")
-EOF
-}
-fab_log() {  # <file> <day> <rows> <tag>
-    python3 - "$@" <<'EOF'
-import json, sys
-path, day, n, tag = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-with open(path, "w") as f:
-    for i in range(n):
-        s = i * 86400 // n
-        at = "%02d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)
-        f.write(json.dumps({"at": at, "src": "app",
-                            "text": "%s line %d: scene %d loaded" % (tag, i, i % 7)}) + "\n")
-EOF
-}
-fab_alert() {  # <file> <day> <tag>
-    python3 - "$@" <<'EOF'
-import json, sys
-path, day, tag = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(path, "w") as f:
-    for i, ev in enumerate(["down", "restart", "up"]):
-        f.write(json.dumps({"at": "%sT0%d:00:00" % (day, i + 1), "seq": 70000 + i,
-                            "event": ev, "text": "%s %s" % (tag, ev)}) + "\n")
-EOF
-}
 mcp_call() {  # $1 = tool, $2 = arguments JSON; prints the text result
     curl -s --max-time 30 -X POST -H 'Content-Type: application/json' \
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
@@ -510,6 +461,128 @@ check "--keep-log-days rejects -1" reject_count --keep-log-days -1
 check "--keep-log-days rejects abc" reject_count --keep-log-days abc
 check "--keep-days rejects abc" reject_count --keep-days abc
 check "--thumb-full-hours rejects 9000" reject_count --thumb-full-hours 9000
+
+log "6. days from long ago"
+DATA=$T/past-days
+APP=past
+URLP=$URL/api
+mkdir -p "$DATA/config" "$DATA/state" "$DATA/apps/$APP/thumbs"
+PD=$DATA/apps/$APP
+YEAR=$(day_ago 365) QUIET=$(day_ago 300) EVENTS=$(day_ago 200) GONE=$(day_ago 120)
+WIDE=$(day_ago 61) FLOOD=$(day_ago 60) MID=$(day_ago 50)
+fab_hb "$PD/heartbeat-$YEAR.jsonl" "$YEAR" 3000 1
+fab_alert "$PD/alert-$YEAR.jsonl" "$YEAR" yearago
+fab_hb "$PD/heartbeat-$QUIET.jsonl" "$QUIET" 10 10000
+fab_alert "$PD/alert-$EVENTS.jsonl" "$EVENTS" eventsonly
+fab_log "$PD/log-$GONE.jsonl" "$GONE" 5 gone
+fab_hb "$PD/heartbeat-$MID.jsonl" "$MID" 10 20000
+fab_log "$PD/log-$MID.jsonl" "$MID" 5 mid
+fab_alert "$PD/alert-$MID.jsonl" "$MID" mid
+fab_log "$PD/log-$TODAY.jsonl" "$TODAY" 5 today
+for day in "$GONE" "$MID" "$TODAY"; do
+    printf 'jpeg fixture' > "$PD/thumbs/$(printf %s "$day" | tr -d -)-120000.jpg"
+done
+# A day of wide rows (12 MB), and one of 1500 notes after three other events.
+python3 -I - "$PD" "$WIDE" "$FLOOD" <<'EOF'
+import json, sys
+folder, wide, flood = sys.argv[1:]
+stamp = lambda day, s: "%sT%02d:%02d:%02d" % (day, s // 3600, s // 60 % 60, s % 60)
+with open("%s/heartbeat-%s.jsonl" % (folder, wide), "w") as f:
+    for i in range(1200):
+        f.write(json.dumps({"at": stamp(wide, i * 60), "seq": 30000 + i,
+                            "health": {"app": {"fps": 60}, "pad": "x" * 10000}}) + "\n")
+with open("%s/alert-%s.jsonl" % (folder, flood), "w") as f:
+    for i in range(1503):
+        event = ("down", "restart", "alert")[i] if i < 3 else "note"
+        f.write(json.dumps({"at": stamp(flood, i), "seq": 40000 + i, "sp": "feed", "event": event,
+                            "text": "flood %d" % i, "origin": "cli"}) + "\n")
+EOF
+TOKEN=$("$SBIN" token agent new $APP --data "$DATA" | grep -o 'tc-[0-9a-f]*' | head -1)
+passes=$(packed_lines)
+start_serve --keep-heartbeat-days 400 --keep-event-days 400 --keep-log-days 100 --keep-image-days 100
+check "past-days startup pass ran" wait_lines 'retention: compressed' "$((passes + 1))"
+get() { curl -s --max-time 30 "$URLP/$1" > "$T/reply.json"; }
+reply() { jq -e "$@" "$T/reply.json" >/dev/null; }
+get_code() { curl -s --max-time 30 -o /dev/null -w '%{http_code}' "$@"; }
+
+curl -s --max-time 30 -D "$T/reply.head" "$URLP/days/$APP" > "$T/reply.json"
+check "days: each kind's stored days, newest first" \
+    reply --arg t "$TODAY" --arg y "$YEAR" --arg q "$QUIET" --arg e "$EVENTS" --arg w "$WIDE" --arg f "$FLOOD" --arg m "$MID" \
+    '.heartbeat == [$m, $w, $q, $y] and .event == [$m, $f, $e, $y] and .log == [$t, $m] and .image == [$t, $m]'
+check "days: today, and how long each kind is kept" \
+    reply --arg t "$TODAY" '.today == $t and .keepDays == {"heartbeat": 400, "event": 400, "log": 100, "image": 100}'
+ZONE=$(python3 -I -c 'import time; print("UTC" if time.strftime("%z") == "+0000" else "")')
+check "days: the server's time zone" reply --arg z "$ZONE" '(.zone | length) > 0 and ($z == "" or .zone == $z)'
+check "days: not truncated" reply 'has("truncated") | not'
+check "days: no browser or proxy keeps a copy" grep -qi '^cache-control: no-store' "$T/reply.head"
+check "logdays still lists the log's days only" \
+    sh -c "curl -s --max-time 30 '$URLP/logdays/$APP' | jq -e --arg t '$TODAY' --arg m '$MID' '.dates == [\$t, \$m]' >/dev/null"
+
+get "alert/$APP?date=$YEAR"
+check "events of a day a year ago" \
+    reply --arg d "$YEAR" '.date == $d and .total == 3 and .truncated == false and (.zone | length) > 0
+        and ([.alerts[].event] == ["down", "restart", "up"]) and (.alerts[0].at == $d + "T01:00:00")
+        and all(.alerts[]; keys == ["at", "event", "text"])'
+get "history/$APP?date=$YEAR"
+check "heartbeats of a day a year ago" \
+    reply --arg d "$YEAR" 'length > 900 and length <= 1200 and all(.[]; .at | startswith($d))'
+get "alert/$APP?date=$QUIET"
+check "a day without events: an empty list" reply '.alerts == [] and .total == 0 and .truncated == false'
+check "a resent event of that year is stored" \
+    test "$(post_late event "$YEAR" 1 '{"text":"late-year"}' alert)" = 200
+get "alert/$APP?date=$YEAR"
+check "the resent event is in the day, in time order" \
+    reply '.total == 4 and ([.alerts[].text][3] == "late-year") and .alerts[3].at[11:] == "12:00:00"'
+get "alert/$APP?date=$FLOOD"
+check "over 1000 events: notes go first, total counts all" \
+    reply '.total == 1503 and .truncated and (.alerts | length) == 1000
+        and ([.alerts[:3][].event] == ["down", "restart", "alert"])
+        and .alerts[3].text == "flood 506" and .alerts[-1].text == "flood 1502"
+        and all(.alerts[]; keys == ["at", "event", "origin", "text"])'
+get "history/$APP?date=$WIDE"
+check "a day of wide heartbeats stays under 8 MiB, first and last row kept" \
+    eval '[ "$(ab_stat "$T/reply.json" size)" -le 8388608 ] &&
+        reply "length > 500 and length < 1200 and .[0].seq == 30000 and .[-1].seq == 31199"'
+
+check "an event of today is stored" \
+    test "$(post_late event "$TODAY" 2 '{"text":"cleared-today"}' note)" = 200
+check "events cleared from the list" \
+    sh -c "curl -s --max-time 30 -X POST '$URLP/alert/$APP/clear' >/dev/null && curl -s --max-time 30 '$URLP/alert/$APP' | jq -e '.alerts == [] and has(\"next\")' >/dev/null"
+get "alert/$APP?date=$TODAY"
+check "today read by date still has the cleared event" reply '[.alerts[].text] == ["cleared-today"]'
+
+for route in history alert log thumbtimes; do
+    for bad in 2026-99-99 2026-02-30 20260102 ''; do
+        check "$route refuses date '$bad'" test "$(get_code "$URLP/$route/$APP?date=$bad")" = 400
+    done
+done
+
+# Readers: a viewer and a share link see the app; out of scope is 404.
+new_op() { "$SBIN" token operator new "$@" --data "$DATA" | grep -o 'op-[0-9a-zA-Z_-]*' | head -1; }
+sign_in() {  # name; the token comes on stdin
+    jq -Rc '{token: .}' | curl -s --max-time 30 -o /dev/null -c "$T/$1.jar" \
+        -H 'Content-Type: application/json' --data-binary @- "$URLP/login"
+}
+new_op root --role admin | sign_in root
+new_op vera --role viewer | sign_in viewer
+new_op omar --role viewer --scope app:elsewhere | sign_in outside
+for share in "share app:$APP" "othershare app:elsewhere"; do
+    jq -nc --arg scope "${share#* }" '{scope: [$scope]}' |
+        curl -s --max-time 30 -b "$T/root.jar" -H 'Content-Type: application/json' --data-binary @- \
+            "$URLP/admin/share/new" | jq -r .token | sign_in "${share%% *}"
+done
+for path in "days/$APP" "alert/$APP?date=$YEAR" "history/$APP?date=$YEAR"; do
+    for who in viewer share; do
+        check "$who reads $path" test "$(get_code -b "$T/$who.jar" "$URLP/$path")" = 200
+    done
+    for who in outside othershare; do
+        check "$who, out of scope: $path is 404" test "$(get_code -b "$T/$who.jar" "$URLP/$path")" = 404
+    done
+    check "not signed in: $path is 401" test "$(get_code "$URLP/$path")" = 401
+done
+check "out of scope, a bad date is 404 too" \
+    test "$(get_code -b "$T/outside.jar" "$URLP/alert/$APP?date=2026-99-99")" = 404
+stop_serve
 
 echo
 echo "summary:"

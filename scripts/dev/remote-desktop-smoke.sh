@@ -394,6 +394,7 @@ rd_visibility() {  # section, current RustDesk ID
         jar=$JAR_VW; [ "$who" != share ] || jar=$JAR_SH
         for path in /api/apps /api/me /api/tenant /api/alert/smoke /api/history/smoke \
                     /api/log/smoke "/api/log/smoke?date=$today" /api/logdays/smoke \
+                    /api/days/smoke "/api/alert/smoke?date=$today" "/api/history/smoke?date=$today" \
                     /api/thumbtimes/smoke '/api/logdownload/smoke?range=all'; do
             code=$(curl -s --max-time 10 -b "$jar" -o "$T/rd-answer" -w '%{http_code}' "$URL$path")
             check "$section. $who $path: HTTP 200" [ "$code" = 200 ]

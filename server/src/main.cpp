@@ -15,6 +15,7 @@
 #include "StoreLimits.h"
 #include "MessageLimit.h"
 #include "LogDayCap.h"
+#include "PastDays.h"
 #include "RecordGaps.h"
 #include "ScheduledHours.h"
 #include "Serve.h"
@@ -275,6 +276,8 @@ int main(int argc, char* argv[]) {
         if (cmd == "message-limit-selftest") return msglimit::cmdSelftest(rest);
         // Not in the help either: the server retention limits (StoreLimits.h).
         if (cmd == "limits-selftest") return limits::cmdSelftest(rest);
+        // Not in the help either: reading stored days back (PastDays.h).
+        if (cmd == "past-days-selftest") return pastday::cmdSelftest(rest);
         // Not in the help: signed login assertions and their claim boundaries.
         if (cmd == "assertion-selftest") return assertion::cmdSelftest(rest);
         // Not in the help: HTTPS policy and OpenID Connect claim/flow checks.

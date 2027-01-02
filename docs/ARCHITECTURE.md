@@ -763,7 +763,8 @@ httplib) on one port. It answers:
 - **Read** (for the dashboard): `GET /api/apps`, `/api/thumb/<id>`,
   `/api/image/<id>/<name>`, `/api/history/<id>` (heartbeat series),
   `/api/log/<id>?after=<seq>`, `/api/alert/<id>?after=<seq>`, `/api/tenant`
-  (the serve-wide description). Per app, `/api/apps` also gives
+  (the serve-wide description); for a day from the past see
+  [reading past days](#reading-past-days). Per app, `/api/apps` also gives
   `thumbAgeSec`, seconds since the newest thumbnail (a duplicate frame of a
   static screen counts; absent before the first), and `thumbEverySec`, the
   median of the last five gaps between thumbnails this serve received
@@ -1088,6 +1089,46 @@ it; the next hourly pass appends it to the `.lz4` as one more frame. The
 dashboard, the MCP tools and the export read both forms; for a backup or a
 manual look, `lz4cat heartbeat-<day>.jsonl.lz4` (plus the plain file, if any)
 gives the day.
+
+<a id="reading-past-days"></a>**Reading past days.** `GET /api/days/<id>` says which days an app has, and the
+`?date=YYYY-MM-DD` of the other read routes returns one of them. A day is a date
+of the server's local time, as in the file names. Every role and share links
+can read all the days that are left of the apps they see; an app outside the
+scope is 404. A date that is not in the calendar (`2026-02-30`) or not in this
+form is `400 bad date`; a date without records is an empty answer, not an error.
+Answers are `no-store` like the rest of `/api/`: late records can still be
+added to an old day.
+
+```json
+GET /api/days/lobby
+{"today": "2027-01-02", "zone": "UTC",
+ "keepDays": {"heartbeat": 400, "event": 400, "log": 100, "image": 100},
+ "heartbeat": ["2027-01-02", "2027-01-01"], "event": ["2026-12-30"],
+ "log": ["2027-01-02"], "image": ["2027-01-02"]}
+
+GET /api/alert/lobby?date=2026-12-30
+{"date": "2026-12-30", "zone": "UTC", "total": 1, "truncated": false,
+ "alerts": [{"at": "2026-12-30T01:00:03", "event": "restart", "text": "..."}]}
+```
+
+- `/api/days/<id>`: the days per kind, newest first, from the file names alone.
+  `image` is the days with thumbnails (status images are not counted).
+  `keepDays` is the retention above as this server runs it (0 = no age cutoff),
+  so a day past it can be told from a day without records. `zone` is today's
+  time zone, written as in the log cap's texts. Each kind lists its newest 4,000 days;
+  with more there is `"truncated": true`.
+- `/api/alert/<id>?date=`: that day's events from disk, in time order, with
+  `at`, `event`, `text` and, when stored, `origin`. Today is read from disk too,
+  so events from before a restart of serve or a Clear are in it. At most
+  1,000 events and 2 MiB: over that the oldest notes are left out first, then the
+  oldest of the other events. `total` counts all of them. `zone` is the zone
+  of that day at noon.
+- `/api/history/<id>?date=`: that day's heartbeats as an array, evenly thinned
+  to at most 1,200 rows (at one every 3 s, about one per 75 s) and 8 MiB, the last one
+  always included.
+- `/api/log/<id>?date=` (the newest 8,000 lines) and `/api/thumbtimes/<id>?date=`
+  (the times of the thumbnails; each one is `/api/thumb/<id>?ts=`).
+- `/api/logdays/<id>` lists the days of the log only.
 
 ---
 
