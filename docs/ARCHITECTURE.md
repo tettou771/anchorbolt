@@ -1087,7 +1087,9 @@ past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
 7x). A row resent later into such a day goes to a plain `<name>.jsonl` beside
 it; the next hourly pass appends it to the `.lz4` as one more frame. Compressing
 takes a few MB of memory however large the day is, and disk space for the new
-`.lz4` beside the old file until it has replaced it. The
+`.lz4` beside the old file until it has replaced it. After a start of serve the
+live log view of an app begins with the last 500 stored lines of its newest log day,
+and with at most 8 MiB of them: fewer lines when they are very wide. The
 dashboard, the MCP tools and the export read both forms; for a backup or a
 manual look, `lz4cat heartbeat-<day>.jsonl.lz4` (plus the plain file, if any)
 gives the day.
@@ -1138,6 +1140,18 @@ GET /api/alert/lobby?date=2026-12-30
   wait for their turn, in order, for up to 10 s. Beyond that the answer is
   `503` with `Retry-After: 5`. Requests without a `date` (the live views) are not
   counted and do not wait.
+- One reader has at most one of these reads running and four waiting, so that it
+  cannot keep the others out. A reader is an operator, in all their sessions and
+  browsers, or a share link, whoever opened it. In open mode nobody signs in, and
+  only the limits for all apply.
+- The MCP tools that read stored days (`search_logs`, `tail_logs`, `get_events`,
+  `get_health_history`) have places of their own: two running and six waiting, one
+  and three for a reader; beyond that the tool answers with an error that says to
+  try again. One answer has at most 4 MB.
+- Downloads (`/api/logdownload/<id>`) have places of their own too: four running
+  and two waiting, one and one for a reader, `503` beyond. A download is made while
+  it is sent, keeps its place until it ends, and has no size in front; if the log is
+  cleared or pruned meanwhile, it breaks off.
 
 ---
 

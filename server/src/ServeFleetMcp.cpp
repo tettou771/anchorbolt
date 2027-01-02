@@ -58,6 +58,7 @@
 #include "common/FileUtil.h"
 #include "common/Secret.h"
 #include "Lz4File.h"
+#include "PastDays.h"
 #include "common/Records.h"
 #include "common/Proto.h"
 #include "common/Frames.h"
@@ -302,6 +303,18 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         if (!refusal.empty()) return mcpError(refusal);
     }
 
+    // Reading stored days: a few calls at a time (PastDays.h), and answers
+    // of a few MB at most.
+    constexpr size_t kMaxAnswerBytes = 4 * 1024 * 1024;
+    shared_ptr<void> place;
+    if (name == "search_logs" || name == "tail_logs" || name == "get_events" || name == "get_health_history") {
+        static pastday::Gate gate(pastday::kMcpReads);
+        string reader = op ? readerOf(*op) : "";
+        if (op && reader.empty()) reader = "share";
+        place = gate.enter(reader);
+        if (!place) return mcpError("other stored days are being read, try again in a few seconds");
+    }
+
     if (name == "search_logs" || name == "tail_logs") {
         bool tailMode = (name == "tail_logs");
         string query = args.value("query", "");
@@ -309,59 +322,63 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         int days  = tailMode ? 1 : max(1, args.value("days", 7));
         int limit = tailMode ? max(1, args.value("lines", 50)) : max(1, args.value("limit", 100));
         vector<string> hits;
+        size_t bytes = 0;
+        bool full = false;
         auto files = dailyFiles(dataDir, app, "log-");
-        for (size_t fi = 0; fi < files.size() && (int)fi < days && (int)hits.size() < limit; ++fi) {
-            // Collect per file (oldest line first), then take from the END so
-            // "newest first across days" works without loading everything.
+        for (size_t fi = 0; fi < files.size() && (int)fi < days && (int)hits.size() < limit && !full; ++fi) {
+            // Per file (oldest line first) only the last matches are kept, as
+            // many as are still wanted.
             string date = files[fi].filename().string().substr(4, 10);
-            vector<string> lines;
-            istringstream in(lz4file::readDay(files[fi]));
-            string line;
-            while (getline(in, line)) {
+            pastday::LogTail lines;
+            size_t want = (size_t)limit - hits.size();
+            lz4file::eachLine(files[fi], [&](string_view line) {
                 Json j;
-                try { j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting); } catch (...) { continue; }
+                try { j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting); } catch (...) { return; }
                 string text = j.value("text", "");
                 if (!query.empty()) {
                     string lower = text;
                     transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-                    if (lower.find(query) == string::npos) continue;
+                    if (lower.find(query) == string::npos) return;
                 }
-                lines.push_back(withUtcOffset(date + " " + j.value("at", "")) + " " + logRowText(j));
-            }
-            for (auto it = lines.rbegin(); it != lines.rend() && (int)hits.size() < limit; ++it) {
-                hits.push_back(*it);
-            }
+                lines.add(withUtcOffset(date + " " + j.value("at", "")) + " " + logRowText(j), want, kMaxAnswerBytes - bytes);
+            });
+            bytes += lines.bytes;
+            full = bytes >= kMaxAnswerBytes || (lines.truncated && lines.rows.size() < want);
+            hits.insert(hits.end(), make_move_iterator(lines.rows.rbegin()), make_move_iterator(lines.rows.rend()));
         }
         if (hits.empty()) return mcpText(tailMode ? "no stored log lines" : "no matches");
         string out;
         for (auto& h : hits) out += h + "\n";
+        if (full) out += "(older lines left out: an answer has at most 4 MB)\n";
         return mcpText(out);
     }
 
     if (name == "get_events") {
         int limit = (int)clamp<int64_t>(jsafe::i64(args, "limit", 50), 1, 500);
         vector<string> out;
+        size_t bytes = 0;
+        bool full = false;
         auto files = dailyFiles(dataDir, app, "alert-");
-        for (size_t fi = 0; fi < files.size() && (int)out.size() < limit; ++fi) {
-            vector<string> lines;
-            istringstream in(lz4file::readDay(files[fi]));
-            string line;
-            while (getline(in, line)) {
+        for (size_t fi = 0; fi < files.size() && (int)out.size() < limit && !full; ++fi) {
+            pastday::LogTail lines;
+            size_t want = (size_t)limit - out.size();
+            lz4file::eachLine(files[fi], [&](string_view line) {
                 Json j;
-                try { j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting); } catch (...) { continue; }
+                try { j = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting); } catch (...) { return; }
                 string origin = jsafe::str(j, "origin");
                 string tag = jsafe::str(j, "event", "alert");
                 if (!origin.empty()) tag += ", " + (origin == "cli" ? "send-message" : origin);
                 string text = withUtcOffset(jsafe::str(j, "at")) + " [" + tag + "] " + jsafe::str(j, "text");
-                lines.push_back(msgtext::clean(text));
-            }
-            for (auto it = lines.rbegin(); it != lines.rend() && (int)out.size() < limit; ++it) {
-                out.push_back(*it);
-            }
+                lines.add(msgtext::clean(text), want, kMaxAnswerBytes - bytes);
+            });
+            bytes += lines.bytes;
+            full = bytes >= kMaxAnswerBytes || (lines.truncated && lines.rows.size() < want);
+            out.insert(out.end(), make_move_iterator(lines.rows.rbegin()), make_move_iterator(lines.rows.rend()));
         }
         if (out.empty()) return mcpText("no events recorded");
         string text;
         for (auto& l : out) text += l + "\n";
+        if (full) text += "(older events left out: an answer has at most 4 MB)\n";
         return mcpText(text);
     }
 
@@ -369,22 +386,35 @@ Json fleetToolCall(const fs::path& dataDir, const string& name, const Json& args
         int entries = max(1, args.value("entries", 60));
         auto files = dailyFiles(dataDir, app, "heartbeat-");
         if (files.empty()) return mcpText("no heartbeats recorded");
-        vector<Json> all;
-        istringstream in(lz4file::readDay(files[0]));
-        string line;
-        while (getline(in, line)) {
-            try { all.push_back(jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting)); } catch (...) {}
+        // Once to count the rows, once to take those wanted (fewer when they
+        // are too large for an answer, and then once more).
+        size_t total = 0;
+        vector<size_t> broken;   // lines that are no JSON
+        size_t at = 0;
+        lz4file::eachLine(files[0], [&](string_view line) {
+            try { Json row = jsafe::parseOrThrow(line, jsafe::kMaxStoredNesting); ++total; }
+            catch (...) { broken.push_back(at); }
+            ++at;
+        });
+        if (total == 0) return mcpText("no heartbeats recorded");
+        for (size_t n = min(total, (size_t)entries);;) {
+            Json out = Json::array();
+            size_t bytes = 0, seen = 0, taken = 0;
+            at = 0;
+            lz4file::eachLine(files[0], [&](string_view line) {
+                if (taken == n || binary_search(broken.begin(), broken.end(), at++)) return;
+                // Evenly spaced, ending with the newest.
+                if (seen++ != (n == 1 ? total - 1 : taken * (total - 1) / (n - 1))) return;
+                ++taken;
+                bytes += line.size();
+                if (bytes > kMaxAnswerBytes && n > 1) return;
+                Json e = jsafe::parse(line, jsafe::kMaxStoredNesting);
+                if (string t = jsafe::str(e, "at"); !t.empty()) e["at"] = withUtcOffset(t);
+                out.push_back(std::move(e));
+            });
+            if (bytes <= kMaxAnswerBytes || n == 1) return mcpJson(out);
+            n = max<size_t>(1, min(n / 2, (size_t)((double)n * (double)kMaxAnswerBytes / (double)bytes)));
         }
-        if (all.empty()) return mcpText("no heartbeats recorded");
-        Json out = Json::array();
-        // Evenly spaced, ending with the newest.
-        size_t n = min(all.size(), (size_t)entries);
-        for (size_t i = 0; i < n; ++i) {
-            Json& e = all[n == 1 ? all.size() - 1 : i * (all.size() - 1) / (n - 1)];
-            if (string at = jsafe::str(e, "at"); !at.empty()) e["at"] = withUtcOffset(at);
-            out.push_back(e);
-        }
-        return mcpJson(out);
     }
 
     if ((name == "list_screenshots" || name == "get_screenshot") && appSendsNoImages(app))

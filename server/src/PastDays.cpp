@@ -148,6 +148,7 @@ string history(const EachLine& lines, size_t maxRows, size_t maxBytes) {
     size_t total = 0;
     for (size_t i = 0; i < kSeconds; ++i) { first[i] = total; total += count[i]; }
     if (total == 0) return "[]";
+    int over = 0;
     for (size_t rows = maxRows;;) {
         size_t step = total <= rows ? 1
                     : rows < 2 ? 0                      // the last row only
@@ -167,8 +168,11 @@ string history(const EachLine& lines, size_t maxRows, size_t maxBytes) {
             if (bytes <= maxBytes || pick.size() == 1) pick[slot] = line;
         });
         if (bytes > maxBytes && pick.size() > 1) {
-            // Fewer rows, by how much these are over (at least one fewer).
-            rows = min(pick.size() - 1, (size_t)((double)pick.size() * (double)maxBytes / (double)bytes));
+            // Fewer rows, by how much these are over (at least one fewer). When
+            // that is not enough twice, a few rows are far wider than the
+            // others: then at most half as many, so that it ends soon.
+            size_t most = ++over > 2 ? pick.size() / 2 : pick.size() - 1;
+            rows = min(most, (size_t)((double)pick.size() * (double)maxBytes / (double)bytes));
             continue;
         }
         pick.erase(remove(pick.begin(), pick.end(), string()), pick.end());   // gone since the count
@@ -186,22 +190,37 @@ void LogTail::add(string row, size_t maxRows, size_t maxBytes) {
     }
 }
 
-shared_ptr<void> Gate::enter() {
+bool Gate::mayRun(const string& reader) const {
+    auto it = running_.find(reader);
+    return runningAll_ < limits_.running &&
+           (reader.empty() || it == running_.end() || it->second < limits_.readerRunning);
+}
+
+shared_ptr<void> Gate::enter(const string& reader) {
     unique_lock<mutex> lock(mutex_);
-    if (running_ >= maxRunning_ || !waiting_.empty()) {
-        if (waiting_.size() >= maxWaiting_) return nullptr;
+    // The first in line who may run; one whose reader is at its share lets
+    // the others pass.
+    auto next = [&] { return find_if(waiting_.begin(), waiting_.end(), [&](const Waiter& w) { return mayRun(w.reader); }); };
+    if (!mayRun(reader) || next() != waiting_.end()) {
+        size_t mine = (size_t)count_if(waiting_.begin(), waiting_.end(), [&](const Waiter& w) { return w.reader == reader; });
+        if (waiting_.size() >= limits_.waiting || (!reader.empty() && mine >= limits_.readerWaiting)) return nullptr;
         uint64_t me = next_++;
-        waiting_.push_back(me);
-        bool mine = turn_.wait_until(lock, chrono::steady_clock::now() + wait_,
-                                     [&] { return running_ < maxRunning_ && waiting_.front() == me; });
-        waiting_.erase(find(waiting_.begin(), waiting_.end(), me));
+        waiting_.push_back({me, reader});
+        bool turn = turn_.wait_until(lock, chrono::steady_clock::now() + limits_.wait, [&] {
+            auto it = next();
+            return it != waiting_.end() && it->ticket == me;
+        });
+        waiting_.erase(find_if(waiting_.begin(), waiting_.end(), [&](const Waiter& w) { return w.ticket == me; }));
         turn_.notify_all();   // the next in line may be free to go
-        if (!mine) return nullptr;
+        if (!turn) return nullptr;
     }
-    ++running_;
-    return shared_ptr<void>(this, [this](void*) {
+    ++running_[reader];
+    ++runningAll_;
+    return shared_ptr<void>(this, [this, reader](void*) {
         lock_guard<mutex> lock(mutex_);
-        --running_;
+        auto it = running_.find(reader);
+        if (--it->second == 0) running_.erase(it);
+        --runningAll_;
         turn_.notify_all();
     });
 }

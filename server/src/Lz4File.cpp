@@ -376,7 +376,7 @@ bool packDay(const fs::path& plain, PackStats& st) {
     }
     uint64_t taken = 0, rowBytes = 0;
     if (size > already) {
-        bool readable = true;
+        fs::path unread;   // the file that could not be read
         bool written = fileutil::writeAtomicPieces(pp, [&](const fileutil::WritePiece& write) {
             if (hasPacked) {
                 packed.clear();
@@ -384,19 +384,23 @@ bool packDay(const fs::path& plain, PackStats& st) {
                 string piece(kPlainPiece, 0);
                 while (packed.read(piece.data(), (streamsize)piece.size()) || packed.gcount() > 0)
                     if (!write(string_view(piece).substr(0, (size_t)packed.gcount()))) return false;
-                if (packed.bad()) return readable = false;
+                if (packed.bad()) { unread = pp; return false; }
                 packed.close();   // Windows does not replace an open file
             }
             in.clear();
             in.seekg((streamoff)already);
             auto frame = [&](string_view b) { rowBytes += b.size(); return write(b); };
-            if (!writeFrame(in, frame, taken)) { readable = !in.bad(); return false; }
+            if (!writeFrame(in, frame, taken)) {
+                if (in.bad()) unread = plain;
+                return false;
+            }
             // The plain file goes next: it must all be in the frame.
-            return readable = taken == size - already;
+            if (taken == size - already) return true;
+            unread = plain;
+            return false;
         });
         if (!written) {
-            logWarning("anchorbolt") << "retention: " << (readable ? "could not write " + pp.string()
-                                                                  : "could not read " + plain.string());
+            logWarning("anchorbolt") << "retention: could not " << (unread.empty() ? "write " + pp.string() : "read " + unread.string());
             return false;
         }
         syncDir(pp.parent_path());

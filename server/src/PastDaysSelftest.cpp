@@ -1,6 +1,7 @@
 #include "PastDays.h"
 #include "Lz4File.h"
 #include "ServeInternal.h"
+#include "ServeZipWriter.h"
 #include "common/FileUtil.h"
 
 #include <tc/utils/tcCompress.h>
@@ -21,7 +22,7 @@ using tc::Json;
 namespace pastday {
 namespace {
 struct Check {
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skipped = 0;
     void expect(bool ok, const string& what) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
@@ -378,14 +379,17 @@ void packChecks(Check& c) {
     string noise = rows(2 * block, 300, true);
     fs::remove(packed);
     put(plain, noise);
-    rlimit small = limit;
-    small.rlim_cur = block + 1000;
-    setrlimit(RLIMIT_FSIZE, &small);
+    rlimit lowered = limit;
+    lowered.rlim_cur = block + 1000;
+    setrlimit(RLIMIT_FSIZE, &lowered);
     bool ok = lz4file::packDay(plain, st);
     setrlimit(RLIMIT_FSIZE, &limit);
     signal(SIGXFSZ, handler);
     c.expect(!ok && get(plain) == noise && files() == 1, "no room for the .lz4: the plain day stays, no temp file");
     c.expect(lz4file::packDay(plain, st) && lz4file::readDay(plain) == noise, "packed once there is room");
+#else
+    cout << "SKIP 2 disk that fills up while compressing (POSIX only)" << endl;
+    c.skipped += 2;
 #endif
 }
 
@@ -424,7 +428,7 @@ void tailChecks(Check& c) {
 
 void gateChecks(Check& c) {
     using namespace chrono;
-    Gate gate(2, 2, seconds(20));
+    Gate gate({2, 2, 1, 1, seconds(20)});
     auto a = gate.enter(), b = gate.enter();
     c.expect(a && b, "two places");
     mutex m;
@@ -455,11 +459,101 @@ void gateChecks(Check& c) {
     second.join();
     held.clear();
     c.expect(gate.enter() != nullptr, "free again");
-    Gate quick(1, 1, milliseconds(50));
+    Gate quick({1, 1, 1, 1, milliseconds(50)});
     auto only = quick.enter();
     c.expect(!quick.enter(), "refused after the wait");
     only.reset();
     c.expect(quick.enter() != nullptr, "a wait given up leaves no place taken");
+
+    // One reader has one place and may wait twice; the others pass them.
+    Gate shared({2, 4, 1, 2, seconds(20)});
+    auto one = shared.enter("a");
+    c.expect(one != nullptr, "a reader's first place");
+    order.clear();
+    auto as = [&](int n, const char* reader) {
+        auto place = shared.enter(reader);
+        lock_guard<mutex> lock(m);
+        if (place) { order.push_back(n); held.push_back(place); }
+    };
+    vector<thread> threads;
+    threads.emplace_back(as, 1, "a");
+    this_thread::sleep_for(milliseconds(100));
+    threads.emplace_back(as, 2, "a");
+    this_thread::sleep_for(milliseconds(100));
+    c.expect(!shared.enter("a"), "a reader over its share is refused at once");
+    c.expect(size() == 0, "a free place does not go to a reader that has one");
+    auto other = shared.enter("b");
+    c.expect(other != nullptr, "another reader passes those who wait");
+    one.reset();
+    c.expect(reaches(1) && order[0] == 1, "then it is the first one's turn again");
+    { lock_guard<mutex> lock(m); held.clear(); }
+    c.expect(reaches(2) && order[1] == 2, "and the next one's");
+    for (auto& t : threads) t.join();
+    held.clear();
+    other.reset();
+    c.expect(shared.enter("a") && shared.enter("b"), "every place is free again");
+}
+
+void zipChecks(Check& c) {
+    using serveimpl::ZipWriter;
+    c.expect(ZipWriter::crc32("123456789") == 0xCBF43926u && ZipWriter::crc32("") == 0, "CRC-32");
+    c.expect(ZipWriter::crc32("6789", ZipWriter::crc32("12345")) == 0xCBF43926u, "CRC-32 in pieces");
+    auto get = [](const string& b, size_t at, int n) {
+        uint64_t v = 0;
+        for (int i = n; i-- > 0;) v = v << 8 | (unsigned char)b.at(at + (size_t)i);
+        return v;
+    };
+    struct Entry { string name, data; bool operator==(const Entry& o) const { return name == o.name && data == o.data; } };
+    // Read an archive from its end, as an unzipper does.
+    auto read = [&](const string& z, bool& wide) {
+        vector<Entry> out;
+        size_t end = z.size() - 22;
+        if (get(z, end, 4) != 0x06054b50) throw runtime_error("no end record");
+        uint64_t n = get(z, end + 10, 2), at = get(z, end + 16, 4);
+        wide = n == 0xFFFF;
+        if (wide) {
+            if (get(z, end - 20, 4) != 0x07064b50) throw runtime_error("no locator");
+            size_t end64 = (size_t)get(z, end - 12, 8);
+            if (get(z, end64, 4) != 0x06064b50) throw runtime_error("no ZIP64 end record");
+            n = get(z, end64 + 32, 8);
+            at = get(z, end64 + 48, 8);
+        }
+        for (; n > 0; --n) {
+            if (get(z, at, 4) != 0x02014b50) throw runtime_error("no directory entry");
+            uint64_t crc = get(z, at + 16, 4), size = get(z, at + 24, 4), name = get(z, at + 28, 2), extra = get(z, at + 30, 2);
+            uint64_t from = get(z, at + 42, 4);
+            string label = z.substr(at + 46, name);
+            size_t x = at + 46 + name + 4;
+            if (size == 0xFFFFFFFFu) { size = get(z, x, 8); x += 16; }
+            if (from == 0xFFFFFFFFu) from = get(z, x, 8);
+            if (get(z, from, 4) != 0x04034b50 || get(z, from + 14, 4) != crc) throw runtime_error("no local header");
+            string data = z.substr(from + 30 + get(z, from + 26, 2) + get(z, from + 28, 2), size);
+            if (ZipWriter::crc32(data) != crc) throw runtime_error("wrong CRC");
+            out.push_back({label, data});
+            at += 46 + name + extra;
+        }
+        return out;
+    };
+    const vector<Entry> entries = {{"logs.txt", string(5000, 'l')}, {"empty", ""}, {"thumbs/a.jpg", string("\0\xff\n", 3)}, {"z", "z"}};
+    auto make = [&](uint64_t maxBytes, size_t maxEntries) {
+        string z;
+        ZipWriter w([&](string_view b) { z += b; return true; }, maxBytes, maxEntries);
+        bool ok = true;
+        for (const auto& e : entries) ok = w.add(e.name, e.data) && ok;
+        if (!w.finish() || !ok) throw runtime_error("writer");
+        return z;
+    };
+    bool wide = true;
+    string plain = make(0xFFFFFFFFu, 0xFFFF);
+    c.expect(read(plain, wide) == entries && !wide && get(plain, 4, 2) == 20, "an archive within the limits is a plain one");
+    c.expect(read(make(5001, 0xFFFF), wide) == entries && wide, "offsets past the limit");
+    c.expect(read(make(100, 0xFFFF), wide) == entries && wide, "sizes and offsets past the limit");
+    c.expect(read(make(0xFFFFFFFFu, 4), wide) == entries && wide, "as many entries as the limit");
+    int writes = 0;
+    ZipWriter broken([&](string_view) { return ++writes < 3; });
+    c.expect(!broken.add("a", "1") || !broken.add("b", "2"), "a failed write is told");
+    broken.finish();
+    c.expect(writes == 3, "and nothing is written after it");
 }
 
 void historyChecks(Check& c) {
@@ -495,8 +589,16 @@ void historyChecks(Check& c) {
 
     string odd = R"({"n":1})" "\n" + row(3) + R"({"at":"soon","n":2})" "\n" + row(2);
     c.expect(picked(odd, 1200, roomy) == vector<int>{1, 2, 2, 3}, "rows without a time come first");
-    string growing = text;
+    // The first row, which is always taken, leaves room for little else: each
+    // pass alone would only learn that one row fewer is not enough.
+    string uneven = row(0, 99000);
+    for (int i = 1; i < 2000; ++i) uneven += row(i);
     int pass = 0;
+    auto narrow = pastday::history([&](const function<void(string_view)>& line) { ++pass; in(uneven)(line); }, 1200, 99100);
+    c.expect(pass <= 14 && narrow.size() <= 99100 && jsafe::parseOrThrow(narrow).back().at("n") == 1999,
+             "very uneven rows: " + to_string(pass) + " passes over the day");
+    string growing = text;
+    pass = 0;
     auto grown = pastday::history([&](const function<void(string_view)>& line) {
         if (pass++ == 1) growing = row(0) + growing + row(5000) + row(5001);
         in(growing)(line);
@@ -532,6 +634,7 @@ int cmdSelftest(const vector<string>& args) {
         packChecks(c);
         tailChecks(c);
         gateChecks(c);
+        zipChecks(c);
         historyChecks(c);
         c.expect(serveimpl::dayZoneText("nonsense") == "server time", "no zone for no date");
         auto today = serveimpl::localStampMs(serveimpl::nowUnixMs(), "%Y-%m-%d");
@@ -542,7 +645,9 @@ int cmdSelftest(const vector<string>& args) {
         cerr << "past-days-selftest: " << c.fails << " of " << c.checks << " checks failed" << endl;
         return 1;
     }
-    cout << "past-days-selftest: all " << c.checks << " checks passed" << endl;
+    cout << "past-days-selftest: all " << c.checks << " checks passed";
+    if (c.skipped) cout << " (" << c.skipped << " skipped on this platform)";
+    cout << endl;
     return 0;
 }
 

@@ -139,6 +139,11 @@ Json loadTenant(const fs::path& dataDir) {
 
 // A missing operator sees apps only while the server is in open mode.
 // *unreadable: not seen because the app's group could not be read.
+string readerOf(const token::Operator& op) {
+    if (!op.id.empty()) return "id " + op.id;
+    return op.name == "share" ? "" : "name " + op.name;
+}
+
 bool opSeesApp(const optional<token::Operator>& op, const string& dataDir,
                const string& appId, bool* unreadable) {
     // Always with the flag: groupOf() then answers for access, not for display.
