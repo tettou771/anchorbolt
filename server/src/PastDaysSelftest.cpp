@@ -22,7 +22,7 @@ using tc::Json;
 namespace pastday {
 namespace {
 struct Check {
-    int checks = 0, fails = 0;
+    int checks = 0, fails = 0, skipped = 0;
     void expect(bool ok, const string& what) {
         ++checks;
         if (!ok) { ++fails; cerr << "FAIL " << what << endl; }
@@ -387,6 +387,9 @@ void packChecks(Check& c) {
     signal(SIGXFSZ, handler);
     c.expect(!ok && get(plain) == noise && files() == 1, "no room for the .lz4: the plain day stays, no temp file");
     c.expect(lz4file::packDay(plain, st) && lz4file::readDay(plain) == noise, "packed once there is room");
+#else
+    cout << "SKIP 2 disk that fills up while compressing (POSIX only)" << endl;
+    c.skipped += 2;
 #endif
 }
 
@@ -642,7 +645,9 @@ int cmdSelftest(const vector<string>& args) {
         cerr << "past-days-selftest: " << c.fails << " of " << c.checks << " checks failed" << endl;
         return 1;
     }
-    cout << "past-days-selftest: all " << c.checks << " checks passed" << endl;
+    cout << "past-days-selftest: all " << c.checks << " checks passed";
+    if (c.skipped) cout << " (" << c.skipped << " skipped on this platform)";
+    cout << endl;
     return 0;
 }
 
