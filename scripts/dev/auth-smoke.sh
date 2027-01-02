@@ -173,15 +173,18 @@ share_cookies() {
             path="Cookie: $share=$tok"
             [ "$state" = alone ] || path="$admin; $share=$tok"
             codes=
-            for get in /api/apps /api/approvals /api/thumb/none /api/log/none '/api/logdownload/none?range=today' /api/admin/operators; do
+            for get in /api/apps /api/approvals /api/thumb/none /api/log/none '/api/logdownload/none?range=today' \
+                /api/days/none '/api/alert/none?date=2027-01-01' '/api/history/none?date=2027-01-01' \
+                /api/live/none/stream /api/e2e /api/admin/operators; do
                 req -H "$path" "$URL$get"; codes="$codes $CODE/$(set_cookies)"
             done
-            for post in /api/approvals/decide /api/command/none /api/admin/share/new /api/my/login-code /mcp; do
+            for post in /api/approvals/decide /api/command/none /api/admin/share/new /api/my/login-code \
+                /api/e2e/enable /mcp; do
                 req "$@" -H "$path" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL$post"
                 codes="$codes $CODE/$(set_cookies)"
             done
             check "$share: $what share $state a login: 401 for every request, and the cookie stays (status/cookies$codes)" \
-                is "$codes" " 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0"
+                is "$codes" " 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0 401/0"
             req "$@" -H "$path" "$URL/api/me"
             check "$share: $what share $state a login: /api/me is 401 and drops the cookie, $attrs" \
                 eval 'is "$CODE" 401 && cookie "$share" dropped-$attrs && [ "$(set_cookies)" = 1 ]'

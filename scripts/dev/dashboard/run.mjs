@@ -1104,12 +1104,24 @@ with open(sys.argv[1], 'a') as lock:
     await ev(`[...cardsSeen].join()`));
   // The session of this browser changes under the page, as from another tab: the
   // share link is left, then one is opened while the operator's own page is open.
-  const noOtherCard = `(() => { window.stale = true;
-    new MutationObserver(() => { if (document.querySelectorAll('#grid .card').length > 1) console.error('another card in the stale shared view'); })
-      .observe(document.getElementById('grid'), { childList: true }); })()`;
+  const nothingMore = `(() => { window.stale = true;
+    new MutationObserver(() => {
+      const more = [
+        document.querySelectorAll('#grid .card').length > 1 && 'another card',
+        (document.querySelector('#attnApprovals button, #apprPanel button') ||
+         ['attnApprovals', 'apprPanel'].some(id => document.getElementById(id).textContent.includes('${MARK}'))) && 'approvals to decide',
+        document.querySelector('#dRd .rdId, #dRd .rdAlias, #dRd a, #dRd button') && 'remote desktop details',
+      ].filter(Boolean).join(', ');
+      if (more) console.error('in the stale shared view: ' + more);
+    }).observe(document.body, { childList: true, characterData: true, subtree: true }); })()`;
+  const openRd = async () => {   // the detail with the remote desktop box
+    await click(`#app-${APP}`);
+    await until(`document.querySelectorAll('#dRd .rdRow').length === 4`);
+  };
   waitingCall = await aiCall();
   await until(`!!${row}`);
-  await ev(noOtherCard);
+  await openRd();
+  await ev(nothingMore);
   await ev(`fetch('/api/share/exit', { method: 'POST' }).then(() => 0)`);
   check('share link left in another tab: the page loads again as the operator', await until(`!window.stale && typeof refresh === 'function' &&
     !sharedView && myRole === 'operator' && !!${row}`, 10000));
@@ -1130,6 +1142,7 @@ with open(sys.argv[1], 'a') as lock:
     await send('Page.navigate', { url: URL + '/?share=' + token });
     check(how + ': the shared view was open', await until(`typeof refresh === 'function' && sharedView && lastApps.length === 1 && !!${row} &&
       document.querySelectorAll('#grid .card').length === 1`));
+    await openRd();
     await ev(`(() => { window.stale = true; window.heldFetch = window.fetch; window.fetch = () => new Promise(() => {}); })()`);
     await end(createHash('sha256').update(token).digest('hex'));
     const answers = await ev(`(async () => { const a = [];
@@ -1140,7 +1153,7 @@ with open(sys.argv[1], 'a') as lock:
       return a.join(); })()`);
     check(how + ': every request of the stale page is refused, a decision too, also the second time', answers === '401,401,401,401,401,401,401,401', answers);
     check(how + ': the call still waits', (await asAdmin('/api/approvals')).some((x) => x.id === waitingCall && x.status === 'pending'));
-    await ev(noOtherCard);
+    await ev(nothingMore);
     await ev(`window.fetch = window.heldFetch`);
     check(how + ': the page loads again as the operator, with everything of his', await until(`!window.stale && typeof refresh === 'function' &&
       !sharedView && myRole === 'operator' && document.getElementById('shareBadge').hidden && document.getElementById('login').hidden &&
