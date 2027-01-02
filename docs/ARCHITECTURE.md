@@ -2072,7 +2072,8 @@ Names follow `--public-url` only. `Secure` is set with an https `--public-url`,
 or, with no `--public-url`, when `X-Forwarded-Proto` says the request arrived as
 https. Cookie names match exactly; a name sent twice counts as no cookie, so a
 stray second cookie of the same name (for example one set for a parent domain)
-makes the browser count as signed out until it is removed. Parsing is capped
+makes the browser count as signed out until it is removed. A share link's cookie
+sent twice is refused like one that has ended. Parsing is capped
 at 64 KiB / 300 cookie pieces; exceeding either means no cookies. Every HTTP
 route is listed with who may call it in
 `server/src/HttpAuth.cpp`; `serve` refuses to start if a route is missing from that list.

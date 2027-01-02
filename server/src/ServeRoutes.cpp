@@ -512,13 +512,14 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     // session (browser-session cookie) that OVERLAYS it while present — so
     // opening a share link shows the shared view without forgetting who you
     // are; exiting the share (or closing the browser) restores the login.
-    // A share cookie that no longer verifies (revoked, expired) is refused like
-    // any other bad credential, never replaced by the login underneath: the page
+    // A share cookie that no longer verifies (revoked, expired), or that came
+    // twice (read as empty), is refused like any other bad credential, never replaced by the login underneath: the page
     // that sends it still shows the share. GET /api/me, which a page asks before
     // anything else, drops that cookie; then the browser is its login again.
     auto cookieToken = [](const httplib::Request& req) -> string {
-        string sh = httpauth::cookieValue(req, g_cookieNames.share);
-        return sh.empty() ? httpauth::cookieValue(req, g_cookieNames.session) : sh;
+        bool twice = false;
+        string sh = httpauth::cookieValue(req, g_cookieNames.share, &twice);
+        return sh.empty() && !twice ? httpauth::cookieValue(req, g_cookieNames.session) : sh;
     };
     // Minimum-role gate: viewer=1 operator=2 admin=3. Open mode admits all.
     auto requireRole = [dataDir, cookieToken](const httplib::Request& req,
@@ -1016,7 +1017,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (!op) {
             // See cookieToken. Only here: any other answer that dropped the cookie
             // would let the page that got it go on as the login underneath.
-            if (!httpauth::cookieValue(req, g_cookieNames.share).empty())
+            bool twice = false;
+            if (!httpauth::cookieValue(req, g_cookieNames.share, &twice).empty() || twice)
                 res.set_header("Set-Cookie", g_cookieNames.share + "=" + cookieFlags(req) + "; Max-Age=0");
             res.status = 401;
             res.set_content("unauthorized", "text/plain");

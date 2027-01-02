@@ -10,8 +10,8 @@
 #   d. own-name replacement and open-mode bootstrap keep the browser signed in
 #   e. removing config/ or the data directory keeps sign-in required
 #   f. an empty sessions file at startup is moved aside and sign-in recovers
-#   g. a share link's cookie beside a login: valid, never valid, revoked and
-#      expired; what each request answers, and who drops the cookie
+#   g. a share link's cookie beside a login: valid, sent twice, never valid,
+#      revoked and expired; what each request answers, and who drops the cookie
 #
 #   scripts/dev/auth-smoke.sh [path to anchorbolt-server binary]
 #
@@ -157,8 +157,9 @@ share_cookies() {
         check "$share: a valid share link is the shared view$([ "$path" = "Cookie: $share=$tok" ] || echo ", over a login too")" \
             eval 'is "$CODE" 200 && body_is ".share == true and .role == \"viewer\"" && [ "$(set_cookies)" = 0 ]'
     done
-    for what in garbage revoked expired; do
+    for what in twice garbage revoked expired; do
         case $what in
+            twice) new_share; tok="$tok; $share=$tok" ;;   # a valid one, two times
             garbage) tok=sh-never-minted ;;
             revoked)
                 new_share
@@ -195,6 +196,8 @@ share_cookies() {
     req -H "$admin; $share=$tok" -H "Authorization: Bearer $(jq -r .token <<< "$LOGIN_BODY")" -H 'Content-Type: application/json' \
         -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$URL/mcp"
     check "$share: an MCP client's own token is not affected by it" is "$CODE" 200
+    req -H "$admin; $cookie=$session" "$URL/api/me"
+    check "$share: the login's cookie twice is no login, and is not dropped" eval 'is "$CODE" 401 && [ "$(set_cookies)" = 0 ]'
     req "$URL/api/me"
     check "$share: no cookie, nothing to drop" eval 'is "$CODE" 401 && [ "$(set_cookies)" = 0 ]'
 }
