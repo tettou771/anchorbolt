@@ -5,6 +5,7 @@
 #include <tc/utils/tcCompress.h>
 
 #include <fstream>
+#include <istream>
 #include <vector>
 
 #ifndef _WIN32
@@ -24,6 +25,7 @@ constexpr uint32_t kFrameMagic = 0x184D2204;
 constexpr uint32_t kSkippableMagic = 0x184D2A50;   // low 4 bits are free
 constexpr uint32_t kStoredBit = 0x80000000;
 constexpr size_t kMaxBlock = 4 * 1024 * 1024;
+constexpr size_t kPlainPiece = 256 * 1024;
 
 // Frame descriptor we always write:
 //   FLG 0x60 = version 01, block independence, no block checksum,
@@ -114,62 +116,86 @@ bool appendFrame(string& out, const string& data) {
     return true;
 }
 
-bool decode(const string& in, string& out, size_t* lastFrameAt) {
-    size_t p = 0;
-    vector<char> buf;
-    while (p < in.size()) {
-        if (in.size() - p < 4) return false;
-        uint32_t magic = get32(in, p);
-        p += 4;
+namespace {
+
+// A string as a stream, without copying it.
+struct StringBuf : streambuf {
+    explicit StringBuf(const string& s) {
+        char* p = const_cast<char*>(s.data());
+        setg(p, p, p + s.size());
+    }
+};
+
+// Decode every frame of `in`: `bytes` gets each block's content (never
+// empty), `frameDone` runs after each complete frame. At most one block is
+// held. False on a malformed stream, after what decoded before the error.
+bool decodeFrames(istream& in, const function<void(string_view)>& bytes, const function<void()>& frameDone) {
+    auto read = [&](char* to, size_t n) {
+        in.read(to, (streamsize)n);
+        return (size_t)in.gcount() == n;
+    };
+    string four(4, 0);
+    auto read32 = [&](uint32_t& v) {
+        if (!read(four.data(), 4)) return false;
+        v = get32(four, 0);
+        return true;
+    };
+    vector<char> buf, block;
+    while (in.peek() != char_traits<char>::eof()) {
+        uint32_t magic = 0;
+        if (!read32(magic)) return false;
         if ((magic & 0xFFFFFFF0u) == kSkippableMagic) {
-            if (in.size() - p < 4) return false;
-            uint32_t n = get32(in, p);
-            p += 4;
-            if (in.size() - p < n) return false;
-            p += n;
+            uint32_t n = 0;
+            if (!read32(n)) return false;
+            in.ignore((streamsize)n);
+            if ((uint64_t)in.gcount() != n) return false;
             continue;
         }
-        if (magic != kFrameMagic || in.size() - p < 3) return false;
-        unsigned char flg = (unsigned char)in[p], bd = (unsigned char)in[p + 1];
+        char header[16];
+        if (magic != kFrameMagic || !read(header, 2)) return false;
+        unsigned char flg = (unsigned char)header[0], bd = (unsigned char)header[1];
         if ((flg >> 6) != 1) return false;                // version
         if (!(flg & 0x20)) return false;                  // linked blocks: not supported
         if (flg & 0x01) return false;                     // dictionary: not supported
         bool blockSum = flg & 0x10, contentSum = flg & 0x04;
-        size_t header = 2 + ((flg & 0x08) ? 8 : 0) + 1;   // FLG BD [size] HC
-        if (in.size() - p < header) return false;
-        p += header;
+        if (!read(header, ((flg & 0x08) ? 8 : 0) + 1)) return false;   // [size] HC
         int bsid = (bd >> 4) & 7;
         if (bsid < 4) return false;
         size_t maxBlock = (size_t)1 << (8 + 2 * bsid);   // 4:64K 5:256K 6:1M 7:4M
         if (buf.size() < maxBlock) buf.resize(maxBlock);
-        size_t frameAt = out.size();
         for (;;) {
-            if (in.size() - p < 4) return false;
-            uint32_t sz = get32(in, p);
-            p += 4;
+            uint32_t sz = 0;
+            if (!read32(sz)) return false;
             if (sz == 0) break;   // EndMark
             size_t len = sz & ~kStoredBit;
-            if (len > maxBlock || in.size() - p < len) return false;
-            if (sz & kStoredBit) {
-                out.append(in, p, len);
-            } else {
-                int n = trussc::decompress(in.data() + p, len, buf.data(), maxBlock, trussc::Codec::LZ4);
+            if (len > maxBlock) return false;
+            if (block.size() < len) block.resize(len);
+            if (!read(block.data(), len)) return false;
+            string_view content(block.data(), len);
+            if (!(sz & kStoredBit)) {
+                int n = trussc::decompress(block.data(), len, buf.data(), maxBlock, trussc::Codec::LZ4);
                 if (n < 0) return false;
-                out.append(buf.data(), (size_t)n);
+                content = string_view(buf.data(), (size_t)n);
             }
-            p += len;
-            if (blockSum) {
-                if (in.size() - p < 4) return false;
-                p += 4;
-            }
+            if (!content.empty()) bytes(content);
+            if (blockSum && !read(header, 4)) return false;
         }
-        if (contentSum) {
-            if (in.size() - p < 4) return false;
-            p += 4;
-        }
-        if (lastFrameAt) *lastFrameAt = frameAt;
+        if (contentSum && !read(header, 4)) return false;
+        frameDone();
     }
     return true;
+}
+
+} // namespace
+
+bool decode(const string& in, string& out, size_t* lastFrameAt) {
+    StringBuf buf(in);
+    istream stream(&buf);
+    size_t frameAt = out.size();
+    return decodeFrames(stream, [&](string_view b) { out += b; }, [&] {
+        if (lastFrameAt) *lastFrameAt = frameAt;
+        frameAt = out.size();
+    });
 }
 
 // Lock-free against packDay(), which renames the new .lz4 into place and only
@@ -179,22 +205,74 @@ bool decode(const string& in, string& out, size_t* lastFrameAt) {
 //   - .lz4 read after the rename: its last frame equals the plain file we
 //     hold, and alreadyPacked() drops that copy.
 // Rows appended after the rename go to a new plain file, which a later read sees.
-string readDay(const fs::path& plain) {
+//
+// The comparison runs while the frames go by, so no more than a block is held:
+// each frame is compared with the start of the plain file as it is decoded.
+void readPieces(const fs::path& plain, const function<void(string_view)>& piece) {
     ifstream plainIn(plain, ios::binary);
-    string out;
-    size_t lastFrameAt = string::npos;
-    string packed;
+    char last = '\n';
+    uint64_t packedAlready = 0;   // leading bytes of the plain file that are the last frame
     fs::path pp = packedPath(plain);
-    if (slurp(pp, packed) && !packed.empty()) {
-        if (!decode(packed, out, &lastFrameAt))
+    if (ifstream packed(pp, ios::binary); packed) {
+        bool same = true;
+        uint64_t frameBytes = 0;
+        string start;
+        bool whole = decodeFrames(packed, [&](string_view b) {
+            packedAlready = 0;
+            if (same) {
+                start.resize(b.size());
+                same = plainIn.read(start.data(), (streamsize)b.size()) && start == b;
+            }
+            frameBytes += b.size();
+            last = b.back();
+            piece(b);
+        }, [&] {
+            packedAlready = same ? frameBytes : 0;
+            same = true;
+            frameBytes = 0;
+            plainIn.clear();
+            plainIn.seekg(0);
+        });
+        if (!whole)
             logWarning("anchorbolt") << pp.string() << " is damaged; showing the part that decodes";
     }
-    string rows;
-    if (plainIn) slurp(plainIn, rows);
-    if (lastFrameAt != string::npos) rows.erase(0, alreadyPacked(out, lastFrameAt, rows));
-    if (!out.empty() && out.back() != '\n' && !rows.empty()) out += '\n';
-    out += rows;
+    if (!plainIn.is_open()) return;
+    plainIn.clear();
+    plainIn.seekg((streamoff)packedAlready);
+    string rows(kPlainPiece, 0);
+    while (plainIn.read(rows.data(), (streamsize)rows.size()) || plainIn.gcount() > 0) {
+        if (last != '\n') piece("\n");
+        last = '\n';
+        piece(string_view(rows).substr(0, (size_t)plainIn.gcount()));
+    }
+}
+
+string readDay(const fs::path& plain) {
+    string out;
+    readPieces(plain, [&](string_view b) { out += b; });
     return out;
+}
+
+void eachLine(const fs::path& plain, const function<void(string_view)>& line) {
+    string begun;        // a line that goes on in the next piece
+    bool skip = false;   // ... and is longer than kMaxLine
+    readPieces(plain, [&](string_view b) {
+        while (!b.empty()) {
+            size_t nl = b.find('\n');
+            string_view part = b.substr(0, nl);
+            if (begun.size() + part.size() > kMaxLine) { skip = true; begun.clear(); }
+            if (nl == string_view::npos) {
+                if (!skip) begun += part;
+                return;
+            }
+            if (!skip && begun.empty() && !part.empty()) line(part);
+            else if (!skip && !begun.empty()) line(begun += part);
+            begun.clear();
+            skip = false;
+            b.remove_prefix(nl + 1);
+        }
+    });
+    if (!begun.empty()) line(begun);
 }
 
 bool dayExists(const fs::path& plain) {

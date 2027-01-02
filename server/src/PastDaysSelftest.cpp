@@ -1,8 +1,13 @@
 #include "PastDays.h"
+#include "Lz4File.h"
 #include "ServeInternal.h"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <random>
+#include <sstream>
+#include <thread>
 
 using namespace std;
 using tc::Json;
@@ -81,23 +86,39 @@ void listChecks(Check& c) {
     c.expect(!list(temp.path, 3).truncated, "exactly at the limit");
 }
 
+EachLine in(const string& text) {
+    return [&text](const function<void(string_view)>& line) {
+        istringstream lines(text);
+        string l;
+        while (getline(lines, l)) if (!l.empty()) line(l);
+    };
+}
+
+vector<Json> parsed(const Events& e) {
+    vector<Json> out;
+    for (const auto& r : e.rows) out.push_back(jsafe::parseOrThrow(r));
+    return out;
+}
+
 void eventChecks(Check& c) {
-    auto none = events("");
+    const string empty;
+    auto none = events(in(empty));
     c.expect(none.rows.empty() && none.total == 0, "no events");
     string text = eventRow(stamp(300), "up", "third") + "\n{broken\n17\n" +
         R"({"at":"2026-01-02T00:02:00","seq":7,"sp":"abcd","event":"alert","text":"second","origin":"cli"})" "\n" +
         eventRow(stamp(60), "down", "first") + eventRow(stamp(60), "restart", "first, later row") +
         R"({"at":"2026-01-02T00:06:00","text":"no kind"})";
-    auto day = events(text);
-    c.expect(day.total == 5 && day.rows.size() == 5, "broken lines are not events");
+    auto day = events(in(text));
+    auto rows = parsed(day);
+    c.expect(day.total == 5 && rows.size() == 5, "broken lines are not events");
     vector<string> texts;
-    for (const auto& r : day.rows) texts.push_back(jsafe::str(r, "text"));
+    for (const auto& r : rows) texts.push_back(jsafe::str(r, "text"));
     c.expect(texts == vector<string>{"first", "first, later row", "second", "third", "no kind"},
              "in time order, rows of one second as stored");
-    c.expect(day.rows.size() == 5 && day.rows[2] == Json{{"at", "2026-01-02T00:02:00"}, {"event", "alert"},
+    c.expect(rows.size() == 5 && rows[2] == Json{{"at", "2026-01-02T00:02:00"}, {"event", "alert"},
                                                         {"text", "second"}, {"origin", "cli"}},
              "only at, event, text and origin");
-    c.expect(day.rows.size() == 5 && !day.rows[0].contains("origin") && day.rows[4]["event"] == "alert",
+    c.expect(rows.size() == 5 && !rows[0].contains("origin") && rows[4]["event"] == "alert",
              "no origin when none is stored; a row without a kind is an alert");
 
     // 3 notes around 3 others.
@@ -105,9 +126,9 @@ void eventChecks(Check& c) {
     for (int i = 0; i < 6; ++i) mixed += eventRow(stamp(i), i % 2 ? "note" : "restart", "e" + to_string(i));
     auto kept = [&](size_t rows, size_t bytes) {
         string out;
-        auto e = events(mixed, rows, bytes);
+        auto e = events(in(mixed), rows, bytes);
         c.expect(e.total == 6, "total counts what is left out");
-        for (const auto& r : e.rows) out += jsafe::str(r, "text");
+        for (const auto& r : parsed(e)) out += jsafe::str(r, "text");
         return out;
     };
     c.expect(kept(6, 1 << 20) == "e0e1e2e3e4e5", "at the limit nothing goes");
@@ -118,12 +139,166 @@ void eventChecks(Check& c) {
     size_t one = Json{{"at", stamp(0)}, {"event", "restart"}, {"text", "e0"}}.dump().size() + 1;
     c.expect(kept(6, one * 2) == "e2e4", "the byte limit takes the newest");
     c.expect(kept(6, one * 2 - 1) == "e4", "one byte short of two");
-    auto big = events(eventRow(stamp(0), "restart", "old") + eventRow(stamp(1), "alert", string(5000, 'x')), 10, 1000);
-    c.expect(big.total == 2 && big.rows.size() == 1 && jsafe::str(big.rows[0], "text") == "old",
+    string huge = eventRow(stamp(0), "restart", "old") + eventRow(stamp(1), "alert", string(5000, 'x')) +
+                  eventRow(stamp(2), "note", "new");
+    auto big = events(in(huge), 10, 1000);
+    c.expect(big.total == 3 && big.rows.size() == 2 && jsafe::str(parsed(big)[0], "text") == "old",
              "an event over the limit on its own does not hide the others");
 }
 
+// Reading line by line keeps what sorting the whole day and choosing would.
+void eventOrderChecks(Check& c) {
+    mt19937 random(7);
+    int differ = 0;
+    for (int round = 0; round < 300; ++round) {
+        struct E { string at, row; bool note; };
+        vector<E> day;
+        string text;
+        int n = (int)(random() % 40);
+        for (int i = 0; i < n; ++i) {
+            bool note = random() % 2;
+            Json row = {{"at", stamp((int)(random() % 20))}, {"event", note ? "note" : "up"},
+                        {"text", to_string(i) + string(random() % 60, 'x')}};
+            day.push_back({row["at"], row.dump(), note});
+            text += row.dump() + "\n";
+        }
+        size_t maxRows = random() % 20, maxBytes = random() % 2000;
+        stable_sort(day.begin(), day.end(), [](const E& a, const E& b) { return a.at < b.at; });
+        vector<bool> keep(day.size());
+        size_t rows = 0, bytes = 0;
+        for (bool note : {false, true}) {
+            bool full = false;
+            for (size_t i = day.size(); i-- > 0 && !full;) {
+                size_t size = day[i].row.size() + 1;
+                if (day[i].note != note || size > maxBytes) continue;
+                full = rows == maxRows || bytes + size > maxBytes;
+                if (!full) { keep[i] = true; ++rows; bytes += size; }
+            }
+            if (full) break;
+        }
+        vector<string> expected;
+        for (size_t i = 0; i < day.size(); ++i) if (keep[i]) expected.push_back(day[i].row);
+        auto got = events(in(text), maxRows, maxBytes);
+        if (got.rows != expected || got.total != (size_t)n) ++differ;
+    }
+    c.expect(differ == 0, "300 random days: the same events as sorting the whole day, " + to_string(differ) + " differ");
+}
+
+void logChecks(Check& c) {
+    LogTail tail;
+    auto text = [&] { return jsonArray(tail.rows); };
+    c.expect(text() == "[]" && !tail.truncated, "no log: an empty array");
+    for (int i = 0; i < 3; ++i) tail.add(to_string(i), 3, 100);
+    c.expect(text() == "[0,1,2]" && !tail.truncated, "exactly the line limit");
+    tail.add("3", 3, 100);
+    c.expect(text() == "[1,2,3]" && tail.truncated, "the oldest line goes");
+    tail.add(string(95, '4'), 3, 100);
+    c.expect(tail.rows.size() == 3 && tail.bytes == 100, "exactly the byte limit");
+    tail.add("55", 3, 100);
+    c.expect(tail.rows.size() == 2 && tail.bytes == 99, "a wide line makes the older ones go");
+    tail.add(string(500, '6'), 3, 100);
+    c.expect(tail.rows.size() == 1, "the newest line stays, however wide");
+}
+
+void fileChecks(Check& c) {
+    TempDir temp;
+    auto plain = temp.path / "heartbeat-2026-01-02.jsonl";
+    auto packed = temp.path / "heartbeat-2026-01-02.jsonl.lz4";
+    auto put = [](const fs::path& p, const string& text) { ofstream(p, ios::binary) << text; };
+    auto lines = [&] {
+        vector<string> out;
+        lz4file::eachLine(plain, [&](string_view l) { out.emplace_back(l); });
+        return out;
+    };
+    auto split = [&](const string& text) {
+        vector<string> out;
+        in(text)([&](string_view l) { out.emplace_back(l); });
+        return out;
+    };
+    c.expect(lines().empty() && lz4file::readDay(plain).empty(), "no file: no lines");
+    string rows;
+    for (int i = 0; i < 20000; ++i) rows += "row " + to_string(i) + string((size_t)(i % 700), 'r') + "\n";   // 7 MB
+    put(plain, rows + "\n\nlast");
+    c.expect(lines() == split(rows + "last") && lz4file::readDay(plain) == rows + "\n\nlast",
+             "a plain day over several pieces, empty lines, no newline at the end");
+    string frames;
+    lz4file::appendFrame(frames, rows);
+    put(packed, frames);
+    fs::remove(plain);
+    c.expect(lines() == split(rows) && lz4file::readDay(plain) == rows, "a compressed day over several blocks");
+    string late = "late 1\nlate 2\n";
+    put(plain, late);
+    c.expect(lines() == split(rows + late) && lz4file::readDay(plain) == rows + late, "late rows beside it");
+    lz4file::appendFrame(frames, late);
+    put(packed, frames);
+    c.expect(lz4file::readDay(plain) == rows + late, "a plain file that is the last frame is not read twice");
+    put(plain, late + "late 3\n");
+    c.expect(lz4file::readDay(plain) == rows + late + "late 3\n", "only what was added to it since");
+    put(plain, "late 1\nlate X\n");
+    c.expect(lz4file::readDay(plain) == rows + late + "late 1\nlate X\n", "rows that are not the last frame are read");
+    put(plain, "late 1\n");
+    c.expect(lz4file::readDay(plain) == rows + late + "late 1\n", "nor is a shorter file the last frame");
+    string cut = frames.substr(0, frames.size() - 9);
+    put(packed, cut);
+    fs::remove(plain);
+    string got = lz4file::readDay(plain), whole;
+    c.expect(!lz4file::decode(cut, whole) && got == whole && got.rfind(rows, 0) == 0, "a cut file: what decodes");
+    string open;
+    lz4file::appendFrame(open, "no newline");
+    put(packed, open);
+    put(plain, "next\n");
+    c.expect(lines() == vector<string>{"no newline", "next"}, "a line ends with the compressed part");
+    fs::remove(packed);
+    put(plain, "a\n" + string(lz4file::kMaxLine + 1, 'w') + "\nb\n" + string(lz4file::kMaxLine, 'w') + "\nc");
+    auto wide = lines();
+    c.expect(wide.size() == 4 && wide[0] == "a" && wide[1] == "b" && wide[2].size() == lz4file::kMaxLine && wide[3] == "c",
+             "only a line over the limit is left out");
+}
+
+void gateChecks(Check& c) {
+    using namespace chrono;
+    Gate gate(2, 2, seconds(20));
+    auto a = gate.enter(), b = gate.enter();
+    c.expect(a && b, "two places");
+    mutex m;
+    vector<int> order;
+    vector<shared_ptr<void>> held;
+    auto wait = [&](int n) {
+        auto place = gate.enter();
+        lock_guard<mutex> lock(m);
+        if (place) { order.push_back(n); held.push_back(place); }
+    };
+    auto size = [&] { lock_guard<mutex> lock(m); return order.size(); };
+    auto reaches = [&](size_t n) {
+        for (int i = 0; i < 2000 && size() < n; ++i) this_thread::sleep_for(milliseconds(5));
+        return size() == n;
+    };
+    thread first(wait, 1);
+    this_thread::sleep_for(milliseconds(200));
+    thread second(wait, 2);
+    this_thread::sleep_for(milliseconds(200));
+    auto start = steady_clock::now();
+    c.expect(!gate.enter() && steady_clock::now() - start < seconds(10), "refused at once when enough wait");
+    c.expect(size() == 0, "no more than two at a time");
+    a.reset();
+    c.expect(reaches(1), "a free place goes to one that waits");
+    b.reset();
+    c.expect(reaches(2) && order == vector<int>{1, 2}, "in order of arrival");
+    first.join();
+    second.join();
+    held.clear();
+    c.expect(gate.enter() != nullptr, "free again");
+    Gate quick(1, 1, milliseconds(50));
+    auto only = quick.enter();
+    c.expect(!quick.enter(), "refused after the wait");
+    only.reset();
+    c.expect(quick.enter() != nullptr, "a wait given up leaves no place taken");
+}
+
 void historyChecks(Check& c) {
+    auto history = [](const string& text, size_t maxRows = kMaxHistoryRows, size_t maxBytes = kMaxHistoryBytes) {
+        return pastday::history(in(text), maxRows, maxBytes);
+    };
     c.expect(history("") == "[]" && history("\n\n") == "[]", "no heartbeats: an empty array");
     auto row = [](int second, size_t pad = 0) {
         return Json{{"at", stamp(second)}, {"n", second}, {"pad", string(pad, 'x')}}.dump() + "\n";
@@ -151,6 +326,16 @@ void historyChecks(Check& c) {
     c.expect(picked(text, 2, roomy) == vector<int>{0, 999}, "two rows");
     c.expect(picked(text, 1, roomy) == vector<int>{999}, "one row: the last");
 
+    string odd = R"({"n":1})" "\n" + row(3) + R"({"at":"soon","n":2})" "\n" + row(2);
+    c.expect(picked(odd, 1200, roomy) == vector<int>{1, 2, 2, 3}, "rows without a time come first");
+    string growing = text;
+    int pass = 0;
+    auto grown = pastday::history([&](const function<void(string_view)>& line) {
+        if (pass++ == 1) growing = row(0) + growing + row(5000) + row(5001);
+        in(growing)(line);
+    }, 100, roomy);
+    c.expect(jsafe::parseOrThrow(grown).back().at("n") == 999, "rows added while reading do not shift the others out");
+
     string wide;
     for (int i = 0; i < 300; ++i) wide += row(i, 2000);
     size_t size = 0;
@@ -174,6 +359,10 @@ int cmdSelftest(const vector<string>& args) {
         dateChecks(c);
         listChecks(c);
         eventChecks(c);
+        eventOrderChecks(c);
+        logChecks(c);
+        fileChecks(c);
+        gateChecks(c);
         historyChecks(c);
         c.expect(serveimpl::dayZoneText("nonsense") == "server time", "no zone for no date");
         auto today = serveimpl::localStampMs(serveimpl::nowUnixMs(), "%Y-%m-%d");

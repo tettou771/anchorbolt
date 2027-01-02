@@ -2220,6 +2220,25 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                        "): new log lines are not stored until " + logDayEndText(arrival), "server");
     });
 
+    // Reads of one stored day (?date=) wait here for their turn, so many at once
+    // do not add up in memory and disk. The live views, which poll without a
+    // date, do not pass it.
+    auto enterDayRead = [gate = make_shared<pastday::Gate>(pastday::kReadsAtOnce, pastday::kReadsWaiting,
+                                                           pastday::kReadWait)](httplib::Response& res) {
+        auto place = gate->enter();
+        if (!place) {
+            res.status = 503;
+            res.set_header("Retry-After", "5");
+            res.set_content("other stored days are being read, try again", "text/plain");
+        }
+        return place;
+    };
+    auto dayLines = [dataDir](const string& id, const string& prefix, const string& date) -> pastday::EachLine {
+        return [file = appContentDir(dataDir, id) / (prefix + date + ".jsonl")](const function<void(string_view)>& line) {
+            lz4file::eachLine(file, line);
+        };
+    };
+
     // Log lines newer than ?after=<seq> (0 = everything buffered).
     // Which days of stored logs exist for this app (newest first) — feeds the
     // detail panel's date picker so an operator can read past days, not just the
@@ -2374,7 +2393,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.gate("GET", R"(/api/log/([^/]+))", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
     });
-    routes.Get(R"(/api/log/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/log/([^/]+))", [requireRole, appVisible, enterDayRead, dayLines](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -2385,6 +2404,8 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (req.has_param("date")) {
             string date = req.get_param_value("date");
             if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
+            auto place = enterDayRead(res);
+            if (!place) return;
             LogCapView view;
             {
                 lock_guard<mutex> lock(g_appsMutex);
@@ -2398,17 +2419,14 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                 if (day && day->date == date && logcap::totals(*day).lines) pending.push_back(*day);
             logcap::Dropped dropped;
             uint64_t limit = 0;
-            istringstream in(lz4file::readDay(appContentDir(dataDir, id) / ("log-" + date + ".jsonl")));
-            deque<Json> tail;
-            string ln;
-            while (getline(in, ln)) {
-                if (ln.empty()) continue;
+            pastday::LogTail tail;   // the day's latest
+            dayLines(id, "log-", date)([&](string_view ln) {
                 try {
                     Json j = jsafe::parseOrThrow(ln, jsafe::kMaxStoredNesting);
-                    tail.push_back({{"at", j.value("at", "")}, {"src", j.value("src", "app")},
-                                    {"text", j.value("text", "")}});
+                    Json row = {{"at", j.value("at", "")}, {"src", j.value("src", "app")},
+                                {"text", j.value("text", "")}};
                     if (j.contains("cap")) {
-                        tail.back()["cap"] = j["cap"];
+                        row["cap"] = j["cap"];
                         const auto& cap = j["cap"];
                         if (jsafe::str(cap, "kind") == "total") {
                             logcap::Dropped total{false,
@@ -2424,20 +2442,18 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
                             limit = (uint64_t)max<int64_t>(0, jsafe::i64(cap, "limit"));
                         }
                     }
-                    if (tail.size() > 8000) tail.pop_front();  // cap: keep the day's latest
+                    tail.add(dumpSafeS(row));
                 } catch (...) {}
-            }
+            });
             for (const auto& day : pending) {
                 logcap::add(dropped, logcap::totals(day));
                 limit = day.limit;
             }
-            Json lines = Json::array();
-            for (auto& l : tail) lines.push_back(std::move(l));
-            Json out = {{"next", 0}, {"lines", lines}, {"truncated", tail.size() >= 8000}};
+            Json out = {{"next", 0}, {"truncated", tail.truncated}};
             if (dropped.lines)
                 out["notStored"] = {{"lines", dropped.lines}, {"bytes", dropped.bytes},
                                     {"from", dropped.from}, {"to", dropped.to}, {"limitBytes", limit}};
-            res.set_content(out.dump(), "application/json");
+            res.set_content("{\"lines\":" + pastday::jsonArray(tail.rows) + "," + out.dump().substr(1), "application/json");
             return;
         }
         uint64_t after = 0;
@@ -2465,7 +2481,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.gate("GET", R"(/api/alert/([^/]+))", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
     });
-    routes.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible, dataDir](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/alert/([^/]+))", [requireRole, appVisible, enterDayRead, dayLines](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -2473,11 +2489,12 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (req.has_param("date")) {
             string date = req.get_param_value("date");
             if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
-            auto day = pastday::events(lz4file::readDay(appContentDir(dataDir, id) / ("alert-" + date + ".jsonl")));
-            bool truncated = day.rows.size() < day.total;
-            res.set_content(dumpSafeS(Json{{"date", date}, {"zone", dayZoneText(date)}, {"total", day.total},
-                                          {"truncated", truncated}, {"alerts", std::move(day.rows)}}),
-                            "application/json");
+            auto place = enterDayRead(res);
+            if (!place) return;
+            auto day = pastday::events(dayLines(id, "alert-", date));
+            Json out = {{"date", date}, {"zone", dayZoneText(date)}, {"total", day.total},
+                        {"truncated", day.rows.size() < day.total}};
+            res.set_content("{\"alerts\":" + pastday::jsonArray(day.rows) + "," + out.dump().substr(1), "application/json");
             return;
         }
         uint64_t after = 0;
@@ -2529,7 +2546,7 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
     routes.gate("GET", R"(/api/history/([^/]+))", [requireRole](auto& req, auto& res) {
         return !requireRole(req, res, 1);
     });
-    routes.Get(R"(/api/history/([^/]+))", [dataDir, requireRole, appVisible](const httplib::Request& req, httplib::Response& res) {
+    routes.Get(R"(/api/history/([^/]+))", [requireRole, appVisible, enterDayRead, dayLines](const httplib::Request& req, httplib::Response& res) {
         if (!requireRole(req, res, 1)) return;
         string id = req.matches[1];
         if (!validAppId(id)) { res.status = 400; return; }
@@ -2537,19 +2554,17 @@ void mountRoutes(httplib::Server& svr, httpauth::RouteRecorder& routes,
         if (req.has_param("date")) {
             string date = req.get_param_value("date");
             if (!pastday::validDay(date)) { res.status = 400; res.set_content("bad date", "text/plain"); return; }
-            res.set_content(pastday::history(lz4file::readDay(appContentDir(dataDir, id) / ("heartbeat-" + date + ".jsonl"))),
-                            "application/json");
+            auto place = enterDayRead(res);
+            if (!place) return;
+            res.set_content(pastday::history(dayLines(id, "heartbeat-", date)), "application/json");
             return;
         }
         string date = getTimestampString("%Y-%m-%d");
-        istringstream in(lz4file::readDay(appContentDir(dataDir, id) / ("heartbeat-" + date + ".jsonl")));
         deque<string> lines;
-        string line;
-        while (getline(in, line)) {
-            if (line.empty()) continue;
-            lines.push_back(line);
+        dayLines(id, "heartbeat-", date)([&](string_view line) {
+            lines.emplace_back(line);
             if (lines.size() > 2400) lines.pop_front();
-        }
+        });
         // Sort key: the "at" string (ISO local time sorts as text).
         vector<pair<string, size_t>> order;
         for (size_t i = 0; i < lines.size(); ++i) {
