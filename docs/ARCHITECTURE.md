@@ -837,6 +837,17 @@ grouped into tabs) and, on click, the **detail view**: a bigger live thumbnail,
 fps / CPU / memory / custom graphs, custom image streams, the event list, and a
 severity-colored searchable log panel.
 
+**Graphs.** They show today's newest 1,200 heartbeats (an hour at one every
+3 s), from the first of these to the last, and every point is where its time is:
+a stretch without heartbeats is as wide as it lasted. The line breaks where the
+value is missing and where two heartbeats are more than three times the usual
+distance apart; a single heartbeat between two breaks is a dot. The times are the
+server's clock, not the browser's, and its time zone is written at the start of the axis. Which
+graphs there are follows from the heartbeats shown, not from what the app sends
+now: a custom value that stopped is drawn up to where it stopped (at most 60
+custom values). Heartbeats stored by a version before 0.13.0 have another format
+and are not drawn; a line under the graphs says so.
+
 **CPU %.** The health poll asks `tc_get_health` with `threads: true`, and
 `start` turns the CPU time in two consecutive replies (`cpuSeconds` for the
 process, `threadCpuSeconds` per thread) into two values under heartbeat `venue`:
