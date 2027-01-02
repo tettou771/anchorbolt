@@ -8,7 +8,7 @@
 // The third app is at its daily log limit: its lamp, its notice and the
 // confirmation that deletes today's log, as admin, operator and viewer. Creating
 // <flood file> makes its venue fill the day again.
-// Remote desktop rows show IDs and commands to admins, only tool names to viewers.
+// Remote desktop rows show IDs and links to admins, only tool names to viewers.
 //   node run.mjs <server url> <app id> <operator token file> <chrome> <work dir> <refusing app id without CPU> <data dir> <operator-free url> <operator-free data dir> <server binary> <app id at its log limit> <flood file>
 // Env: CHROME_TMPDIR (a short dir; Chrome's sockets live there), CDP_PORT
 // (Chrome's debugging port, supplied by dashboard-smoke.sh via lib/ports.sh).
@@ -245,45 +245,22 @@ with open(sys.argv[1], 'a') as lock:
         row.querySelector('a').getAttribute('href') === ${JSON.stringify(href)};
     })()`));
   }
-  const commands = {
-    Windows: String.raw`cmd /c start "Team Viewer" "C:\Program Files\TeamViewer\TeamViewer.exe" -i 1122334455`,
-    macOS: '/Applications/TeamViewer.app/Contents/MacOS/TeamViewer -i 1122334455',
-    Linux: 'teamviewer -i 1122334455'
-  };
-  for (const [args, os] of [
-    [['Windows', '', ''], 'Windows'], [['macOS', '', ''], 'macOS'], [['Linux', '', ''], 'Linux'],
-    [['Android', 'Linux armv8l', 'Android Linux'], ''], [['', '', ''], ''],
-    [['', 'Win32', ''], 'Windows'], [['', 'MacIntel', ''], 'macOS'],
-    [['', '', 'X11; Linux x86_64'], 'Linux'], [['', 'Linux armv8l', 'Android Linux'], ''],
-    [['', 'Linux x86_64', 'X11; CrOS x86_64'], ''], [['Chrome OS', 'Linux x86_64', ''], ''],
-    [['iOS', 'MacIntel', 'iPad'], ''], [['', 'MacIntel', 'Macintosh; Mobile/15E148'], '']
-  ]) {
-    check(`remote desktop: operator OS ${JSON.stringify(args)}`, await ev(`rdOperatorOs(...${JSON.stringify(args)}) === ${JSON.stringify(os)}`));
-  }
-  for (const [os, command] of Object.entries(commands))
-    check(`remote desktop: ${os} command`, await ev(`rdCommand(${JSON.stringify(os)}, '1122334455') === ${JSON.stringify(command)}`));
-  check('remote desktop: TeamViewer has no link and three exact command titles in operator OS order', await ev(`(() => {
+  check('remote desktop: TeamViewer shows its ID with Copy ID, no link and no command', await ev(`(() => {
     const row = document.querySelector('#dRd [data-tool=teamviewer]');
-    const buttons = [...row.querySelectorAll('button')].filter(b => b.textContent.startsWith('Copy command'));
-    const os = rdOperatorOs(navigator.userAgentData?.platform, navigator.platform, navigator.userAgent);
-    const systems = ['Windows', 'macOS', 'Linux'];
-    if (os) systems.unshift(...systems.splice(systems.indexOf(os), 1));
-    const commands = ${JSON.stringify(commands)};
-    return !row.querySelector('a') && row.querySelector('.rdId').textContent === '1122334455' &&
-      buttons.length === 3 && buttons.every((b, i) => b.textContent === 'Copy command (' + systems[i] + ')' &&
-        b.title === commands[systems[i]]);
+    return row.querySelector('.rdId').textContent === '1122334455' && !row.querySelector('a') &&
+      [...row.querySelectorAll('button')].map(b => b.textContent).join() === 'Copy ID' &&
+      !/Copy command/.test(document.getElementById('dRd').textContent) && !document.querySelector('#dRd [title]');
   })()`));
-  check('remote desktop: each TeamViewer command button copies exactly its title', await ev(`(async () => {
+  check('remote desktop: Copy ID copies the ID, for each tool that has one', await ev(`(async () => {
     const clipboard = navigator.clipboard;
     const descriptor = Object.getOwnPropertyDescriptor(clipboard, 'writeText');
     const copied = [];
     Object.defineProperty(clipboard, 'writeText', {configurable: true, value: async text => { copied.push(text); }});
     try {
-      const buttons = [...document.querySelectorAll('#dRd [data-tool=teamviewer] button')]
-        .filter(b => b.textContent.startsWith('Copy command'));
-      const titles = buttons.map(b => b.title);
-      for (const button of buttons) { button.click(); await Promise.resolve(); }
-      return titles.length === 3 && JSON.stringify(copied) === JSON.stringify(titles);
+      for (const button of [...document.querySelectorAll('#dRd button')].filter(b => b.textContent === 'Copy ID')) {
+        button.click(); await Promise.resolve();
+      }
+      return copied.join() === '123456789,987654321,1122334455';
     } finally {
       if (descriptor) Object.defineProperty(clipboard, 'writeText', descriptor);
       else delete clipboard.writeText;
