@@ -506,6 +506,7 @@ bool teamViewerRegistry(string& id, string& version, string& reason) {
                              &bsize) == ERROR_SUCCESS && type == REG_SZ) {
             for (wchar_t* p = buf; *p; ++p)
                 if (*p < 0x80) ver.push_back((char)*p);
+            ver = trim(ver);   // "15.85.6 "
         }
         RegCloseKey(key);
         if (version.empty() || !id.empty()) version = ver.empty() ? version : ver;
