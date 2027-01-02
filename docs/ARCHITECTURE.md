@@ -414,7 +414,7 @@ sent as the most serious of those event types.
 
 `anchorbolt send-message [-p <path>] [--alert] [--] <text>...` writes one
 message file to `<identity dir>/inbox/`, next to the app's paired identity.
-The path resolves as for `start -p` (default: current directory). Use `-` as
+The path (`-p` or `--path`) resolves as for `start -p` (default: current directory). Use `-` as
 the text to read stdin, or `--` before text beginning with `-`.
 The running `start` drains the inbox every poll, even while the app is
 unhealthy or waiting to restart. The supervisor's `inbox/.supervisor` marker
