@@ -1093,7 +1093,9 @@ Every row is kept, but a daily JSONL file that lies wholly more than 24 h in the
 past (so not today's or yesterday's) is stored compressed as `<name>.jsonl.lz4`
 — standard LZ4 frames, readable with `lz4cat` (a heartbeat day shrinks about
 7x). A row resent later into such a day goes to a plain `<name>.jsonl` beside
-it; the next hourly pass appends it to the `.lz4` as one more frame. The
+it; the next hourly pass appends it to the `.lz4` as one more frame. Compressing
+takes a few MB of memory however large the day is, and disk space for the new
+`.lz4` beside the old file until it has replaced it. The
 dashboard, the MCP tools and the export read both forms; for a backup or a
 manual look, `lz4cat heartbeat-<day>.jsonl.lz4` (plus the plain file, if any)
 gives the day.
